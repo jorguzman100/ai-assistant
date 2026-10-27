@@ -1,0 +1,18 @@
+# Custom
+/temp/
+
+# Secrets and generated local files
+.env
+.env.*
+!.env.example
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+node_modules/
+frontend/dist/
+frontend/test-results/
+frontend/playwright-report/
+.cache/
+pg_data/
+.DS_Store
