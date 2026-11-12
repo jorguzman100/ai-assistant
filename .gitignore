@@ -1,5 +1,7 @@
 # Custom
 /temp/
+docs/
+*test*
 
 # Secrets and generated local files
 .env
