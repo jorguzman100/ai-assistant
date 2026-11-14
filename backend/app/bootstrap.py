@@ -1,0 +1,339 @@
+# Create the schema and seed data together in one startup transaction
+from psycopg import sql
+from psycopg.types.json import Jsonb
+
+from app.db import get_conn
+from app.seed import SEED_DATA
+
+# Keep the raw SQL aligned with the prototype schema
+SCHEMA_SQL = """
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
+
+CREATE EXTENSION IF NOT EXISTS citext;
+
+CREATE EXTENSION IF NOT EXISTS vector;
+
+DO $$ BEGIN
+    CREATE TYPE gender_t AS ENUM ('male', 'female', 'other', 'prefer_not_to_say');
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    CREATE TYPE activity_level_t AS ENUM ('sedentary', 'light', 'moderate', 'active', 'very_active');
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    CREATE TYPE fitness_level_t AS ENUM ('beginner', 'intermediate', 'advanced');
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    CREATE TYPE occupation_type_t AS ENUM ('desk_job', 'active_job', 'mixed', 'student', 'retired', 'other');
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    CREATE TYPE environment_t AS ENUM ('home', 'gym', 'outdoors', 'mixed');
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    CREATE TYPE time_of_day_t AS ENUM ('morning', 'afternoon', 'evening', 'flexible');
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    CREATE TYPE session_len_t AS ENUM ('15_30', '30_60', '60_plus');
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    CREATE TYPE exercise_type_t AS ENUM ('cardio', 'strength', 'flexibility', 'sports');
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    CREATE TYPE activity_type_t AS ENUM ('walk', 'run', 'cycle', 'strength', 'yoga', 'swim', 'sport', 'other');
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    CREATE TYPE intensity_t AS ENUM ('light', 'moderate', 'vigorous');
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    CREATE TYPE habit_type_t AS ENUM ('sleep_hours', 'meditation_minutes', 'water_glasses', 'outdoor_minutes', 'walking_minutes', 'calm_minutes', 'other');
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    CREATE TYPE goal_direction_t AS ENUM ('increase', 'decrease');
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    CREATE TYPE achievement_topic_t AS ENUM ('general', 'bmi', 'activity', 'goals', 'lifestyle', 'nutrition', 'consistency');
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    CREATE TYPE insight_topic_t AS ENUM ('general', 'bmi', 'activity', 'goals', 'lifestyle', 'nutrition');
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    CREATE TYPE insight_type_t AS ENUM ('correlation', 'pattern', 'trend', 'consistency', 'recommendation');
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+
+CREATE TABLE IF NOT EXISTS users (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    email citext UNIQUE NOT NULL,
+    email_verified boolean NOT NULL DEFAULT false,
+    password_hash text,
+    totp_secret_enc bytea,
+    totp_enabled boolean NOT NULL DEFAULT false,
+    display_name text,
+    unit_preference text NOT NULL DEFAULT 'metric',
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    last_login_at timestamptz
+);
+
+CREATE TABLE IF NOT EXISTS oauth_accounts (
+    id uuid PRIMARY KEY,
+    user_id uuid NOT NULL REFERENCES users(id),
+    provider text NOT NULL,
+    provider_user_id text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS oauth_accounts_provider_provider_user_id_idx ON oauth_accounts (provider, provider_user_id);
+
+CREATE TABLE IF NOT EXISTS refresh_tokens (
+    id uuid PRIMARY KEY,
+    user_id uuid NOT NULL REFERENCES users(id),
+    token_hash text NOT NULL,
+    expires_at timestamptz NOT NULL,
+    revoked_at timestamptz,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS auth_tokens (
+    id uuid PRIMARY KEY,
+    user_id uuid NOT NULL REFERENCES users(id),
+    purpose text NOT NULL,
+    token_hash text NOT NULL,
+    expires_at timestamptz NOT NULL,
+    used_at timestamptz
+);
+
+CREATE TABLE IF NOT EXISTS consent_records (
+    id uuid PRIMARY KEY,
+    user_id uuid NOT NULL REFERENCES users(id),
+    consent_type text NOT NULL,
+    granted boolean NOT NULL,
+    policy_version text NOT NULL,
+    granted_at timestamptz NOT NULL DEFAULT now(),
+    revoked_at timestamptz
+);
+
+CREATE TABLE IF NOT EXISTS ai_field_catalog (
+    field_name text PRIMARY KEY,
+    description text NOT NULL,
+    is_pii boolean NOT NULL DEFAULT false,
+    added_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS privacy_settings (
+    user_id uuid PRIMARY KEY REFERENCES users(id),
+    allow_ai_processing boolean NOT NULL DEFAULT true,
+    allow_public_profile boolean NOT NULL DEFAULT false,
+    allow_notes_in_ai boolean NOT NULL DEFAULT false,
+    ai_allowed_fields text[] NOT NULL,
+    email_notifications boolean NOT NULL DEFAULT true,
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS health_profiles (
+    user_id uuid PRIMARY KEY REFERENCES users(id),
+    age smallint,
+    gender gender_t,
+    height_cm numeric(5,1),
+    weight_kg numeric(5,1),
+    target_weight_kg numeric(5,1),
+    occupation_type occupation_type_t,
+    activity_level activity_level_t,
+    weekly_activity_days smallint,
+    avg_session_length session_len_t,
+    fitness_level fitness_level_t,
+    endurance_run_minutes smallint,
+    endurance_walk_minutes smallint,
+    strength_pushups smallint,
+    strength_squats smallint,
+    preferred_environment environment_t,
+    preferred_time_of_day time_of_day_t,
+    exercise_types exercise_type_t[],
+    avg_sleep_hours numeric(3,1),
+    stress_baseline smallint,
+    water_goal_glasses smallint,
+    calm_minutes smallint,
+    meditation_minutes smallint,
+    outdoor_minutes smallint,
+    walking_minutes smallint,
+    dietary_preferences text[],
+    dietary_restrictions text[],
+    health_limitations text[],
+    meals_per_day smallint,
+    extra jsonb NOT NULL DEFAULT '{}'::jsonb,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS health_metrics (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id uuid NOT NULL REFERENCES users(id),
+    recorded_at timestamptz NOT NULL DEFAULT now(),
+    weight_kg numeric(5,1),
+    height_cm numeric(5,1),
+    activity_days smallint,
+    session_minutes smallint,
+    bmi numeric(4,1),
+    bmi_class text,
+    wellness_score smallint,
+    score_components jsonb,
+    note text,
+    is_milestone boolean NOT NULL DEFAULT false,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS health_metrics_user_id_recorded_at_idx ON health_metrics (user_id, recorded_at);
+
+CREATE TABLE IF NOT EXISTS activity_logs (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id uuid NOT NULL REFERENCES users(id),
+    activity_type activity_type_t NOT NULL,
+    intensity intensity_t NOT NULL,
+    duration_minutes smallint NOT NULL,
+    performed_at timestamptz NOT NULL,
+    note text,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS activity_logs_user_id_performed_at_idx ON activity_logs (user_id, performed_at);
+
+CREATE TABLE IF NOT EXISTS habit_logs (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id uuid NOT NULL REFERENCES users(id),
+    habit_type habit_type_t NOT NULL,
+    value numeric(6,2) NOT NULL,
+    unit text NOT NULL,
+    logged_at timestamptz NOT NULL,
+    note text,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS habit_logs_user_id_habit_type_logged_at_idx ON habit_logs (user_id, habit_type, logged_at);
+
+CREATE TABLE IF NOT EXISTS goals (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id uuid NOT NULL REFERENCES users(id),
+    topic text NOT NULL,
+    metric text NOT NULL,
+    direction goal_direction_t NOT NULL,
+    start_value numeric(8,2) NOT NULL,
+    target_value numeric(8,2) NOT NULL,
+    started_at date NOT NULL DEFAULT CURRENT_DATE,
+    target_date date,
+    status text NOT NULL DEFAULT 'active',
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS goals_user_id_topic_status_idx ON goals (user_id, topic, status);
+
+CREATE TABLE IF NOT EXISTS goal_milestones (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    goal_id uuid NOT NULL REFERENCES goals(id),
+    label text NOT NULL,
+    threshold numeric(8,2) NOT NULL,
+    achieved_at timestamptz
+);
+
+CREATE TABLE IF NOT EXISTS achievements (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    code text UNIQUE NOT NULL,
+    title text NOT NULL,
+    description text NOT NULL,
+    icon text NOT NULL,
+    topic achievement_topic_t NOT NULL,
+    threshold numeric(8,2),
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS user_achievements (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id uuid NOT NULL REFERENCES users(id),
+    achievement_id uuid NOT NULL REFERENCES achievements(id),
+    achieved_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS user_achievements_user_id_achievement_id_idx ON user_achievements (user_id, achievement_id);
+
+CREATE TABLE IF NOT EXISTS ai_insights (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id uuid NOT NULL REFERENCES users(id),
+    ref_number integer NOT NULL,
+    kind text NOT NULL,
+    topic insight_topic_t NOT NULL DEFAULT 'general',
+    insight_type insight_type_t NOT NULL DEFAULT 'recommendation',
+    observation text,
+    recommendation text,
+    impact text,
+    request_payload jsonb NOT NULL,
+    response_payload jsonb NOT NULL,
+    model text NOT NULL,
+    prompt_version text NOT NULL,
+    status text NOT NULL DEFAULT 'ok',
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS ai_insights_user_id_created_at_idx ON ai_insights (user_id, created_at);
+
+CREATE UNIQUE INDEX IF NOT EXISTS ai_insights_user_id_ref_number_idx ON ai_insights (user_id, ref_number);
+
+CREATE TABLE IF NOT EXISTS ai_insight_contracts (
+    kind text PRIMARY KEY,
+    produces_recommendations boolean NOT NULL,
+    response_shape text NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ai_recommendations (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    insight_id uuid NOT NULL REFERENCES ai_insights(id),
+    user_id uuid NOT NULL REFERENCES users(id),
+    title text NOT NULL,
+    body text NOT NULL,
+    priority text NOT NULL,
+    dismissed_at timestamptz,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+"""
+
+
+# Stable seed IDs and conflict handling make repeated startup safe
+def bootstrap():
+    with get_conn() as conn:
+        conn.execute(SCHEMA_SQL)
+        for table, rows in SEED_DATA.items():
+            for row in rows:
+                columns = list(row)
+                values = [Jsonb(value) if isinstance(value, dict) else value for value in row.values()]
+                # Identifiers are quoted separately from the parameterized data values
+                query = sql.SQL("INSERT INTO {} ({}) VALUES ({}) ON CONFLICT DO NOTHING").format(
+                    sql.Identifier(table),
+                    sql.SQL(", ").join(sql.Identifier(column) for column in columns),
+                    sql.SQL(", ").join(sql.Placeholder() for column in columns),
+                )
+                conn.execute(query, values)

@@ -1,0 +1,5 @@
+# FastAPI uses Pydantic for validation; psycopg connects to PostgreSQL
+fastapi
+pydantic
+psycopg[binary]
+uvicorn[standard]
