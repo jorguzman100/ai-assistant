@@ -10,6 +10,7 @@ import ssl
 import struct
 import time
 import uuid
+from typing import Literal
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -90,6 +91,54 @@ class TotpConfirmInput(BaseModel):
 class TotpLoginInput(BaseModel):
     challenge_token: str
     code: str = Field(min_length=6, max_length=6)
+
+
+# Keep onboarding values inside the fields and ranges supported by the schema
+class ProfileInput(BaseModel):
+    age: int = Field(ge=13, le=120)
+    gender: Literal["female", "male", "other", "prefer_not_to_say"]
+    height_cm: float = Field(gt=0, le=300)
+    weight_kg: float = Field(gt=0, le=700)
+    occupation_type: Literal["desk_job", "active_job", "mixed", "student", "retired", "other"] | None = None
+    activity_level: Literal["sedentary", "light", "moderate", "active", "very_active"] | None = None
+    weekly_activity_days: int | None = Field(default=None, ge=0, le=7)
+    avg_session_length: Literal["15_30", "30_60", "60_plus"] | None = None
+    fitness_level: Literal["beginner", "intermediate", "advanced"] | None = None
+    endurance_run_minutes: int | None = Field(default=None, ge=0, le=32767)
+    endurance_walk_minutes: int | None = Field(default=None, ge=0, le=32767)
+    strength_pushups: int | None = Field(default=None, ge=0, le=32767)
+    strength_squats: int | None = Field(default=None, ge=0, le=32767)
+    preferred_environment: Literal["home", "gym", "outdoors", "mixed"] | None = None
+    preferred_time_of_day: Literal["morning", "afternoon", "evening", "flexible"] | None = None
+    exercise_types: list[Literal["cardio", "strength", "flexibility", "sports"]] = []
+    avg_sleep_hours: float | None = Field(default=None, ge=0, le=24)
+    water_goal_glasses: int | None = Field(default=None, ge=1, le=32767)
+    meditation_minutes: int | None = Field(default=None, ge=0, le=32767)
+    outdoor_walking_minutes: int | None = Field(default=None, ge=0, le=32767)
+    dietary_preferences: list[str] = []
+    dietary_restrictions: list[str] = []
+    health_limitations: list[str] = []
+    unit_preference: Literal["metric", "imperial"] = "metric"
+
+
+class ConsentInput(BaseModel):
+    terms_of_service: bool
+    health_data: bool
+    ai_processing: bool = False
+
+
+class GoalInput(BaseModel):
+    topic: str = Field(min_length=1, max_length=40)
+    metric: str = Field(min_length=1, max_length=40)
+    direction: Literal["increase", "decrease"]
+    start_value: float = Field(ge=0, le=999999.99)
+    target_value: float = Field(ge=0, le=999999.99)
+
+
+class ProfileUpdateInput(BaseModel):
+    consents: ConsentInput | None = None
+    profile: ProfileInput | None = None
+    goals: list[GoalInput] | None = None
 
 
 # Hash one-time tokens before storing or looking them up
@@ -586,3 +635,85 @@ def totp_login(data: TotpLoginInput):
 @app.get("/api/auth/me")
 def me(authorization: str | None = Header(default=None)):
     return get_authenticated_user(authorization)
+
+
+# Return onboarding data and use accepted consent plus core profile values as completion state
+@app.get("/api/profile")
+def get_profile(authorization: str | None = Header(default=None)):
+    user = get_authenticated_user(authorization)
+    with get_conn() as conn:
+        profile = conn.execute(
+            "SELECT age, gender, height_cm, weight_kg, target_weight_kg, occupation_type, activity_level, weekly_activity_days, avg_session_length, fitness_level, endurance_run_minutes, endurance_walk_minutes, strength_pushups, strength_squats, preferred_environment, preferred_time_of_day, exercise_types, avg_sleep_hours, water_goal_glasses, meditation_minutes, outdoor_minutes, dietary_preferences, dietary_restrictions, health_limitations FROM health_profiles WHERE user_id = %s",
+            (user["id"],),
+        ).fetchone()
+        goals = conn.execute(
+            "SELECT topic, metric, direction, start_value, target_value FROM goals WHERE user_id = %s AND status = 'active' ORDER BY created_at",
+            (user["id"],),
+        ).fetchall()
+        consents = conn.execute(
+            "SELECT DISTINCT ON (consent_type) consent_type, granted FROM consent_records WHERE user_id = %s ORDER BY consent_type, granted_at DESC",
+            (user["id"],),
+        ).fetchall()
+        account = conn.execute("SELECT unit_preference FROM users WHERE id = %s", (user["id"],)).fetchone()
+    consent_state = {row["consent_type"]: row["granted"] for row in consents}
+    profile = profile or {}
+    complete = (
+        profile.get("age") is not None
+        and profile.get("gender") is not None
+        and profile.get("height_cm") is not None
+        and profile.get("weight_kg") is not None
+        and consent_state.get("terms_of_service") is True
+        and consent_state.get("health_data") is True
+    )
+    return {
+        "profile": profile,
+        "goals": goals,
+        "consents": consent_state,
+        "unit_preference": account["unit_preference"] if account else "metric",
+        "onboarding_completed": complete,
+    }
+
+
+# Save consent and wizard data without creating or changing any schema fields
+@app.put("/api/profile")
+def update_profile(data: ProfileUpdateInput, authorization: str | None = Header(default=None)):
+    user = get_authenticated_user(authorization)
+    if data.consents is None and data.profile is None:
+        raise HTTPException(status_code=422, detail="Submit consent or profile data.")
+    if data.consents and (not data.consents.terms_of_service or not data.consents.health_data):
+        raise HTTPException(status_code=422, detail="Terms of service and health data processing consent are required.")
+    with get_conn() as conn:
+        if data.consents:
+            now = datetime.now(timezone.utc)
+            for consent_type, granted in data.consents.model_dump().items():
+                conn.execute(
+                    "INSERT INTO consent_records (id, user_id, consent_type, granted, policy_version, granted_at) VALUES (%s, %s, %s, %s, '2026-01-01', %s)",
+                    (uuid.uuid4(), user["id"], consent_type, granted, now),
+                )
+            conn.execute(
+                "INSERT INTO privacy_settings (user_id, allow_ai_processing, ai_allowed_fields) VALUES (%s, %s, %s) ON CONFLICT (user_id) DO UPDATE SET allow_ai_processing = EXCLUDED.allow_ai_processing, updated_at = now()",
+                (user["id"], data.consents.ai_processing, ["age", "gender", "height_cm", "weight_kg", "activity_level", "goals", "preferences", "restrictions", "fitness_profile"]),
+            )
+        if data.profile:
+            profile = data.profile.model_dump()
+            conn.execute("UPDATE users SET unit_preference = %s, updated_at = now() WHERE id = %s", (profile.pop("unit_preference"), user["id"]))
+            values = (
+                profile["age"], profile["gender"], profile["height_cm"], profile["weight_kg"], profile["occupation_type"],
+                profile["activity_level"], profile["weekly_activity_days"], profile["avg_session_length"], profile["fitness_level"],
+                profile["endurance_run_minutes"], profile["endurance_walk_minutes"], profile["strength_pushups"], profile["strength_squats"],
+                profile["preferred_environment"], profile["preferred_time_of_day"], profile["exercise_types"], profile["avg_sleep_hours"],
+                profile["water_goal_glasses"], profile["meditation_minutes"], profile["outdoor_walking_minutes"], profile["outdoor_walking_minutes"],
+                profile["dietary_preferences"], profile["dietary_restrictions"], profile["health_limitations"], user["id"],
+            )
+            conn.execute(
+                "INSERT INTO health_profiles (age, gender, height_cm, weight_kg, occupation_type, activity_level, weekly_activity_days, avg_session_length, fitness_level, endurance_run_minutes, endurance_walk_minutes, strength_pushups, strength_squats, preferred_environment, preferred_time_of_day, exercise_types, avg_sleep_hours, water_goal_glasses, meditation_minutes, outdoor_minutes, walking_minutes, dietary_preferences, dietary_restrictions, health_limitations, user_id) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::exercise_type_t[], %s, %s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT (user_id) DO UPDATE SET age = EXCLUDED.age, gender = EXCLUDED.gender, height_cm = EXCLUDED.height_cm, weight_kg = EXCLUDED.weight_kg, occupation_type = EXCLUDED.occupation_type, activity_level = EXCLUDED.activity_level, weekly_activity_days = EXCLUDED.weekly_activity_days, avg_session_length = EXCLUDED.avg_session_length, fitness_level = EXCLUDED.fitness_level, endurance_run_minutes = EXCLUDED.endurance_run_minutes, endurance_walk_minutes = EXCLUDED.endurance_walk_minutes, strength_pushups = EXCLUDED.strength_pushups, strength_squats = EXCLUDED.strength_squats, preferred_environment = EXCLUDED.preferred_environment, preferred_time_of_day = EXCLUDED.preferred_time_of_day, exercise_types = EXCLUDED.exercise_types, avg_sleep_hours = EXCLUDED.avg_sleep_hours, water_goal_glasses = EXCLUDED.water_goal_glasses, meditation_minutes = EXCLUDED.meditation_minutes, outdoor_minutes = EXCLUDED.outdoor_minutes, walking_minutes = EXCLUDED.walking_minutes, dietary_preferences = EXCLUDED.dietary_preferences, dietary_restrictions = EXCLUDED.dietary_restrictions, health_limitations = EXCLUDED.health_limitations, updated_at = now()",
+                values,
+            )
+            if data.goals is not None:
+                conn.execute("DELETE FROM goals WHERE user_id = %s", (user["id"],))
+                for goal in data.goals:
+                    conn.execute(
+                        "INSERT INTO goals (id, user_id, topic, metric, direction, start_value, target_value) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                        (uuid.uuid4(), user["id"], goal.topic, goal.metric, goal.direction, goal.start_value, goal.target_value),
+                    )
+    return {"saved": True}

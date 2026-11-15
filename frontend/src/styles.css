@@ -760,6 +760,8 @@ input.has-error, select.has-error {
 .btn-sm { padding: 7px 12px; font-size: 12.5px; }
 .btn-xs { padding: 4px 10px; font-size: 11.5px; border-radius: 999px; }
 .btn-block { width: 100%; justify-content: center; }
+.btn:active:not(:disabled), .icon-btn:active:not(:disabled), .unit-toggle button:active:not(:disabled) { transform: translateY(1px); filter: brightness(.94); }
+button:focus-visible, a:focus-visible { outline: 2px solid var(--primary); outline-offset: 3px; }
 
 .icon-btn {
   border: 1px solid var(--border);
@@ -786,6 +788,7 @@ input, select, textarea {
   transition: border-color .15s, box-shadow .15s;
 }
 input::placeholder, textarea::placeholder { color: var(--text-subtle); }
+input:hover:not(:disabled), select:hover:not(:disabled), textarea:hover:not(:disabled) { border-color: var(--border-strong); }
 input:focus, select:focus, textarea:focus {
   outline: none;
   border-color: var(--primary);
