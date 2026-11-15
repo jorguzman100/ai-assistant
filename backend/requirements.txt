@@ -2,4 +2,5 @@
 fastapi
 pydantic
 psycopg[binary]
+argon2-cffi
 uvicorn[standard]

@@ -1,5 +1,10 @@
 # Start the database and both development servers with one command
 services:
+  mailpit:
+    image: axllent/mailpit:latest
+    ports:
+      - "8025:8025"
+
   db:
     image: pgvector/pgvector:pg18
     environment:
@@ -27,6 +32,8 @@ services:
     depends_on:
       db:
         condition: service_healthy
+      mailpit:
+        condition: service_started
 
   frontend:
     build: ./frontend

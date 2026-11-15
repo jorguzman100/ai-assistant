@@ -1,11 +1,43 @@
-# Start the database bootstrap and expose the scaffold health endpoint
+# Run the schema bootstrap and expose the health and authentication API
+import base64
+import hashlib
+import hmac
+import json
+import re
+import secrets
+import smtplib
+import ssl
+import struct
+import time
+import uuid
+import urllib.error
+import urllib.parse
+import urllib.request
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from email.message import EmailMessage
 
-from fastapi import FastAPI
+from argon2 import PasswordHasher
+from argon2.exceptions import VerifyMismatchError
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+from starlette.responses import RedirectResponse
 
 from app.bootstrap import bootstrap
-from app.config import APP_ENV
+from app.config import APP_ENV, AUTH_SECRET, EMAIL_PREVIEW, FRONTEND_URL, BACKEND_URL, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET, SMTP_FROM, SMTP_HOST, SMTP_PASSWORD, SMTP_PORT, SMTP_USERNAME
+from app.db import get_conn
+
+password_hasher = PasswordHasher()
+access_seconds = 15 * 60
+refresh_days = 7
+verification_hours = 24
+reset_minutes = 30
+
+
+# Check the basic email shape using Python's built-in regular expressions
+def valid_email(value):
+    return bool(re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", value.strip()))
 
 
 # Finish the schema and seed transaction before accepting requests
@@ -24,7 +56,533 @@ app.add_middleware(
 )
 
 
+class RegisterInput(BaseModel):
+    display_name: str = Field(min_length=1, max_length=120)
+    email: str = Field(min_length=3, max_length=320)
+    password: str = Field(min_length=8, max_length=256)
+    totp_enabled: bool = False
+
+
+class LoginInput(BaseModel):
+    email: str = Field(min_length=3, max_length=320)
+    password: str
+    totp_code: str | None = None
+
+
+class TokenInput(BaseModel):
+    token: str
+
+
+class ResetInput(BaseModel):
+    token: str
+    password: str = Field(min_length=8, max_length=256)
+
+
+class EmailInput(BaseModel):
+    email: str = Field(min_length=3, max_length=320)
+
+
+class TotpConfirmInput(BaseModel):
+    setup_token: str
+    code: str = Field(min_length=6, max_length=6)
+
+
+class TotpLoginInput(BaseModel):
+    challenge_token: str
+    code: str = Field(min_length=6, max_length=6)
+
+
+# Hash one-time tokens before storing or looking them up
+def token_hash(value):
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+# Encode JWT parts with URL-safe base64 without padding
+def encode_part(value):
+    raw = json.dumps(value, separators=(",", ":")).encode()
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
+# Sign a short-lived access token with the configured application secret
+def create_access_token(user):
+    now = int(datetime.now(timezone.utc).timestamp())
+    header = encode_part({"alg": "HS256", "typ": "JWT"})
+    payload = encode_part({"sub": str(user["id"]), "email": user["email"], "iat": now, "exp": now + access_seconds})
+    unsigned = f"{header}.{payload}"
+    signature = hmac.new(AUTH_SECRET.encode(), unsigned.encode(), hashlib.sha256).digest()
+    return f"{unsigned}.{base64.urlsafe_b64encode(signature).rstrip(b'=').decode()}"
+
+
+# Verify access token signature and expiration before loading its account
+def get_authenticated_user(authorization):
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Sign in to continue.")
+    token = authorization[7:]
+    try:
+        header, payload, signature = token.split(".")
+        unsigned = f"{header}.{payload}"
+        expected = base64.urlsafe_b64encode(hmac.new(AUTH_SECRET.encode(), unsigned.encode(), hashlib.sha256).digest()).rstrip(b"=").decode()
+        if not hmac.compare_digest(signature, expected):
+            raise ValueError("bad signature")
+        data = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        if data["exp"] <= int(datetime.now(timezone.utc).timestamp()):
+            raise ValueError("expired token")
+    except (ValueError, KeyError, json.JSONDecodeError):
+        raise HTTPException(status_code=401, detail="Your session has expired. Sign in again.")
+    with get_conn() as conn:
+        user = conn.execute("SELECT id, email, email_verified, display_name, totp_enabled FROM users WHERE id = %s", (data["sub"],)).fetchone()
+    if not user or not user["email_verified"]:
+        raise HTTPException(status_code=403, detail="Verify your email before continuing.")
+    return user
+
+
+# Create an opaque rotating refresh token and a short-lived access token
+def issue_session(conn, user):
+    refresh_token = secrets.token_urlsafe(48)
+    expires_at = datetime.now(timezone.utc) + timedelta(days=refresh_days)
+    conn.execute(
+        "INSERT INTO refresh_tokens (id, user_id, token_hash, expires_at) VALUES (%s, %s, %s, %s)",
+        (uuid.uuid4(), user["id"], token_hash(refresh_token), expires_at),
+    )
+    return {"access_token": create_access_token(user), "refresh_token": refresh_token, "token_type": "bearer", "expires_in": access_seconds, "user": {"id": str(user["id"]), "email": user["email"], "display_name": user["display_name"], "email_verified": user["email_verified"], "totp_enabled": user["totp_enabled"]}}
+
+
+# Store an expiring, single-use email verification or reset token
+def create_email_token(conn, user_id, purpose, expires_at):
+    raw_token = secrets.token_urlsafe(32)
+    conn.execute(
+        "INSERT INTO auth_tokens (id, user_id, purpose, token_hash, expires_at) VALUES (%s, %s, %s, %s, %s)",
+        (uuid.uuid4(), user_id, purpose, token_hash(raw_token), expires_at),
+    )
+    return raw_token
+
+
+# Make a six-digit TOTP value for the current thirty-second time window
+def totp_value(secret, timestamp=None):
+    timestamp = timestamp or time.time()
+    key = base64.b32decode(secret + "=" * (-len(secret) % 8))
+    counter = int(timestamp // 30)
+    digest = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+    offset = digest[-1] & 15
+    number = struct.unpack(">I", digest[offset:offset + 4])[0] & 0x7fffffff
+    return str(number % 1_000_000).zfill(6)
+
+
+# Accept a TOTP value within one thirty-second window of the current time
+def valid_totp(secret, code):
+    if not code or not code.isdigit() or len(code) != 6:
+        return False
+    now = time.time()
+    return any(hmac.compare_digest(totp_value(secret, now + offset * 30), code) for offset in (-1, 0, 1))
+
+
+# Save the authenticator secret encrypted by PostgreSQL's built-in pgcrypto extension
+def encrypt_totp_secret(conn, secret):
+    return conn.execute("SELECT pgp_sym_encrypt(%s, %s) AS secret", (secret, AUTH_SECRET)).fetchone()["secret"]
+
+
+# Read the encrypted authenticator secret only for a verified setup or login flow
+def decrypt_totp_secret(conn, encrypted):
+    return conn.execute("SELECT pgp_sym_decrypt(%s, %s) AS secret", (encrypted, AUTH_SECRET)).fetchone()["secret"]
+
+
+# Send a token link through configured SMTP or return it in local email preview
+def send_auth_email(address, subject, message, path, token):
+    link = f"{FRONTEND_URL.rstrip('/')}{path}?token={token}"
+    if (SMTP_HOST or SMTP_FROM or SMTP_USERNAME or SMTP_PASSWORD) and not (SMTP_HOST and SMTP_FROM):
+        raise HTTPException(status_code=503, detail="SMTP_HOST and SMTP_FROM are both required in .env to send email.")
+    if SMTP_HOST and SMTP_FROM:
+        email = EmailMessage()
+        email["Subject"] = subject
+        email["From"] = SMTP_FROM
+        email["To"] = address
+        email.set_content(f"{message}\n\n{link}\n")
+        try:
+            port = int(SMTP_PORT or 587)
+        except ValueError as error:
+            raise HTTPException(status_code=503, detail="SMTP_PORT must be a number, usually 587.") from error
+        try:
+            if SMTP_HOST == "mailpit":
+                with smtplib.SMTP(SMTP_HOST, port) as server:
+                    server.send_message(email)
+            elif port == 465:
+                with smtplib.SMTP_SSL(SMTP_HOST, port, context=ssl.create_default_context()) as server:
+                    if SMTP_USERNAME:
+                        server.login(SMTP_USERNAME, SMTP_PASSWORD)
+                    server.send_message(email)
+            else:
+                with smtplib.SMTP(SMTP_HOST, port) as server:
+                    server.starttls(context=ssl.create_default_context())
+                    if SMTP_USERNAME:
+                        server.login(SMTP_USERNAME, SMTP_PASSWORD)
+                    server.send_message(email)
+            return {"delivery": "email", "link": None}
+        except (OSError, smtplib.SMTPException) as error:
+            raise HTTPException(status_code=502, detail="Email could not be sent. Check the SMTP settings in .env.") from error
+    if APP_ENV != "production" and EMAIL_PREVIEW.lower() == "true":
+        return {"delivery": "preview", "link": link}
+    raise HTTPException(status_code=503, detail="Email delivery is not configured.")
+
+
+# Call a trusted HTTPS JSON endpoint for OAuth code exchange and profile lookup
+def oauth_request(url, data=None, headers=None):
+    request_headers = {"Accept": "application/json", **(headers or {})}
+    body = None
+    if data is not None:
+        body = urllib.parse.urlencode(data).encode()
+        request_headers["Content-Type"] = "application/x-www-form-urlencoded"
+    request = urllib.request.Request(url, data=body, headers=request_headers)
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            return json.loads(response.read().decode())
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as error:
+        raise HTTPException(status_code=502, detail="The sign-in provider could not be reached. Try again.") from error
+
+
+# Sign short-lived OAuth state data into a secure, HTTP-only browser cookie
+def sign_oauth_state(payload):
+    encoded = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode()).rstrip(b"=").decode()
+    signature = hmac.new(AUTH_SECRET.encode(), encoded.encode(), hashlib.sha256).digest()
+    return f"{encoded}.{base64.urlsafe_b64encode(signature).rstrip(b'=').decode()}"
+
+
+# Verify the signed state cookie and its short expiration
+def read_oauth_state(value):
+    try:
+        encoded, signature = value.split(".")
+        expected = base64.urlsafe_b64encode(hmac.new(AUTH_SECRET.encode(), encoded.encode(), hashlib.sha256).digest()).rstrip(b"=").decode()
+        if not hmac.compare_digest(signature, expected):
+            raise ValueError("bad signature")
+        payload = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
+        if payload["expires"] < int(time.time()):
+            raise ValueError("expired state")
+        return payload
+    except (ValueError, KeyError, json.JSONDecodeError):
+        raise HTTPException(status_code=400, detail="Sign-in expired. Please try again.")
+
+
 # Report the runtime environment
 @app.get("/api/health")
 def health():
     return {"status": "ok", "env": APP_ENV}
+
+
+# Create an account and send or preview its verification link
+@app.post("/api/auth/register")
+def register(data: RegisterInput):
+    if not valid_email(data.email):
+        raise HTTPException(status_code=422, detail="Enter a valid email address.")
+    email = str(data.email).lower()
+    with get_conn() as conn:
+        exists = conn.execute("SELECT id FROM users WHERE email = %s", (email,)).fetchone()
+        if exists:
+            raise HTTPException(status_code=409, detail="An account with this email already exists.")
+        if not data.display_name.strip():
+            raise HTTPException(status_code=422, detail="Tell us how to address you.")
+        user_id = uuid.uuid4()
+        totp_secret = base64.b32encode(secrets.token_bytes(20)).decode().rstrip("=") if data.totp_enabled else None
+        encrypted_secret = encrypt_totp_secret(conn, totp_secret) if totp_secret else None
+        user = conn.execute(
+            "INSERT INTO users (id, email, password_hash, display_name, totp_secret_enc, totp_enabled) VALUES (%s, %s, %s, %s, %s, false) RETURNING id, email, email_verified, display_name, totp_enabled",
+            (user_id, email, password_hasher.hash(data.password), data.display_name.strip(), encrypted_secret),
+        ).fetchone()
+        token = create_email_token(conn, user_id, "email_verification", datetime.now(timezone.utc) + timedelta(hours=verification_hours))
+        delivery = send_auth_email(user["email"], "Verify your WellnessAI email", "Use this link to verify your email address. The link expires in 24 hours.", "/verify", token)
+    message = "Verification email sent. Check your inbox." if delivery["delivery"] == "email" else "Local email preview only. No email was sent. Open the link below to verify your account."
+    return {"message": message, "email": user["email"], "delivery": delivery["delivery"], "verification_link": delivery["link"]}
+
+
+# Verify the email address with a valid, unused token
+@app.post("/api/auth/verify-email")
+def verify_email(data: TokenInput):
+    with get_conn() as conn:
+        row = conn.execute("SELECT id, user_id FROM auth_tokens WHERE purpose = 'email_verification' AND token_hash = %s AND used_at IS NULL AND expires_at > now()", (token_hash(data.token),)).fetchone()
+        if not row:
+            raise HTTPException(status_code=400, detail="This verification link is invalid or expired.")
+        conn.execute("UPDATE auth_tokens SET used_at = now() WHERE id = %s", (row["id"],))
+        user = conn.execute("UPDATE users SET email_verified = true WHERE id = %s RETURNING id, email, email_verified, display_name, totp_enabled, totp_secret_enc", (row["user_id"],)).fetchone()
+        if user["totp_secret_enc"] and not user["totp_enabled"]:
+            setup_token = create_email_token(conn, user["id"], "totp_setup", datetime.now(timezone.utc) + timedelta(minutes=10))
+            secret = decrypt_totp_secret(conn, user["totp_secret_enc"])
+            label = urllib.parse.quote(f"WellnessAI:{user['email']}")
+            uri = f"otpauth://totp/{label}?secret={secret}&issuer=WellnessAI&algorithm=SHA1&digits=6&period=30"
+            return {"totp_setup_required": True, "setup_token": setup_token, "secret": secret, "otpauth_uri": uri}
+        session = issue_session(conn, user)
+    return session
+
+
+# Enable two-factor only after the user confirms a real authenticator code
+@app.post("/api/auth/totp/confirm")
+def confirm_totp(data: TotpConfirmInput):
+    with get_conn() as conn:
+        row = conn.execute("SELECT id, user_id FROM auth_tokens WHERE purpose = 'totp_setup' AND token_hash = %s AND used_at IS NULL AND expires_at > now()", (token_hash(data.setup_token),)).fetchone()
+        if not row:
+            raise HTTPException(status_code=400, detail="Two-factor setup expired. Verify your email again.")
+        user = conn.execute("SELECT id, email, email_verified, display_name, totp_enabled, totp_secret_enc FROM users WHERE id = %s", (row["user_id"],)).fetchone()
+        if not user or not user["email_verified"] or not user["totp_secret_enc"]:
+            raise HTTPException(status_code=400, detail="Two-factor setup is not available for this account.")
+        secret = decrypt_totp_secret(conn, user["totp_secret_enc"])
+        if not valid_totp(secret, data.code):
+            raise HTTPException(status_code=400, detail="That authenticator code is not correct. Try the current six-digit code.")
+        conn.execute("UPDATE auth_tokens SET used_at = now() WHERE id = %s", (row["id"],))
+        user = conn.execute("UPDATE users SET totp_enabled = true WHERE id = %s RETURNING id, email, email_verified, display_name, totp_enabled", (user["id"],)).fetchone()
+        session = issue_session(conn, user)
+    return session
+
+
+# Let the user skip optional two-factor setup and discard its pending secret
+@app.post("/api/auth/totp/skip")
+def skip_totp(data: TokenInput):
+    with get_conn() as conn:
+        row = conn.execute("SELECT id, user_id FROM auth_tokens WHERE purpose = 'totp_setup' AND token_hash = %s AND used_at IS NULL AND expires_at > now()", (token_hash(data.token),)).fetchone()
+        if not row:
+            raise HTTPException(status_code=400, detail="Two-factor setup expired. Verify your email again.")
+        conn.execute("UPDATE auth_tokens SET used_at = now() WHERE id = %s", (row["id"],))
+        user = conn.execute("UPDATE users SET totp_secret_enc = NULL, totp_enabled = false WHERE id = %s RETURNING id, email, email_verified, display_name, totp_enabled", (row["user_id"],)).fetchone()
+        session = issue_session(conn, user)
+    return session
+
+
+# Resend verification while invalidating older unused links
+@app.post("/api/auth/resend-verification")
+def resend_verification(data: EmailInput):
+    if not valid_email(data.email):
+        raise HTTPException(status_code=422, detail="Enter a valid email address.")
+    with get_conn() as conn:
+        user = conn.execute("SELECT id, email_verified FROM users WHERE email = %s", (str(data.email).lower(),)).fetchone()
+        if not user or user["email_verified"]:
+            return {"message": "If the account needs verification, a new link has been sent.", "verification_link": None}
+        conn.execute("UPDATE auth_tokens SET used_at = now() WHERE user_id = %s AND purpose = 'email_verification' AND used_at IS NULL", (user["id"],))
+        token = create_email_token(conn, user["id"], "email_verification", datetime.now(timezone.utc) + timedelta(hours=verification_hours))
+        delivery = send_auth_email(str(data.email), "Verify your WellnessAI email", "Use this link to verify your email address. The link expires in 24 hours.", "/verify", token)
+    message = "Verification email sent. Check your inbox." if delivery["delivery"] == "email" else "Local email preview only. No email was sent. Open the link below to verify your account."
+    return {"message": message, "delivery": delivery["delivery"], "verification_link": delivery["link"]}
+
+
+# Check password and the demo TOTP code shape before issuing a session
+@app.post("/api/auth/login")
+def login(data: LoginInput):
+    if not valid_email(data.email):
+        raise HTTPException(status_code=422, detail="Enter a valid email address.")
+    with get_conn() as conn:
+        user = conn.execute("SELECT id, email, email_verified, password_hash, display_name, totp_enabled, totp_secret_enc FROM users WHERE email = %s", (str(data.email).lower(),)).fetchone()
+        valid_password = False
+        if user and user["password_hash"]:
+            try:
+                valid_password = password_hasher.verify(user["password_hash"], data.password)
+            except VerifyMismatchError:
+                pass
+        if not valid_password:
+            raise HTTPException(status_code=401, detail="Email or password is incorrect.")
+        if user["totp_enabled"] and not user["totp_secret_enc"] and APP_ENV != "production":
+            # Clear the broken pre-enrollment state from development accounts created by the old stub
+            user = conn.execute("UPDATE users SET totp_enabled = false WHERE id = %s RETURNING id, email, email_verified, password_hash, display_name, totp_enabled, totp_secret_enc", (user["id"],)).fetchone()
+        if user["totp_enabled"]:
+            if not data.totp_code:
+                raise HTTPException(status_code=401, detail="Enter the 6-digit code from your authenticator.")
+            secret = decrypt_totp_secret(conn, user["totp_secret_enc"])
+            if not valid_totp(secret, data.totp_code):
+                raise HTTPException(status_code=401, detail="That authenticator code is not correct.")
+        if not user["email_verified"]:
+            raise HTTPException(status_code=403, detail="Verify your email before signing in.")
+        conn.execute("UPDATE users SET last_login_at = now() WHERE id = %s", (user["id"],))
+        return issue_session(conn, user)
+
+
+# Rotate the refresh token after invalidating the presented one
+@app.post("/api/auth/refresh")
+def refresh(data: TokenInput):
+    with get_conn() as conn:
+        row = conn.execute("SELECT id, user_id FROM refresh_tokens WHERE token_hash = %s AND revoked_at IS NULL AND expires_at > now()", (token_hash(data.token),)).fetchone()
+        if not row:
+            raise HTTPException(status_code=401, detail="Your session has expired. Sign in again.")
+        conn.execute("UPDATE refresh_tokens SET revoked_at = now() WHERE id = %s", (row["id"],))
+        user = conn.execute("SELECT id, email, email_verified, display_name, totp_enabled FROM users WHERE id = %s", (row["user_id"],)).fetchone()
+        if not user or not user["email_verified"]:
+            raise HTTPException(status_code=401, detail="Your session has expired. Sign in again.")
+        return issue_session(conn, user)
+
+
+# Revoke the current refresh token at sign out
+@app.post("/api/auth/logout")
+def logout(data: TokenInput):
+    with get_conn() as conn:
+        conn.execute("UPDATE refresh_tokens SET revoked_at = now() WHERE token_hash = %s AND revoked_at IS NULL", (token_hash(data.token),))
+    return {"message": "Signed out."}
+
+
+# Create a password reset link without revealing whether an email is registered
+@app.post("/api/auth/forgot-password")
+def forgot_password(data: EmailInput):
+    if not valid_email(data.email):
+        raise HTTPException(status_code=422, detail="Enter a valid email address.")
+    with get_conn() as conn:
+        user = conn.execute("SELECT id FROM users WHERE email = %s", (str(data.email).lower(),)).fetchone()
+        if not user:
+            return {"message": "If an account exists, a reset link has been sent.", "reset_link": None}
+        conn.execute("UPDATE auth_tokens SET used_at = now() WHERE user_id = %s AND purpose = 'password_reset' AND used_at IS NULL", (user["id"],))
+        token = create_email_token(conn, user["id"], "password_reset", datetime.now(timezone.utc) + timedelta(minutes=reset_minutes))
+        delivery = send_auth_email(str(data.email), "Reset your WellnessAI password", "Use this link to reset your password. The link expires in 30 minutes.", "/reset", token)
+    message = "If an account exists, a reset email has been sent." if delivery["delivery"] == "email" else "Local email preview only. No email was sent. Open the link below to reset your password."
+    return {"message": message, "delivery": delivery["delivery"], "reset_link": delivery["link"]}
+
+
+# Set a new password once using an unexpired reset token and revoke sessions
+@app.post("/api/auth/reset-password")
+def reset_password(data: ResetInput):
+    with get_conn() as conn:
+        row = conn.execute("SELECT id, user_id FROM auth_tokens WHERE purpose = 'password_reset' AND token_hash = %s AND used_at IS NULL AND expires_at > now()", (token_hash(data.token),)).fetchone()
+        if not row:
+            raise HTTPException(status_code=400, detail="This reset link is invalid or expired.")
+        conn.execute("UPDATE auth_tokens SET used_at = now() WHERE id = %s", (row["id"],))
+        conn.execute("UPDATE users SET password_hash = %s WHERE id = %s", (password_hasher.hash(data.password), row["user_id"]))
+        conn.execute("UPDATE refresh_tokens SET revoked_at = now() WHERE user_id = %s AND revoked_at IS NULL", (row["user_id"],))
+    return {"message": "Password updated. Please sign in."}
+
+
+# Read the configured client details for one of the two supported providers
+def oauth_settings(provider):
+    if provider == "google":
+        return GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET
+    return GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET
+
+
+# Start the provider's authorization-code flow with state and PKCE protection
+@app.get("/api/auth/oauth/{provider}/start")
+def start_oauth(provider: str):
+    if provider not in {"google", "github"}:
+        raise HTTPException(status_code=404, detail="Choose Google or GitHub.")
+    client_id, client_secret = oauth_settings(provider)
+    if not client_id or not client_secret:
+        url = f"{FRONTEND_URL}/?oauth_error={urllib.parse.quote(provider.title() + ' sign-in is not configured. Add its client ID and secret to .env.') }"
+        return RedirectResponse(url)
+
+    state = secrets.token_urlsafe(32)
+    verifier = secrets.token_urlsafe(48)
+    nonce = secrets.token_urlsafe(32)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+    callback_url = f"{BACKEND_URL.rstrip('/')}/api/auth/oauth/{provider}/callback"
+    if provider == "google":
+        authorize_url = "https://accounts.google.com/o/oauth2/v2/auth"
+        parameters = {"client_id": client_id, "redirect_uri": callback_url, "response_type": "code", "scope": "openid email profile", "state": state, "nonce": nonce, "code_challenge": challenge, "code_challenge_method": "S256", "prompt": "select_account"}
+    else:
+        authorize_url = "https://github.com/login/oauth/authorize"
+        parameters = {"client_id": client_id, "redirect_uri": callback_url, "scope": "read:user user:email", "state": state, "code_challenge": challenge, "code_challenge_method": "S256"}
+
+    response = RedirectResponse(f"{authorize_url}?{urllib.parse.urlencode(parameters)}")
+    response.set_cookie("oauth_flow", sign_oauth_state({"provider": provider, "state": state, "verifier": verifier, "nonce": nonce, "expires": int(time.time()) + 300}), httponly=True, secure=APP_ENV == "production", samesite="lax", max_age=300, path="/api/auth/oauth")
+    return response
+
+
+# Exchange a provider identity code for a short-lived app session exchange token
+def complete_oauth(provider, request, code, state, error):
+    cookie = request.cookies.get("oauth_flow")
+    if error or not code or not state or not cookie:
+        return RedirectResponse(f"{FRONTEND_URL}/?oauth_error={urllib.parse.quote(provider.title() + ' sign-in was cancelled or failed.')}")
+    flow = read_oauth_state(cookie)
+    if flow["provider"] != provider or not hmac.compare_digest(flow["state"], state):
+        raise HTTPException(status_code=400, detail="Sign-in check failed. Please try again.")
+    client_id, client_secret = oauth_settings(provider)
+    callback_url = f"{BACKEND_URL.rstrip('/')}/api/auth/oauth/{provider}/callback"
+
+    if provider == "google":
+        tokens = oauth_request("https://oauth2.googleapis.com/token", {"client_id": client_id, "client_secret": client_secret, "code": code, "code_verifier": flow["verifier"], "redirect_uri": callback_url, "grant_type": "authorization_code"})
+        access_token = tokens.get("access_token")
+        id_parts = tokens.get("id_token", "").split(".")
+        if not access_token or len(id_parts) != 3:
+            raise HTTPException(status_code=401, detail="Google did not return a valid identity token.")
+        try:
+            claims = json.loads(base64.urlsafe_b64decode(id_parts[1] + "=" * (-len(id_parts[1]) % 4)))
+        except (ValueError, json.JSONDecodeError) as error:
+            raise HTTPException(status_code=401, detail="Google did not return a valid identity token.") from error
+        if claims.get("iss") not in {"https://accounts.google.com", "accounts.google.com"} or claims.get("aud") != client_id or claims.get("nonce") != flow["nonce"] or int(claims.get("exp", 0)) <= int(time.time()) or claims.get("email_verified") not in {True, "true"}:
+            raise HTTPException(status_code=401, detail="Google could not verify this account.")
+        profile = oauth_request("https://openidconnect.googleapis.com/v1/userinfo", headers={"Authorization": f"Bearer {access_token}"})
+        if profile.get("sub") != claims.get("sub") or profile.get("email") != claims.get("email") or profile.get("email_verified") not in {True, "true"}:
+            raise HTTPException(status_code=401, detail="Google could not verify this account.")
+        identity = {"id": profile.get("sub"), "email": profile.get("email"), "name": profile.get("name") or profile.get("email")}
+    else:
+        tokens = oauth_request("https://github.com/login/oauth/access_token", {"client_id": client_id, "client_secret": client_secret, "code": code, "redirect_uri": callback_url, "code_verifier": flow["verifier"]})
+        access_token = tokens.get("access_token")
+        if not access_token:
+            raise HTTPException(status_code=401, detail="GitHub did not return an access token.")
+        headers = {"Authorization": f"Bearer {access_token}", "User-Agent": "WellnessAI", "X-GitHub-Api-Version": "2022-11-28"}
+        profile = oauth_request("https://api.github.com/user", headers=headers)
+        emails = oauth_request("https://api.github.com/user/emails", headers=headers)
+        email = next((item["email"] for item in emails if item.get("primary") and item.get("verified")), None)
+        if not email:
+            raise HTTPException(status_code=400, detail="Verify a primary email address in GitHub and try again.")
+        identity = {"id": str(profile["id"]), "email": email, "name": profile.get("name") or profile.get("login") or email}
+
+    if not identity.get("id") or not identity.get("email") or not valid_email(identity["email"]):
+        raise HTTPException(status_code=401, detail=f"{provider.title()} did not return a verified email address.")
+    with get_conn() as conn:
+        linked = conn.execute("SELECT users.id FROM oauth_accounts JOIN users ON users.id = oauth_accounts.user_id WHERE oauth_accounts.provider = %s AND oauth_accounts.provider_user_id = %s", (provider, identity["id"])).fetchone()
+        if linked:
+            user = conn.execute("SELECT id, email, email_verified, display_name, totp_enabled FROM users WHERE id = %s", (linked["id"],)).fetchone()
+        else:
+            user = conn.execute("SELECT id FROM users WHERE email = %s", (identity["email"].lower(),)).fetchone()
+            if user:
+                user = conn.execute("UPDATE users SET email_verified = true WHERE id = %s RETURNING id", (user["id"],)).fetchone()
+            else:
+                user = conn.execute("INSERT INTO users (id, email, email_verified, display_name) VALUES (%s, %s, true, %s) RETURNING id", (uuid.uuid4(), identity["email"].lower(), identity["name"])).fetchone()
+            conn.execute("INSERT INTO oauth_accounts (id, user_id, provider, provider_user_id) VALUES (%s, %s, %s, %s)", (uuid.uuid4(), user["id"], provider, identity["id"]))
+            user = conn.execute("SELECT id, email, email_verified, display_name, totp_enabled FROM users WHERE id = %s", (user["id"],)).fetchone()
+        exchange = create_email_token(conn, user["id"], "oauth_exchange", datetime.now(timezone.utc) + timedelta(minutes=2))
+    return RedirectResponse(f"{FRONTEND_URL}/?oauth_token={urllib.parse.quote(exchange)}")
+
+
+# Handle the Google sign-in redirect
+@app.get("/api/auth/oauth/google/callback")
+def google_oauth_callback(request: Request, code: str | None = None, state: str | None = None, error: str | None = None):
+    response = complete_oauth("google", request, code, state, error)
+    response.delete_cookie("oauth_flow", path="/api/auth/oauth")
+    return response
+
+
+# Handle the GitHub sign-in redirect
+@app.get("/api/auth/oauth/github/callback")
+def github_oauth_callback(request: Request, code: str | None = None, state: str | None = None, error: str | None = None):
+    response = complete_oauth("github", request, code, state, error)
+    response.delete_cookie("oauth_flow", path="/api/auth/oauth")
+    return response
+
+
+# Turn the one-time OAuth exchange code into the app's normal JWT session
+@app.post("/api/auth/oauth/exchange")
+def oauth_exchange(data: TokenInput):
+    with get_conn() as conn:
+        row = conn.execute("SELECT id, user_id FROM auth_tokens WHERE purpose = 'oauth_exchange' AND token_hash = %s AND used_at IS NULL AND expires_at > now()", (token_hash(data.token),)).fetchone()
+        if not row:
+            raise HTTPException(status_code=400, detail="Sign-in expired. Please try again.")
+        conn.execute("UPDATE auth_tokens SET used_at = now() WHERE id = %s", (row["id"],))
+        user = conn.execute("SELECT id, email, email_verified, display_name, totp_enabled FROM users WHERE id = %s", (row["user_id"],)).fetchone()
+        if user["totp_enabled"]:
+            challenge = create_email_token(conn, user["id"], "totp_login", datetime.now(timezone.utc) + timedelta(minutes=5))
+            return {"totp_required": True, "challenge_token": challenge, "user": {"email": user["email"], "display_name": user["display_name"]}}
+        session = issue_session(conn, user)
+    return session
+
+
+# Complete a provider sign-in that also has app two-factor enabled
+@app.post("/api/auth/totp/login")
+def totp_login(data: TotpLoginInput):
+    with get_conn() as conn:
+        row = conn.execute("SELECT id, user_id FROM auth_tokens WHERE purpose = 'totp_login' AND token_hash = %s AND used_at IS NULL AND expires_at > now()", (token_hash(data.challenge_token),)).fetchone()
+        if not row:
+            raise HTTPException(status_code=400, detail="Two-factor check expired. Sign in again.")
+        user = conn.execute("SELECT id, email, email_verified, display_name, totp_enabled, totp_secret_enc FROM users WHERE id = %s", (row["user_id"],)).fetchone()
+        if not user or not user["totp_enabled"] or not user["totp_secret_enc"]:
+            raise HTTPException(status_code=400, detail="Two-factor check is not available for this account.")
+        secret = decrypt_totp_secret(conn, user["totp_secret_enc"])
+        if not valid_totp(secret, data.code):
+            raise HTTPException(status_code=401, detail="That authenticator code is not correct.")
+        conn.execute("UPDATE auth_tokens SET used_at = now() WHERE id = %s", (row["id"],))
+        session = issue_session(conn, user)
+    return session
+
+
+# Return the signed-in user's basic account details
+@app.get("/api/auth/me")
+def me(authorization: str | None = Header(default=None)):
+    return get_authenticated_user(authorization)
