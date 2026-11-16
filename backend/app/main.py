@@ -20,14 +20,15 @@ from email.message import EmailMessage
 
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
+from psycopg.types.json import Jsonb
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from starlette.responses import RedirectResponse
 
-from app.bootstrap import bootstrap
+from app.database.bootstrap import bootstrap
 from app.config import APP_ENV, AUTH_SECRET, EMAIL_PREVIEW, FRONTEND_URL, BACKEND_URL, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET, SMTP_FROM, SMTP_HOST, SMTP_PASSWORD, SMTP_PORT, SMTP_USERNAME
-from app.db import get_conn
+from app.database.db import get_conn
 
 password_hasher = PasswordHasher()
 access_seconds = 15 * 60
@@ -45,6 +46,11 @@ def valid_email(value):
 @asynccontextmanager
 async def lifespan(app):
     bootstrap()
+    print("\033[96mWellnessAI services\033[0m", flush=True)
+    print(f"\033[92mFrontend  {FRONTEND_URL or 'http://localhost:5173'}\033[0m", flush=True)
+    print(f"\033[94mBackend   {BACKEND_URL or 'http://localhost:8000'}\033[0m", flush=True)
+    print("\033[95mMailpit   http://localhost:8025\033[0m", flush=True)
+    print("\033[90mPostgreSQL localhost:5432\033[0m", flush=True)
     yield
 
 
@@ -101,7 +107,7 @@ class ProfileInput(BaseModel):
     weight_kg: float = Field(gt=0, le=700)
     occupation_type: Literal["desk_job", "active_job", "mixed", "student", "retired", "other"] | None = None
     activity_level: Literal["sedentary", "light", "moderate", "active", "very_active"] | None = None
-    weekly_activity_days: int | None = Field(default=None, ge=0, le=7)
+    weekly_activity_sessions: int | None = Field(default=None, ge=0, le=7)
     avg_session_length: Literal["15_30", "30_60", "60_plus"] | None = None
     fitness_level: Literal["beginner", "intermediate", "advanced"] | None = None
     endurance_run_minutes: int | None = Field(default=None, ge=0, le=32767)
@@ -139,6 +145,34 @@ class ProfileUpdateInput(BaseModel):
     consents: ConsentInput | None = None
     profile: ProfileInput | None = None
     goals: list[GoalInput] | None = None
+
+
+class WeightLogInput(BaseModel):
+    weight_kg: float = Field(gt=0, le=500)
+    recorded_at: datetime | None = None
+    note: str | None = Field(default=None, max_length=1000)
+
+
+class ActivityLogInput(BaseModel):
+    activity_type: Literal["walk", "run", "cycle", "strength", "yoga", "swim", "sport", "other"]
+    intensity: Literal["light", "moderate", "vigorous"]
+    duration_minutes: int = Field(ge=1, le=600)
+    performed_at: datetime | None = None
+    note: str | None = Field(default=None, max_length=1000)
+    strength_pushups: int | None = Field(default=None, ge=0, le=32767)
+    strength_squats: int | None = Field(default=None, ge=0, le=32767)
+    endurance_run_minutes: int | None = Field(default=None, ge=0, le=32767)
+    endurance_walk_minutes: int | None = Field(default=None, ge=0, le=32767)
+    custom_activity: str | None = Field(default=None, max_length=80)
+
+
+class HabitLogInput(BaseModel):
+    habit_type: Literal["sleep_hours", "meditation_minutes", "water_glasses", "outdoor_minutes", "walking_minutes", "calm_minutes", "other"]
+    value: float = Field(ge=0, le=9999.99)
+    unit: str = Field(min_length=1, max_length=40)
+    logged_at: datetime | None = None
+    note: str | None = Field(default=None, max_length=1000)
+    custom_habit: str | None = Field(default=None, max_length=80)
 
 
 # Hash one-time tokens before storing or looking them up
@@ -637,13 +671,130 @@ def me(authorization: str | None = Header(default=None)):
     return get_authenticated_user(authorization)
 
 
+# Calculate current dashboard metrics from the saved profile, logs, and goals
+def recalculate_wellness_score(conn, user_id, persist=True):
+    profile = conn.execute("SELECT height_cm, weight_kg, strength_pushups, strength_squats, endurance_run_minutes FROM health_profiles WHERE user_id = %s", (user_id,)).fetchone() or {}
+    previous = conn.execute("SELECT * FROM health_metrics WHERE user_id = %s ORDER BY recorded_at DESC LIMIT 1", (user_id,)).fetchone()
+    if not previous and not profile:
+        return None
+    height_cm = float(profile.get("height_cm") or (previous or {}).get("height_cm") or 0)
+    weight = float(profile.get("weight_kg") or (previous or {}).get("weight_kg") or 0)
+    bmi = round(weight / ((height_cm / 100) ** 2), 1) if height_cm and weight else 0
+    bmi_score = round(max(0, 100 - abs(bmi - 21.75) * 5))
+    activity = conn.execute("SELECT COUNT(*) AS sessions, COALESCE(SUM(duration_minutes), 0) AS minutes FROM activity_logs WHERE user_id = %s AND performed_at >= date_trunc('week', now())", (user_id,)).fetchone()
+    activity_sessions = int(activity["sessions"])
+    activity_score = round(min(100, float(activity_sessions) / 5 * 100))
+    active_goals = conn.execute("SELECT metric, direction, start_value, target_value FROM goals WHERE user_id = %s AND status = 'active'", (user_id,)).fetchall()
+    week_habits = conn.execute("SELECT habit_type, AVG(value) AS average FROM habit_logs WHERE user_id = %s AND logged_at >= date_trunc('week', now()) GROUP BY habit_type", (user_id,)).fetchall()
+    habit_targets = {"sleep_hours": 8, "water_glasses": 8, "outdoor_minutes": 60, "meditation_minutes": 15, "walking_minutes": 30, "calm_minutes": 15}
+    habit_percentages = [min(100, float(row["average"]) / habit_targets[row["habit_type"]] * 100) for row in week_habits if row["habit_type"] in habit_targets]
+    habit_preferences = conn.execute("SELECT avg_sleep_hours, water_goal_glasses, meditation_minutes, outdoor_minutes FROM health_profiles WHERE user_id = %s", (user_id,)).fetchone() or {}
+    if not habit_percentages:
+        if habit_preferences.get("avg_sleep_hours"):
+            habit_percentages.append(min(100, float(habit_preferences["avg_sleep_hours"]) / 8 * 100))
+        habit_percentages.extend(min(100, float(habit_preferences[key]) / target * 100) for key, target in [("water_goal_glasses", 8), ("meditation_minutes", 15), ("outdoor_minutes", 60)] if habit_preferences.get(key))
+    habits_score = round(sum(habit_percentages) / len(habit_percentages)) if habit_percentages else 50
+    strength = (float(profile.get("strength_pushups") or 0) + float(profile.get("strength_squats") or 0)) / 2
+    current_wellness_score = float((previous or {}).get("wellness_score") or 0)
+    score = current_wellness_score
+    score_components = {"bmi": bmi_score, "activity": activity_score, "progress": 50, "habits": habits_score}
+    for _ in range(10):
+        progress_values = []
+        for goal in active_goals:
+            start, target = float(goal["start_value"]), float(goal["target_value"])
+            current = bmi if goal["metric"] == "bmi" else float(activity_sessions) if goal["metric"] == "activity_sessions" else strength if goal["metric"] == "strength" else float(profile.get("endurance_run_minutes") or 0) if goal["metric"] == "endurance_minutes" else current_wellness_score if goal["metric"] == "wellness_score" else weight if goal["metric"] == "weight_kg" else start
+            span = abs(target - start)
+            progress = (start - current) / span * 100 if goal["direction"] == "decrease" and span else (current - start) / span * 100 if span else 100
+            progress_values.append(max(0, min(100, progress)))
+        progress_score = round(sum(progress_values) / len(progress_values)) if progress_values else 50
+        score_components = {"bmi": bmi_score, "activity": activity_score, "progress": progress_score, "habits": habits_score}
+        next_score = round((bmi_score * 0.3) + (activity_score * 0.3) + (progress_score * 0.2) + (habits_score * 0.2))
+        if next_score == current_wellness_score:
+            score = next_score
+            break
+        current_wellness_score = next_score
+        score = next_score
+    bmi_class = "underweight" if bmi < 18.5 else "normal" if bmi < 25 else "overweight" if bmi < 30 else "obese"
+    if persist:
+        conn.execute("INSERT INTO health_metrics (user_id, recorded_at, weight_kg, height_cm, activity_sessions, session_minutes, bmi, bmi_class, wellness_score, score_components, note) VALUES (%s, now(), %s, %s, %s, %s, %s, %s, %s, %s, %s)", (user_id, weight, height_cm or None, activity_sessions, round(float(activity["minutes"]) / max(1, activity_sessions)), bmi, bmi_class, score, Jsonb(score_components), None))
+    return {"weight_kg": weight, "height_cm": height_cm or None, "activity_sessions": activity_sessions, "session_minutes": round(float(activity["minutes"]) / max(1, activity_sessions)), "bmi": bmi, "bmi_class": bmi_class, "wellness_score": score, "score_components": score_components}
+
+
+# Return only dashboard data belonging to the authenticated user
+@app.get("/api/dashboard")
+def dashboard(authorization: str | None = Header(default=None)):
+    user = get_authenticated_user(authorization)
+    user_id = user["id"]
+    with get_conn() as conn:
+        calculated_metric = recalculate_wellness_score(conn, user_id, persist=False)
+        metrics = conn.execute("SELECT * FROM health_metrics WHERE user_id = %s ORDER BY recorded_at DESC LIMIT 2", (user_id,)).fetchall()
+        profile = conn.execute("SELECT height_cm, strength_pushups, strength_squats, endurance_run_minutes FROM health_profiles WHERE user_id = %s", (user_id,)).fetchone() or {}
+        activities = conn.execute("SELECT activity_type, intensity, duration_minutes, performed_at, note FROM activity_logs WHERE user_id = %s AND performed_at >= date_trunc('week', now()) ORDER BY performed_at DESC", (user_id,)).fetchall()
+        habits = conn.execute("SELECT habit_type, AVG(value) AS average FROM habit_logs WHERE user_id = %s AND logged_at >= date_trunc('week', now()) GROUP BY habit_type", (user_id,)).fetchall()
+        goals = conn.execute("SELECT id, topic, metric, direction, start_value, target_value, status FROM goals WHERE user_id = %s AND status = 'active' ORDER BY created_at", (user_id,)).fetchall()
+        recent_metrics = conn.execute("SELECT id, weight_kg, recorded_at FROM health_metrics WHERE user_id = %s ORDER BY recorded_at DESC LIMIT 8", (user_id,)).fetchall()
+        achievements = conn.execute("SELECT a.id, a.code, a.title, a.description, a.icon, a.topic, (ua.id IS NOT NULL) AS reached FROM achievements a LEFT JOIN user_achievements ua ON ua.achievement_id = a.id AND ua.user_id = %s ORDER BY a.created_at", (user_id,)).fetchall()
+        insights = conn.execute("SELECT id, topic, observation, recommendation, impact, created_at FROM ai_insights WHERE user_id = %s ORDER BY created_at DESC LIMIT 5", (user_id,)).fetchall()
+        recommendations = conn.execute("SELECT r.id, r.title, r.body, r.priority, r.created_at, i.topic, i.observation, i.impact FROM ai_recommendations r JOIN ai_insights i ON i.id = r.insight_id WHERE r.user_id = %s AND r.dismissed_at IS NULL ORDER BY r.created_at DESC LIMIT 5", (user_id,)).fetchall()
+        account = conn.execute("SELECT unit_preference, display_name, email FROM users WHERE id = %s", (user_id,)).fetchone()
+    latest = dict(metrics[0]) if metrics else calculated_metric
+    if latest and calculated_metric:
+        latest.update(calculated_metric)
+    previous = dict(metrics[1]) if len(metrics) > 1 else None
+    if latest and not latest.get("height_cm"):
+        latest["height_cm"] = profile.get("height_cm")
+    return {"user": account, "profile": profile, "unit_preference": account["unit_preference"] if account else "metric", "latest_metric": latest, "previous_metric": previous, "recent_metrics": [dict(row) for row in reversed(recent_metrics)], "activity_logs": [dict(row) for row in activities], "habit_averages": {row["habit_type"]: float(row["average"]) for row in habits}, "goals": [dict(row) for row in goals], "achievements": [dict(row) for row in achievements], "insights": [dict(row) for row in insights], "recommendations": [dict(row) for row in recommendations]}
+
+
+# Store a normalized weight and write the recalculated wellness score
+@app.post("/api/health-metrics")
+def create_health_metric(data: WeightLogInput, authorization: str | None = Header(default=None)):
+    user = get_authenticated_user(authorization)
+    with get_conn() as conn:
+        profile = conn.execute("SELECT height_cm FROM health_profiles WHERE user_id = %s", (user["id"],)).fetchone() or {}
+        height = float(profile.get("height_cm") or 0)
+        if not height:
+            raise HTTPException(status_code=400, detail="Complete your height in onboarding before logging weight.")
+        bmi = round(data.weight_kg / ((height / 100) ** 2), 1)
+        conn.execute("INSERT INTO health_metrics (user_id, recorded_at, weight_kg, height_cm, bmi, bmi_class, note) VALUES (%s, %s, %s, %s, %s, %s, %s)", (user["id"], data.recorded_at or datetime.now(timezone.utc), data.weight_kg, height, bmi, "underweight" if bmi < 18.5 else "normal" if bmi < 25 else "overweight" if bmi < 30 else "obese", data.note))
+        conn.execute("UPDATE health_profiles SET weight_kg = %s, updated_at = now() WHERE user_id = %s", (data.weight_kg, user["id"]))
+        recalculate_wellness_score(conn, user["id"])
+    return {"saved": True}
+
+
+# Store an activity session and update fitness profile values when supplied
+@app.post("/api/activity-logs")
+def create_activity_log(data: ActivityLogInput, authorization: str | None = Header(default=None)):
+    user = get_authenticated_user(authorization)
+    with get_conn() as conn:
+        note = f"{data.custom_activity}: {data.note}" if data.custom_activity and data.note else data.custom_activity or data.note
+        conn.execute("INSERT INTO activity_logs (user_id, activity_type, intensity, duration_minutes, performed_at, note) VALUES (%s, %s, %s, %s, %s, %s)", (user["id"], data.activity_type, data.intensity, data.duration_minutes, data.performed_at or datetime.now(timezone.utc), note))
+        if data.strength_pushups is not None or data.strength_squats is not None:
+            conn.execute("UPDATE health_profiles SET strength_pushups = COALESCE(%s, strength_pushups), strength_squats = COALESCE(%s, strength_squats), updated_at = now() WHERE user_id = %s", (data.strength_pushups, data.strength_squats, user["id"]))
+        if data.endurance_run_minutes is not None or data.endurance_walk_minutes is not None:
+            conn.execute("UPDATE health_profiles SET endurance_run_minutes = COALESCE(%s, endurance_run_minutes), endurance_walk_minutes = COALESCE(%s, endurance_walk_minutes), updated_at = now() WHERE user_id = %s", (data.endurance_run_minutes, data.endurance_walk_minutes, user["id"]))
+        recalculate_wellness_score(conn, user["id"])
+    return {"saved": True}
+
+
+# Store a lifestyle habit and write the recalculated wellness score
+@app.post("/api/habit-logs")
+def create_habit_log(data: HabitLogInput, authorization: str | None = Header(default=None)):
+    user = get_authenticated_user(authorization)
+    with get_conn() as conn:
+        note = f"{data.custom_habit}: {data.note}" if data.custom_habit and data.note else data.custom_habit or data.note
+        conn.execute("INSERT INTO habit_logs (user_id, habit_type, value, unit, logged_at, note) VALUES (%s, %s, %s, %s, %s, %s)", (user["id"], data.habit_type, data.value, data.unit, data.logged_at or datetime.now(timezone.utc), note))
+        recalculate_wellness_score(conn, user["id"])
+    return {"saved": True}
+
+
 # Return onboarding data and use accepted consent plus core profile values as completion state
 @app.get("/api/profile")
 def get_profile(authorization: str | None = Header(default=None)):
     user = get_authenticated_user(authorization)
     with get_conn() as conn:
         profile = conn.execute(
-            "SELECT age, gender, height_cm, weight_kg, target_weight_kg, occupation_type, activity_level, weekly_activity_days, avg_session_length, fitness_level, endurance_run_minutes, endurance_walk_minutes, strength_pushups, strength_squats, preferred_environment, preferred_time_of_day, exercise_types, avg_sleep_hours, water_goal_glasses, meditation_minutes, outdoor_minutes, dietary_preferences, dietary_restrictions, health_limitations FROM health_profiles WHERE user_id = %s",
+            "SELECT age, gender, height_cm, weight_kg, target_weight_kg, occupation_type, activity_level, weekly_activity_sessions, avg_session_length, fitness_level, endurance_run_minutes, endurance_walk_minutes, strength_pushups, strength_squats, preferred_environment, preferred_time_of_day, exercise_types, avg_sleep_hours, water_goal_glasses, meditation_minutes, outdoor_minutes, dietary_preferences, dietary_restrictions, health_limitations FROM health_profiles WHERE user_id = %s",
             (user["id"],),
         ).fetchone()
         goals = conn.execute(
@@ -678,7 +829,7 @@ def get_profile(authorization: str | None = Header(default=None)):
 @app.put("/api/profile")
 def update_profile(data: ProfileUpdateInput, authorization: str | None = Header(default=None)):
     user = get_authenticated_user(authorization)
-    if data.consents is None and data.profile is None:
+    if data.consents is None and data.profile is None and data.goals is None:
         raise HTTPException(status_code=422, detail="Submit consent or profile data.")
     if data.consents and (not data.consents.terms_of_service or not data.consents.health_data):
         raise HTTPException(status_code=422, detail="Terms of service and health data processing consent are required.")
@@ -699,21 +850,23 @@ def update_profile(data: ProfileUpdateInput, authorization: str | None = Header(
             conn.execute("UPDATE users SET unit_preference = %s, updated_at = now() WHERE id = %s", (profile.pop("unit_preference"), user["id"]))
             values = (
                 profile["age"], profile["gender"], profile["height_cm"], profile["weight_kg"], profile["occupation_type"],
-                profile["activity_level"], profile["weekly_activity_days"], profile["avg_session_length"], profile["fitness_level"],
+                profile["activity_level"], profile["weekly_activity_sessions"], profile["avg_session_length"], profile["fitness_level"],
                 profile["endurance_run_minutes"], profile["endurance_walk_minutes"], profile["strength_pushups"], profile["strength_squats"],
                 profile["preferred_environment"], profile["preferred_time_of_day"], profile["exercise_types"], profile["avg_sleep_hours"],
                 profile["water_goal_glasses"], profile["meditation_minutes"], profile["outdoor_walking_minutes"], profile["outdoor_walking_minutes"],
                 profile["dietary_preferences"], profile["dietary_restrictions"], profile["health_limitations"], user["id"],
             )
             conn.execute(
-                "INSERT INTO health_profiles (age, gender, height_cm, weight_kg, occupation_type, activity_level, weekly_activity_days, avg_session_length, fitness_level, endurance_run_minutes, endurance_walk_minutes, strength_pushups, strength_squats, preferred_environment, preferred_time_of_day, exercise_types, avg_sleep_hours, water_goal_glasses, meditation_minutes, outdoor_minutes, walking_minutes, dietary_preferences, dietary_restrictions, health_limitations, user_id) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::exercise_type_t[], %s, %s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT (user_id) DO UPDATE SET age = EXCLUDED.age, gender = EXCLUDED.gender, height_cm = EXCLUDED.height_cm, weight_kg = EXCLUDED.weight_kg, occupation_type = EXCLUDED.occupation_type, activity_level = EXCLUDED.activity_level, weekly_activity_days = EXCLUDED.weekly_activity_days, avg_session_length = EXCLUDED.avg_session_length, fitness_level = EXCLUDED.fitness_level, endurance_run_minutes = EXCLUDED.endurance_run_minutes, endurance_walk_minutes = EXCLUDED.endurance_walk_minutes, strength_pushups = EXCLUDED.strength_pushups, strength_squats = EXCLUDED.strength_squats, preferred_environment = EXCLUDED.preferred_environment, preferred_time_of_day = EXCLUDED.preferred_time_of_day, exercise_types = EXCLUDED.exercise_types, avg_sleep_hours = EXCLUDED.avg_sleep_hours, water_goal_glasses = EXCLUDED.water_goal_glasses, meditation_minutes = EXCLUDED.meditation_minutes, outdoor_minutes = EXCLUDED.outdoor_minutes, walking_minutes = EXCLUDED.walking_minutes, dietary_preferences = EXCLUDED.dietary_preferences, dietary_restrictions = EXCLUDED.dietary_restrictions, health_limitations = EXCLUDED.health_limitations, updated_at = now()",
+                "INSERT INTO health_profiles (age, gender, height_cm, weight_kg, occupation_type, activity_level, weekly_activity_sessions, avg_session_length, fitness_level, endurance_run_minutes, endurance_walk_minutes, strength_pushups, strength_squats, preferred_environment, preferred_time_of_day, exercise_types, avg_sleep_hours, water_goal_glasses, meditation_minutes, outdoor_minutes, walking_minutes, dietary_preferences, dietary_restrictions, health_limitations, user_id) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::exercise_type_t[], %s, %s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT (user_id) DO UPDATE SET age = EXCLUDED.age, gender = EXCLUDED.gender, height_cm = EXCLUDED.height_cm, weight_kg = EXCLUDED.weight_kg, occupation_type = EXCLUDED.occupation_type, activity_level = EXCLUDED.activity_level, weekly_activity_sessions = EXCLUDED.weekly_activity_sessions, avg_session_length = EXCLUDED.avg_session_length, fitness_level = EXCLUDED.fitness_level, endurance_run_minutes = EXCLUDED.endurance_run_minutes, endurance_walk_minutes = EXCLUDED.endurance_walk_minutes, strength_pushups = EXCLUDED.strength_pushups, strength_squats = EXCLUDED.strength_squats, preferred_environment = EXCLUDED.preferred_environment, preferred_time_of_day = EXCLUDED.preferred_time_of_day, exercise_types = EXCLUDED.exercise_types, avg_sleep_hours = EXCLUDED.avg_sleep_hours, water_goal_glasses = EXCLUDED.water_goal_glasses, meditation_minutes = EXCLUDED.meditation_minutes, outdoor_minutes = EXCLUDED.outdoor_minutes, walking_minutes = EXCLUDED.walking_minutes, dietary_preferences = EXCLUDED.dietary_preferences, dietary_restrictions = EXCLUDED.dietary_restrictions, health_limitations = EXCLUDED.health_limitations, updated_at = now()",
                 values,
             )
-            if data.goals is not None:
-                conn.execute("DELETE FROM goals WHERE user_id = %s", (user["id"],))
-                for goal in data.goals:
-                    conn.execute(
-                        "INSERT INTO goals (id, user_id, topic, metric, direction, start_value, target_value) VALUES (%s, %s, %s, %s, %s, %s, %s)",
-                        (uuid.uuid4(), user["id"], goal.topic, goal.metric, goal.direction, goal.start_value, goal.target_value),
-                    )
+        if data.goals is not None:
+            conn.execute("DELETE FROM goals WHERE user_id = %s", (user["id"],))
+            for goal in data.goals:
+                conn.execute(
+                    "INSERT INTO goals (id, user_id, topic, metric, direction, start_value, target_value) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                    (uuid.uuid4(), user["id"], goal.topic, goal.metric, goal.direction, goal.start_value, goal.target_value),
+                )
+        if data.profile is not None or data.goals is not None:
+            recalculate_wellness_score(conn, user["id"])
     return {"saved": True}

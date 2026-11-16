@@ -1,0 +1,139 @@
+// Show the user's current wellness data and keep the log controls close by
+import { useEffect, useState } from 'react'
+import { api } from '../lib/api'
+import ActivityLogModal from '../components/ActivityLogModal'
+import LifestyleLogModal from '../components/LifestyleLogModal'
+import WeightLogModal from '../components/WeightLogModal'
+
+const activityIcons = { walk: '🚶', run: '🏃', cycle: '🚴', strength: '🏋️', yoga: '🧘', swim: '🏊', sport: '⚽', other: '➕' }
+
+function dateValue(value) {
+  return new Date(value).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
+}
+
+function displayWeight(value, unit) {
+  return unit === 'imperial' ? (Number(value) * 2.20462).toFixed(1) : Number(value).toFixed(1)
+}
+
+function goalLabel(goal) {
+  return ({ weight_kg: 'Weight loss', activity_sessions: 'Activity sessions', endurance_minutes: 'Endurance', wellness_score: 'Habits', strength: 'Muscle gain' })[goal.metric] || goal.metric
+}
+
+function Dashboard({ user }) {
+  const [data, setData] = useState(null)
+  const [modal, setModal] = useState('')
+  const [menuOpen, setMenuOpen] = useState(false)
+  const [sidebarOpen, setSidebarOpen] = useState(false)
+  const [toast, setToast] = useState('')
+  const unit = data?.unit_preference || 'metric'
+
+  async function refresh() {
+    setData(await api('/api/dashboard'))
+  }
+
+  useEffect(() => {
+    refresh().catch((error) => setToast(error.message))
+  }, [])
+
+  useEffect(() => {
+    function closeWithEscape(event) {
+      if (event.key === 'Escape') setModal('')
+    }
+    window.addEventListener('keydown', closeWithEscape)
+    return () => window.removeEventListener('keydown', closeWithEscape)
+  }, [])
+
+  async function saveEntry(path, body) {
+    try {
+      await api(path, { method: 'POST', body: JSON.stringify(body) })
+      setModal('')
+      await refresh()
+      setToast('Entry saved')
+      window.setTimeout(() => setToast(''), 2400)
+    } catch (error) {
+      setToast(error.message)
+      window.setTimeout(() => setToast(''), 4000)
+    }
+  }
+
+  if (!data) return <><header className="topbar"><button className="icon-btn" id="menu-toggle" aria-label="Toggle menu" onClick={() => { const open = !sidebarOpen; setSidebarOpen(open); document.getElementById('sidebar')?.classList.toggle('open', open) }}>☰</button><div className="topbar-title">Dashboard</div></header>{sidebarOpen && <button className="drawer-backdrop" aria-label="Close menu" onClick={() => { setSidebarOpen(false); document.getElementById('sidebar')?.classList.remove('open') }} />}<main className="view"><div className="empty">Loading your dashboard…</div></main></>
+
+  const metric = data.latest_metric || {
+    weight_kg: data.profile?.weight_kg || 0,
+    height_cm: data.profile?.height_cm || 0,
+    bmi: data.profile?.height_cm && data.profile?.weight_kg ? Number((data.profile.weight_kg / ((data.profile.height_cm / 100) ** 2)).toFixed(1)) : 0,
+    wellness_score: 0,
+    score_components: { bmi: 0, activity: 0, progress: 0, habits: 0 },
+    activity_sessions: 0,
+  }
+  const previous = data.previous_metric || metric
+  const score = metric?.wellness_score || 0
+  const scoreColor = score >= 75 ? '#10b981' : score >= 50 ? '#f59e0b' : '#ef4444'
+  const components = metric?.score_components || { bmi: 0, activity: 0, progress: 0, habits: 0 }
+  const bmi = Number(metric?.bmi || 0)
+  const bmiMeta = bmi < 18.5 ? ['Underweight', 'badge-info'] : bmi < 25 ? ['Normal', 'badge-success'] : bmi < 30 ? ['Overweight', 'badge-warning'] : ['Obese', 'badge-danger']
+  const bmiPct = Math.max(0, Math.min(100, ((bmi - 15) / 25) * 100))
+  const thisWeek = data.activity_logs || []
+  const activityRows = Object.entries(thisWeek.reduce((grouped, activity) => {
+    const current = grouped[activity.activity_type] || { count: 0, minutes: 0 }
+    grouped[activity.activity_type] = { count: current.count + 1, minutes: current.minutes + activity.duration_minutes }
+    return grouped
+  }, {})).sort((a, b) => b[1].minutes - a[1].minutes)
+  const totalMinutes = thisWeek.reduce((sum, activity) => sum + activity.duration_minutes, 0)
+  const habitSpecs = [
+    ['sleep_hours', '😴', 'Sleep', 'h', 8, 'lifestyle'],
+    ['water_glasses', '💧', 'Water', 'glasses', 8, 'bmi'],
+    ['outdoor_minutes', '🌳', 'Outdoors', 'min', 60, 'activity'],
+    ['meditation_minutes', '🧘', 'Meditation', 'min', 15, 'general'],
+  ]
+  const goals = data.goals || []
+  const achievements = data.achievements || []
+  const unlocked = achievements.filter((achievement) => achievement.reached).length
+  const scoreDifference = score - (previous?.wellness_score || score)
+  const weightDifference = Math.abs(Number(previous?.weight_kg || metric?.weight_kg || 0) - Number(metric?.weight_kg || 0)).toFixed(1)
+  const weightDirection = Number(previous?.weight_kg || 0) > Number(metric?.weight_kg || 0) ? 'down' : Number(previous?.weight_kg || 0) < Number(metric?.weight_kg || 0) ? 'up' : 'flat'
+  const dateRange = data.activity_logs?.length ? `${dateValue(data.activity_logs[data.activity_logs.length - 1].performed_at)} – ${dateValue(data.activity_logs[0].performed_at)}` : 'This week'
+
+  return <>
+    <header className="topbar">
+      <button className="icon-btn" id="menu-toggle" aria-label="Toggle menu" onClick={() => { const open = !sidebarOpen; setSidebarOpen(open); document.getElementById('sidebar')?.classList.toggle('open', open) }}>☰</button><div className="topbar-title">Dashboard</div>
+      <div className="topbar-actions">
+        <div className="add-menu">
+          <button className="btn btn-primary btn-sm add-menu-trigger" onClick={() => setMenuOpen(!menuOpen)} aria-expanded={menuOpen}>
+            <span className="add-plus">+</span><span className="add-label">Add entry</span><span className="add-caret">▾</span>
+          </button>
+          {menuOpen && <div className="add-menu-panel">
+            <button className="add-menu-item" onClick={() => { setModal('weight'); setMenuOpen(false) }}><span className="add-ico" data-topic="bmi">⚖️</span><span><span className="add-title">Log weight</span><span className="add-sub">Track a measurement</span></span></button>
+            <button className="add-menu-item" onClick={() => { setModal('activity'); setMenuOpen(false) }}><span className="add-ico" data-topic="activity">🏃</span><span><span className="add-title">Log activity</span><span className="add-sub">Session, strength &amp; endurance</span></span></button>
+            <button className="add-menu-item" onClick={() => { setModal('lifestyle'); setMenuOpen(false) }}><span className="add-ico" data-topic="lifestyle">💧</span><span><span className="add-title">Log lifestyle habit</span><span className="add-sub">Sleep, water, meditation…</span></span></button>
+          </div>}
+        </div>
+      </div>
+    </header>
+    {sidebarOpen && <button className="drawer-backdrop" aria-label="Close menu" onClick={() => { setSidebarOpen(false); document.getElementById('sidebar')?.classList.remove('open') }} />}
+    <main className="view">
+      <div className="wellness-hero" data-topic="general">
+        <div className="wellness-hero-head"><div className="wellness-hero-title">✨ Wellness score</div><div className="flex gap-8 center wrap"><span className="badge badge-muted">{scoreDifference >= 0 ? '▲ +' : '▼ '}{scoreDifference} this week</span></div></div>
+        <div className="wellness-hero-grid">
+          <div className="wellness-gauge"><div className="wellness-ring" style={{ background: `conic-gradient(${scoreColor} 0% ${score}%, var(--surface-2) ${score}% 100%)` }}><div className="wellness-ring-inner"><div><div className="wellness-ring-value">{score}</div><div className="wellness-ring-label">of 100</div></div></div></div><div className="wellness-legend">{score >= 75 ? 'Great — keep it up' : score >= 50 ? 'Good progress' : 'Needs improvement'}</div></div>
+          <div className="wellness-components">{[['bmi', 'BMI', '30%', '#3b82f6'], ['activity', 'Activity', '30%', '#10b981'], ['progress', 'Progress', '20%', '#f59e0b'], ['habits', 'Habits', '20%', '#a855f7']].map(([key, label, weight, color]) => <div className="wc-row" key={key}><div className="wc-label">{label} <span className="muted" style={{ fontWeight: 500 }}>({weight})</span></div><div className="wc-bar"><div className="wc-bar-fill" style={{ width: `${components[key] || 0}%`, background: color }} /></div><div className="wc-value">{components[key] || 0}</div></div>)}</div>
+        </div>
+      </div>
+      <div className="dashboard-row-3">
+        <div className="card bmi-card-compact" data-topic="bmi"><div className="card-header"><div className="card-title"><span className="topic-dot" />BMI · Weight</div><span className={`badge ${bmiMeta[1]}`}>{bmiMeta[0]}</span></div><div className="bmi-card-charts"><div className="bmi-card-info"><div className="stat-value">{bmi.toFixed(1)}</div><div className="bmi-gauge"><div className="bmi-marker" style={{ left: `${bmiPct}%` }} /></div><div className="bmi-scale"><span>15</span><span>18.5</span><span>25</span><span>30</span><span>40</span></div><div className="hint">Healthy: 18.5–24.9</div><div className="mt-16"><strong>{displayWeight(metric.weight_kg, unit)} {unit === 'metric' ? 'kg' : 'lbs'}</strong><span className="muted"> · {data.latest_metric ? dateValue(data.latest_metric.recorded_at) : 'No measurement yet'}</span></div></div></div></div>
+        <div className="card" data-topic="activity"><div className="card-header"><div className="card-title"><span className="topic-dot" />This week's activity</div><span className="badge badge-success">{thisWeek.length} · {totalMinutes} min</span></div>{activityRows.length ? activityRows.map(([type, stats]) => <div className="activity-type-row" key={type}><span className="activity-type-icon">{activityIcons[type] || '➕'}</span><span className="activity-type-label">{type[0].toUpperCase() + type.slice(1)}</span><div className="activity-type-stats"><span><span className="activity-type-count">{stats.count}</span> session{stats.count > 1 ? 's' : ''}</span><span><span className="activity-type-count">{stats.minutes}</span> min</span></div></div>) : <div className="empty" style={{ padding: 16 }}><div className="empty-icon">🏃</div>No activity this week</div>}</div>
+        <div className="card" data-topic="lifestyle"><div className="card-header"><div className="card-title"><span className="topic-dot" />Health habits</div></div><div className="habits-grid">{habitSpecs.map(([key, icon, label, unitName, target, topic]) => { const habit = data.habit_averages?.[key] ?? 0; const percent = Math.min(100, habit / target * 100); const color = key === 'sleep_hours' ? 'var(--t-lifestyle)' : key === 'water_glasses' ? 'var(--t-bmi)' : key === 'outdoor_minutes' ? 'var(--t-activity)' : 'var(--t-general)'; return <div className="habit-stat" data-topic={topic} key={key}><div className="habit-stat-header"><span className="habit-stat-icon">{icon}</span><span className="habit-stat-label">{label}</span></div><div><span className="habit-stat-value">{habit.toFixed(1)}</span><span className="habit-stat-unit">{unitName}/day</span></div><div className="habit-stat-target">Target: {target} {unitName}</div><div className="habit-progress-bar"><div className="habit-progress-fill" style={{ width: `${percent}%`, background: color }} /></div></div> })}</div></div>
+      </div>
+      <div className="card mb-24" data-topic="goals"><div className="card-header"><div className="card-title"><span className="topic-dot" />Goals progress</div><a className="card-sub" style={{ cursor: 'pointer', color: 'var(--primary)' }}>Details →</a></div><div className="goals-progress-grid">{goals.length ? goals.map((goal) => { const current = goal.metric === 'weight_kg' ? Number(metric.weight_kg) : goal.metric === 'activity_sessions' ? Number(metric.activity_sessions || 0) : goal.metric === 'wellness_score' ? score : goal.metric === 'strength' ? (Number(data.profile?.strength_pushups || 0) + Number(data.profile?.strength_squats || 0)) / 2 : Number(data.profile?.endurance_run_minutes || 0); const span = Math.abs(Number(goal.target_value) - Number(goal.start_value)); const raw = span ? (goal.direction === 'decrease' ? (Number(goal.start_value) - current) / span : (current - Number(goal.start_value)) / span) * 100 : 0; const progress = Math.min(100, Math.max(0, raw)); const color = goal.metric === 'weight_kg' ? '#3b82f6' : goal.metric === 'wellness_score' ? '#a855f7' : '#10b981'; const shown = goal.metric === 'weight_kg' ? displayWeight(goal.start_value, unit) : goal.start_value; const target = goal.metric === 'weight_kg' ? displayWeight(goal.target_value, unit) : goal.target_value; return <div className="goal-progress-item" data-topic={goal.topic} key={goal.id}><div className="goal-progress-header"><span className="goal-progress-label">{goalLabel(goal)}</span><span className="goal-progress-pct" style={{ color }}>{Math.round(progress)}%</span></div><div className="goal-segmented-bar">{[0, 1, 2, 3].map((segment) => <div className="goal-segment" key={segment}><div className="goal-segment-fill" style={{ width: `${Math.max(0, Math.min(100, (progress - segment * 25) / 25 * 100))}%`, background: color }} /></div>)}</div><div className="goal-progress-meta"><span>{shown} → {target}{goal.metric === 'weight_kg' ? ` ${unit === 'metric' ? 'kg' : 'lbs'}` : ''}</span><span>{Math.min(4, Math.floor(progress / 25))}/4</span></div></div> }) : <div className="empty"><div className="empty-icon">🎯</div>No active goals</div>}</div></div>
+      <div className="card mb-24"><div className="card-header"><div className="card-title">🏆 Achievements</div><span className="badge badge-success">{unlocked}/{achievements.length} unlocked</span></div><div className="ach-bar">{achievements.map((achievement) => <span className={`ach-pill ${achievement.reached ? 'reached' : ''}`} data-topic={achievement.topic} data-tip={achievement.description} key={achievement.id}>{achievement.reached ? '' : <span className="ap-lock">🔒</span>}<span className="ap-ico">{achievement.icon}</span>{achievement.title}</span>)}</div></div>
+      <div className="ai-section"><div className="ai-head"><div className="ai-title"><span className="ai-title-icon">✨</span> AI Insights</div><div className="flex gap-8 center wrap"><span className="badge badge-muted">{dateRange}</span><button className="ai-refresh-btn" onClick={() => refresh().catch((error) => setToast(error.message))}><span className="refresh-icon">↺</span> Refresh</button></div></div><div id="ai-summary-container"><div className="ai-summary"><strong>Strong week, {(user.display_name || user.email).split(' ')[0]}.</strong> You logged <strong>{metric?.activity_sessions || 0} activity sessions</strong>, your wellness score {scoreDifference > 0 ? 'climbed' : scoreDifference < 0 ? 'dipped' : 'held steady'} from <strong>{previous?.wellness_score || score} → {score}</strong>, and your weight moved <strong>{weightDirection} {weightDifference} {unit === 'metric' ? 'kg' : 'lbs'}</strong>. Your BMI now sits at <strong>{bmi.toFixed(1)} ({bmiMeta[0].toLowerCase()})</strong>.</div></div><div className="ai-insights-grid" id="ai-recs-container">{(data.recommendations || []).map((recommendation) => <div className="ai-rec" data-topic={recommendation.topic} key={recommendation.id}><div className={`ai-priority-dot ${recommendation.priority}`} /><div className="ai-rec-body"><div className="ai-rec-title">{recommendation.title}<span className={`badge ${recommendation.priority === 'high' ? 'badge-danger' : recommendation.priority === 'medium' ? 'badge-warning' : 'badge-info'}`}>{recommendation.priority}</span></div><div className="ai-rec-text">{recommendation.body}</div><div className="ai-rec-text mt-8">{recommendation.observation}</div><div className="ai-rec-text mt-8"><strong>Impact:</strong> {recommendation.impact}</div></div></div>)}</div></div>
+    </main>
+    <ActivityLogModal open={modal === 'activity'} onClose={() => setModal('')} onSave={(body) => saveEntry('/api/activity-logs', body)} />
+    <WeightLogModal key={`weight-${modal === 'weight'}`} open={modal === 'weight'} unit={unit} onClose={() => setModal('')} onSave={(body) => saveEntry('/api/health-metrics', body)} />
+    <LifestyleLogModal open={modal === 'lifestyle'} onClose={() => setModal('')} onSave={(body) => saveEntry('/api/habit-logs', body)} />
+    {toast && <div className="toast">{toast}</div>}
+    <span hidden>{user.display_name || user.email}</span>
+  </>
+}
+
+export default Dashboard

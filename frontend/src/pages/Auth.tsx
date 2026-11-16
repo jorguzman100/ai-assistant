@@ -1,6 +1,6 @@
 // Handle sign-in, registration, verification, and password flows
 import { useEffect, useState } from 'react'
-import { api, baseUrl, saveSession } from './lib/api'
+import { api, baseUrl, saveSession } from '../lib/api'
 
 const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 

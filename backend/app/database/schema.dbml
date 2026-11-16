@@ -1,0 +1,406 @@
+// Complete schema for MVP1
+
+Project wellnessai_wellness_platform {
+  database_type: 'PostgreSQL'
+  Note: '''
+  Wellness platform combining health profiles, analytics, and AI insights.
+  Storage is always metric (kg, cm). Display is metric or imperial based
+  on users.unit_preference. AI payloads are anonymized and normalized.
+
+  Five canonical topics:
+  - general (wellness score)
+  - bmi (weight/height metrics)
+  - activity (exercise logs)
+  - goals (goal progress)
+  - lifestyle (habits, sleep, stress, nutrition)
+  '''
+}
+
+// ---------- ENUMS ----------
+
+Enum gender_t {
+  male
+  female
+  other
+  prefer_not_to_say
+}
+
+Enum activity_level_t {
+  sedentary
+  light
+  moderate
+  active
+  very_active
+}
+
+Enum fitness_level_t {
+  beginner
+  intermediate
+  advanced
+}
+
+Enum occupation_type_t {
+  desk_job
+  active_job
+  mixed
+  student
+  retired
+  other
+}
+
+Enum environment_t {
+  home
+  gym
+  outdoors
+  mixed
+}
+
+Enum time_of_day_t {
+  morning
+  afternoon
+  evening
+  flexible
+}
+
+Enum session_len_t {
+  "15_30"
+  "30_60"
+  "60_plus"
+}
+
+Enum exercise_type_t {
+  cardio
+  strength
+  flexibility
+  sports
+}
+
+Enum activity_type_t {
+  walk
+  run
+  cycle
+  strength
+  yoga
+  swim
+  sport
+  other
+}
+
+Enum intensity_t {
+  light
+  moderate
+  vigorous
+}
+
+Enum habit_type_t {
+  sleep_hours
+  meditation_minutes
+  water_glasses
+  outdoor_minutes
+  walking_minutes
+  calm_minutes
+  other
+}
+
+Enum goal_direction_t {
+  increase
+  decrease
+}
+
+Enum achievement_topic_t {
+  general
+  bmi
+  activity
+  goals
+  lifestyle
+  nutrition
+  consistency
+}
+
+Enum insight_topic_t {
+  general
+  bmi
+  activity
+  goals
+  lifestyle
+  nutrition
+}
+
+Enum insight_type_t {
+  correlation
+  pattern
+  trend
+  consistency
+  recommendation
+}
+
+
+// 1. IDENTITY & AUTH
+
+Table users {
+  id uuid [pk, default: `gen_random_uuid()`]
+  email citext [unique, not null]
+  email_verified boolean [not null, default: false]
+  password_hash text
+  totp_secret_enc bytea
+  totp_enabled boolean [not null, default: false]
+  display_name text
+  unit_preference text [not null, default: 'metric']
+  created_at timestamptz [not null, default: `now()`]
+  updated_at timestamptz [not null, default: `now()`]
+  last_login_at timestamptz
+}
+
+Table oauth_accounts {
+  id uuid [pk]
+  user_id uuid [not null, ref: > users.id]
+  provider text [not null]
+  provider_user_id text [not null]
+  created_at timestamptz [not null, default: `now()`]
+  indexes {
+    (provider, provider_user_id) [unique]
+  }
+}
+
+Table refresh_tokens {
+  id uuid [pk]
+  user_id uuid [not null, ref: > users.id]
+  token_hash text [not null]
+  expires_at timestamptz [not null]
+  revoked_at timestamptz
+  created_at timestamptz [not null, default: `now()`]
+}
+
+Table auth_tokens {
+  id uuid [pk]
+  user_id uuid [not null, ref: > users.id]
+  purpose text [not null, note: 'email_verify | password_reset']
+  token_hash text [not null]
+  expires_at timestamptz [not null]
+  used_at timestamptz
+}
+
+
+// 2. PRIVACY & CONSENT
+
+Table consent_records {
+  id uuid [pk]
+  user_id uuid [not null, ref: > users.id]
+  consent_type text [not null, note: 'ai_processing | data_sharing | marketing_email | terms_of_service | health_data']
+  granted boolean [not null]
+  policy_version text [not null]
+  granted_at timestamptz [not null, default: `now()`]
+  revoked_at timestamptz
+}
+
+Table ai_field_catalog {
+  field_name text [pk]
+  description text [not null]
+  is_pii boolean [not null, default: false]
+  added_at timestamptz [not null, default: `now()`]
+}
+
+Table privacy_settings {
+  user_id uuid [pk, ref: - users.id]
+  allow_ai_processing boolean [not null, default: true]
+  allow_public_profile boolean [not null, default: false]
+  allow_notes_in_ai boolean [not null, default: false]
+  ai_allowed_fields text[] [not null]
+  email_notifications boolean [not null, default: true]
+  updated_at timestamptz [not null, default: `now()`]
+}
+
+
+// 3. HEALTH PROFILE
+
+Table health_profiles {
+  user_id uuid [pk, ref: - users.id]
+
+  age smallint
+  gender gender_t
+
+  height_cm numeric(5,1)
+  weight_kg numeric(5,1)
+  target_weight_kg numeric(5,1) [note: 'default onboarding target; authoritative goal is in `goals`']
+
+  occupation_type occupation_type_t
+  activity_level activity_level_t
+  weekly_activity_sessions smallint
+  avg_session_length session_len_t
+  fitness_level fitness_level_t
+  endurance_run_minutes smallint [note: 'max continuous run minutes']
+  endurance_walk_minutes smallint [note: 'max continuous walk minutes']
+  strength_pushups smallint [note: 'max pushups in a row']
+  strength_squats smallint [note: 'max squats in a row']
+  preferred_environment environment_t
+  preferred_time_of_day time_of_day_t
+  exercise_types exercise_type_t[] [note: 'cardio, strength, flexibility, sports']
+
+  avg_sleep_hours numeric(3,1)
+  stress_baseline smallint [note: '1-10, optional']
+  water_goal_glasses smallint
+  calm_minutes smallint [note: 'daily calm/meditation target']
+  meditation_minutes smallint [note: 'daily meditation target']
+  outdoor_minutes smallint [note: 'daily outdoor target']
+  walking_minutes smallint [note: 'daily walking target']
+
+  dietary_preferences text[] [note: 'vegetarian, vegan, high_protein, etc.']
+  dietary_restrictions text[] [note: 'dairy_free, gluten_free, nut_free, etc.']
+  health_limitations text[] [note: 'knee_injury, back_injury, shoulder_injury, etc.']
+  meals_per_day smallint
+
+  extra jsonb [not null, default: `'{}'::jsonb`]
+  created_at timestamptz [not null, default: `now()`]
+  updated_at timestamptz [not null, default: `now()`]
+}
+
+
+// 4. HEALTH METRICS (time-series)
+
+Table health_metrics {
+  id uuid [pk, default: `gen_random_uuid()`]
+  user_id uuid [not null, ref: > users.id]
+  recorded_at timestamptz [not null, default: `now()`]
+  weight_kg numeric(5,1)
+  height_cm numeric(5,1)
+  activity_sessions smallint
+  session_minutes smallint
+  bmi numeric(4,1)
+  bmi_class text [note: 'underweight | normal | overweight | obese']
+  wellness_score smallint [note: '0-100']
+  score_components jsonb [note: '{bmi, activity, progress, habits}']
+  note text
+  is_milestone boolean [not null, default: false]
+  created_at timestamptz [not null, default: `now()`]
+  indexes {
+    (user_id, recorded_at)
+  }
+}
+
+
+// 5. ACTIVITY LOGS
+
+Table activity_logs {
+  id uuid [pk, default: `gen_random_uuid()`]
+  user_id uuid [not null, ref: > users.id]
+  activity_type activity_type_t [not null]
+  intensity intensity_t [not null]
+  duration_minutes smallint [not null]
+  performed_at timestamptz [not null]
+  note text
+  created_at timestamptz [not null, default: `now()`]
+  indexes {
+    (user_id, performed_at)
+  }
+}
+
+
+// 6. HABITS (LIFESTYLE) LOGS
+
+Table habit_logs {
+  id uuid [pk, default: `gen_random_uuid()`]
+  user_id uuid [not null, ref: > users.id]
+  habit_type habit_type_t [not null]
+  value numeric(6,2) [not null]
+  unit text [not null]
+  logged_at timestamptz [not null]
+  note text
+  created_at timestamptz [not null, default: `now()`]
+  indexes {
+    (user_id, habit_type, logged_at)
+  }
+}
+
+
+// 7. GOALS & MILESTONES
+
+Table goals {
+  id uuid [pk, default: `gen_random_uuid()`]
+  user_id uuid [not null, ref: > users.id]
+  topic text [not null, note: 'bmi | activity | goals | lifestyle | nutrition']
+  metric text [not null, note: 'weight_kg | activity_sessions | endurance_minutes | wellness_score | strength | etc.']
+  direction goal_direction_t [not null]
+  start_value numeric(8,2) [not null]
+  target_value numeric(8,2) [not null]
+  started_at date [not null, default: `CURRENT_DATE`]
+  target_date date
+  status text [not null, default: 'active', note: 'active | achieved | abandoned']
+  created_at timestamptz [not null, default: `now()`]
+  indexes {
+    (user_id, topic, status)
+  }
+}
+
+Table goal_milestones {
+  id uuid [pk, default: `gen_random_uuid()`]
+  goal_id uuid [not null, ref: > goals.id]
+  label text [not null]
+  threshold numeric(8,2) [not null]
+  achieved_at timestamptz
+}
+
+
+// 8. ACHIEVEMENTS
+
+Table achievements {
+  id uuid [pk, default: `gen_random_uuid()`]
+  code text [unique, not null]
+  title text [not null]
+  description text [not null]
+  icon text [not null]
+  topic achievement_topic_t [not null]
+  threshold numeric(8,2)
+  created_at timestamptz [not null, default: `now()`]
+}
+
+Table user_achievements {
+  id uuid [pk, default: `gen_random_uuid()`]
+  user_id uuid [not null, ref: > users.id]
+  achievement_id uuid [not null, ref: > achievements.id]
+  achieved_at timestamptz [not null, default: `now()`]
+  indexes {
+    (user_id, achievement_id) [unique]
+  }
+}
+
+
+// 9. AI INSIGHTS
+
+Table ai_insights {
+  id uuid [pk, default: `gen_random_uuid()`]
+  user_id uuid [not null, ref: > users.id]
+  ref_number integer [not null]
+  kind text [not null, note: 'status_analysis | progress_eval | recommendations | weekly_summary']
+  topic insight_topic_t [not null, default: 'general']
+  insight_type insight_type_t [not null, default: 'recommendation']
+  observation text
+  recommendation text
+  impact text
+  request_payload jsonb [not null]
+  response_payload jsonb [not null]
+  model text [not null]
+  prompt_version text [not null]
+  status text [not null, default: 'ok', note: 'ok | rate_limited | timeout | error']
+  created_at timestamptz [not null, default: `now()`]
+  indexes {
+    (user_id, created_at)
+    (user_id, ref_number) [unique]
+  }
+}
+
+Table ai_insight_contracts {
+  kind text [pk]
+  produces_recommendations boolean [not null]
+  response_shape text [not null]
+}
+
+Table ai_recommendations {
+  id uuid [pk, default: `gen_random_uuid()`]
+  insight_id uuid [not null, ref: > ai_insights.id]
+  user_id uuid [not null, ref: > users.id]
+  title text [not null]
+  body text [not null]
+  priority text [not null, note: 'high | medium | low']
+  dismissed_at timestamptz
+  created_at timestamptz [not null, default: `now()`]
+}

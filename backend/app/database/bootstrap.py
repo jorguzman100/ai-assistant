@@ -2,8 +2,8 @@
 from psycopg import sql
 from psycopg.types.json import Jsonb
 
-from app.db import get_conn
-from app.seed import SEED_DATA
+from app.database.db import get_conn
+from app.database.seed import SEED_DATA
 
 # Keep the raw SQL aligned with the prototype schema
 SCHEMA_SQL = """
@@ -166,7 +166,7 @@ CREATE TABLE IF NOT EXISTS health_profiles (
     target_weight_kg numeric(5,1),
     occupation_type occupation_type_t,
     activity_level activity_level_t,
-    weekly_activity_days smallint,
+    weekly_activity_sessions smallint,
     avg_session_length session_len_t,
     fitness_level fitness_level_t,
     endurance_run_minutes smallint,
@@ -198,7 +198,7 @@ CREATE TABLE IF NOT EXISTS health_metrics (
     recorded_at timestamptz NOT NULL DEFAULT now(),
     weight_kg numeric(5,1),
     height_cm numeric(5,1),
-    activity_days smallint,
+    activity_sessions smallint,
     session_minutes smallint,
     bmi numeric(4,1),
     bmi_class text,
@@ -318,6 +318,27 @@ CREATE TABLE IF NOT EXISTS ai_recommendations (
     priority text NOT NULL,
     dismissed_at timestamptz,
     created_at timestamptz NOT NULL DEFAULT now()
+);
+
+DO $$ BEGIN
+    IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'health_metrics' AND column_name = 'activity_days')
+       AND NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'health_metrics' AND column_name = 'activity_sessions') THEN
+        ALTER TABLE health_metrics RENAME COLUMN activity_days TO activity_sessions;
+    END IF;
+    IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'health_profiles' AND column_name = 'weekly_activity_days')
+       AND NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'health_profiles' AND column_name = 'weekly_activity_sessions') THEN
+        ALTER TABLE health_profiles RENAME COLUMN weekly_activity_days TO weekly_activity_sessions;
+    END IF;
+END $$;
+
+UPDATE goals SET metric = 'activity_sessions' WHERE metric = 'activity_days';
+
+UPDATE health_metrics metrics
+SET activity_sessions = (
+    SELECT COUNT(*) FROM activity_logs activities
+    WHERE activities.user_id = metrics.user_id
+      AND activities.performed_at >= date_trunc('week', metrics.recorded_at)
+      AND activities.performed_at < date_trunc('week', metrics.recorded_at) + interval '1 week'
 );
 """
 

@@ -1,8 +1,8 @@
 // Choose the active page and keep the authenticated session available to it
 import { useEffect, useState } from 'react'
-import Auth from './Auth'
-import Onboarding from './Onboarding'
-import Dashboard from './Dashboard'
+import Auth from './pages/Auth'
+import Onboarding from './pages/Onboarding'
+import Dashboard from './pages/Dashboard'
 import { api, clearSession, saveSession } from './lib/api'
 
 // Restore a session once, then show the page that belongs to the signed-in user
@@ -55,6 +55,6 @@ export default function App() {
 
   if (!sessionReady) return null
   if (!session) return <Auth onAuthenticated={(user) => { setSession(user); setPage('onboarding') }} />
-  if (page === 'dashboard') return <Dashboard user={session} onSignOut={signOut} />
+  if (page === 'dashboard') return <div className="app-shell"><aside className="sidebar" id="sidebar"><div className="brand"><div className="brand-mark">W</div><div className="brand-name">WellnessAI</div></div><nav className="nav"><div className="nav-group">Health</div><div className="nav-item active"><span className="ico">📊</span>Dashboard</div><div className="nav-item"><span className="ico">📈</span>Progress</div><div className="nav-item"><span className="ico">🕘</span>History</div><div className="nav-item"><span className="ico">👤</span>Profile</div><div className="nav-group">Account</div><div className="nav-item"><span className="ico">⚙️</span>Settings</div></nav><div className="sidebar-footer"><div className="user-chip"><div className="avatar">{(session.display_name || session.email).split(' ').map((part) => part[0]).join('').toUpperCase()}</div><div><div>{session.display_name || 'Wellness user'}</div><div className="muted">{session.email}</div></div></div><button className="btn btn-ghost btn-sm" onClick={signOut}>Sign out</button></div></aside><div className="main"><Dashboard user={session} /><footer className="footer"><span>WellnessAI · <code>schema.dbml</code></span><span /></footer></div><style>{'@media (max-width: 900px) { #sidebar.open { transform: translateX(0); } }'}</style></div>
   return <Onboarding onComplete={() => setPage('dashboard')} onSignOut={signOut} />
 }
