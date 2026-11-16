@@ -161,6 +161,16 @@ CREATE TABLE IF NOT EXISTS health_profiles (
     user_id uuid PRIMARY KEY REFERENCES users(id),
     age smallint,
     gender gender_t,
+    initial_age smallint,
+    initial_gender gender_t,
+    initial_height_cm numeric(5,1),
+    initial_weight_kg numeric(5,1),
+    initial_activity_level activity_level_t,
+    initial_weekly_activity_sessions smallint,
+    initial_endurance_run_minutes smallint,
+    initial_endurance_walk_minutes smallint,
+    initial_strength_pushups smallint,
+    initial_strength_squats smallint,
     height_cm numeric(5,1),
     weight_kg numeric(5,1),
     target_weight_kg numeric(5,1),
@@ -191,6 +201,17 @@ CREATE TABLE IF NOT EXISTS health_profiles (
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now()
 );
+
+ALTER TABLE health_profiles ADD COLUMN IF NOT EXISTS initial_age smallint;
+ALTER TABLE health_profiles ADD COLUMN IF NOT EXISTS initial_gender gender_t;
+ALTER TABLE health_profiles ADD COLUMN IF NOT EXISTS initial_height_cm numeric(5,1);
+ALTER TABLE health_profiles ADD COLUMN IF NOT EXISTS initial_weight_kg numeric(5,1);
+ALTER TABLE health_profiles ADD COLUMN IF NOT EXISTS initial_activity_level activity_level_t;
+ALTER TABLE health_profiles ADD COLUMN IF NOT EXISTS initial_weekly_activity_sessions smallint;
+ALTER TABLE health_profiles ADD COLUMN IF NOT EXISTS initial_endurance_run_minutes smallint;
+ALTER TABLE health_profiles ADD COLUMN IF NOT EXISTS initial_endurance_walk_minutes smallint;
+ALTER TABLE health_profiles ADD COLUMN IF NOT EXISTS initial_strength_pushups smallint;
+ALTER TABLE health_profiles ADD COLUMN IF NOT EXISTS initial_strength_squats smallint;
 
 CREATE TABLE IF NOT EXISTS health_metrics (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -242,6 +263,7 @@ CREATE TABLE IF NOT EXISTS goals (
     user_id uuid NOT NULL REFERENCES users(id),
     topic text NOT NULL,
     metric text NOT NULL,
+    component_key text,
     direction goal_direction_t NOT NULL,
     start_value numeric(8,2) NOT NULL,
     target_value numeric(8,2) NOT NULL,
@@ -250,6 +272,8 @@ CREATE TABLE IF NOT EXISTS goals (
     status text NOT NULL DEFAULT 'active',
     created_at timestamptz NOT NULL DEFAULT now()
 );
+
+ALTER TABLE goals ADD COLUMN IF NOT EXISTS component_key text;
 
 CREATE INDEX IF NOT EXISTS goals_user_id_topic_status_idx ON goals (user_id, topic, status);
 

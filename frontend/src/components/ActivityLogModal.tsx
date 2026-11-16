@@ -34,11 +34,11 @@ export default function ActivityLogModal({ open, onClose, onSave }) {
     const noteValue = note || null
     try {
     if (logType === 'activity') {
-      await onSave({ activity_type: activity, custom_activity: activity === 'other' ? custom.trim() || null : null, intensity: intensity <= 2 ? 'light' : intensity <= 3 ? 'moderate' : 'vigorous', duration_minutes: Number(duration), performed_at, note: noteValue })
+      await onSave({ activity_type: activity, intensity: intensity <= 2 ? 'light' : intensity <= 3 ? 'moderate' : 'vigorous', duration_minutes: Number(duration), performed_at, note: activity === 'other' && custom.trim() ? `${custom.trim()}: ${noteValue || ''}`.trim() : noteValue })
     } else if (logType === 'strength') {
-      await onSave({ activity_type: 'strength', intensity: 'moderate', duration_minutes: 30, performed_at, note: noteValue, strength_pushups: pushups ? Number(pushups) : null, strength_squats: squats ? Number(squats) : null })
+      await onSave({ activity_type: 'strength', intensity: 'moderate', duration_minutes: 30, performed_at, note: noteValue, strength_pushups: pushups !== '' ? Number(pushups) : null, strength_squats: squats !== '' ? Number(squats) : null })
     } else {
-      await onSave({ activity_type: 'run', intensity: 'moderate', duration_minutes: 30, performed_at, note: noteValue, endurance_run_minutes: run ? Number(run) : null, endurance_walk_minutes: walk ? Number(walk) : null })
+      await onSave({ activity_type: 'run', intensity: 'moderate', duration_minutes: 30, performed_at, note: noteValue, endurance_run_minutes: run !== '' ? Number(run) : null, endurance_walk_minutes: walk !== '' ? Number(walk) : null })
     }
     setLogType('activity'); setActivity(''); setCustom(''); setIntensity(3); setDuration(''); setWhen(currentLocalDateTime()); setNote(''); setPushups(''); setSquats(''); setRun(''); setWalk('')
     } catch (error) {

@@ -219,6 +219,18 @@ Table health_profiles {
   age smallint
   gender gender_t
 
+  // Preserve mandatory onboarding answers as the user's baseline values
+  initial_age smallint
+  initial_gender gender_t
+  initial_height_cm numeric(5,1)
+  initial_weight_kg numeric(5,1)
+  initial_activity_level activity_level_t
+  initial_weekly_activity_sessions smallint
+  initial_endurance_run_minutes smallint
+  initial_endurance_walk_minutes smallint
+  initial_strength_pushups smallint
+  initial_strength_squats smallint
+
   height_cm numeric(5,1)
   weight_kg numeric(5,1)
   target_weight_kg numeric(5,1) [note: 'default onboarding target; authoritative goal is in `goals`']
@@ -319,6 +331,7 @@ Table goals {
   user_id uuid [not null, ref: > users.id]
   topic text [not null, note: 'bmi | activity | goals | lifestyle | nutrition']
   metric text [not null, note: 'weight_kg | activity_sessions | endurance_minutes | wellness_score | strength | etc.']
+  component_key text [note: 'Individual measurement tracked within a combined goal category']
   direction goal_direction_t [not null]
   start_value numeric(8,2) [not null]
   target_value numeric(8,2) [not null]
