@@ -232,6 +232,7 @@ export default function Auth({ onAuthenticated }) {
   </>
 
   return <div className="auth-shell">
+    <style>{`.auth-shell input:-webkit-autofill,.auth-shell input:-webkit-autofill:hover,.auth-shell input:-webkit-autofill:focus,.auth-shell input:autofill{ -webkit-text-fill-color:var(--text); box-shadow:0 0 0 1000px var(--bg-input) inset; transition:background-color 99999s ease-out 0s; }`}</style>
     <div className="auth-bg" />
     <main className="auth-container">
       <div className="auth-brand">

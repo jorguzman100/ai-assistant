@@ -266,6 +266,19 @@ Table health_profiles {
   updated_at timestamptz [not null, default: `now()`]
 }
 
+Table health_profile_history {
+  id uuid [pk, default: `gen_random_uuid()`]
+  user_id uuid [not null, ref: > users.id]
+  profile_snapshot jsonb [not null, note: 'Profile values at the time of a profile update']
+  source_type text [not null, default: 'profile', note: 'baseline | profile | weight | activity']
+  change_snapshot jsonb [note: 'Dashboard metric and goal progress values changed by this profile event']
+  snapshot_at timestamptz [note: 'When the Dashboard values were captured']
+  recorded_at timestamptz [not null, default: `now()`]
+  indexes {
+    (user_id, recorded_at)
+  }
+}
+
 
 // 4. HEALTH METRICS (time-series)
 
@@ -281,6 +294,9 @@ Table health_metrics {
   bmi_class text [note: 'underweight | normal | overweight | obese']
   wellness_score smallint [note: '0-100']
   score_components jsonb [note: '{bmi, activity, progress, habits}']
+  source_type text [not null, default: 'weight', note: 'weight | calculation | seed']
+  goal_progress_snapshot jsonb [note: 'Dashboard goal progress after the weight entry']
+  change_snapshot jsonb [note: 'Metric and goal progress values changed by this weight entry']
   note text
   is_milestone boolean [not null, default: false]
   created_at timestamptz [not null, default: `now()`]
@@ -300,6 +316,7 @@ Table activity_logs {
   duration_minutes smallint [not null]
   performed_at timestamptz [not null]
   note text
+  metric_snapshot jsonb [note: 'Dashboard metric and goal progress values changed by this activity entry']
   created_at timestamptz [not null, default: `now()`]
   indexes {
     (user_id, performed_at)
@@ -317,6 +334,7 @@ Table habit_logs {
   unit text [not null]
   logged_at timestamptz [not null]
   note text
+  metric_snapshot jsonb [note: 'Dashboard metric and goal progress values changed by this habit entry']
   created_at timestamptz [not null, default: `now()`]
   indexes {
     (user_id, habit_type, logged_at)
@@ -329,8 +347,8 @@ Table habit_logs {
 Table goals {
   id uuid [pk, default: `gen_random_uuid()`]
   user_id uuid [not null, ref: > users.id]
-  topic text [not null, note: 'bmi | activity | goals | lifestyle | nutrition']
-  metric text [not null, note: 'weight_kg | activity_sessions | endurance_minutes | wellness_score | strength | etc.']
+  topic text [not null, note: 'weight_loss | muscle_gain | endurance | activity_level | habits']
+  metric text [not null, note: 'weight_kg | strength_pushups | strength_squats | endurance_run_minutes | endurance_walk_minutes | weekly_activity_sessions | weekly_activity_minutes | sleep_hours | water_glasses | outdoor_minutes | meditation_minutes']
   component_key text [note: 'Individual measurement tracked within a combined goal category']
   direction goal_direction_t [not null]
   start_value numeric(8,2) [not null]
@@ -341,6 +359,20 @@ Table goals {
   created_at timestamptz [not null, default: `now()`]
   indexes {
     (user_id, topic, status)
+  }
+}
+
+Table goal_history {
+  id uuid [pk, default: `gen_random_uuid()`]
+  user_id uuid [not null, ref: > users.id]
+  goal_id uuid [not null, ref: > goals.id]
+  event_type text [not null, note: 'created | updated | abandoned']
+  goal_snapshot jsonb [not null, note: 'Goal values and status after the event']
+  change_snapshot jsonb [note: 'Dashboard metric and goal progress values changed by this goal event']
+  snapshot_at timestamptz [note: 'When the Dashboard values were captured']
+  recorded_at timestamptz [not null, default: `now()`]
+  indexes {
+    (user_id, recorded_at)
   }
 }
 
