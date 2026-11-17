@@ -103,6 +103,16 @@ class TotpLoginInput(BaseModel):
 class ProfileInput(BaseModel):
     age: int = Field(ge=13, le=120)
     gender: Literal["female", "male", "other", "prefer_not_to_say"]
+    initial_age: int | None = Field(default=None, ge=13, le=120)
+    initial_gender: Literal["female", "male", "other", "prefer_not_to_say"] | None = None
+    initial_height_cm: float | None = Field(default=None, gt=0, le=300)
+    initial_weight_kg: float | None = Field(default=None, gt=0, le=700)
+    initial_activity_level: Literal["sedentary", "light", "moderate", "active", "very_active"] | None = None
+    initial_weekly_activity_sessions: int | None = Field(default=None, ge=0, le=7)
+    initial_endurance_run_minutes: int | None = Field(default=None, ge=0, le=32767)
+    initial_endurance_walk_minutes: int | None = Field(default=None, ge=0, le=32767)
+    initial_strength_pushups: int | None = Field(default=None, ge=0, le=32767)
+    initial_strength_squats: int | None = Field(default=None, ge=0, le=32767)
     height_cm: float = Field(gt=0, le=300)
     weight_kg: float = Field(gt=0, le=700)
     occupation_type: Literal["desk_job", "active_job", "mixed", "student", "retired", "other"] | None = None
@@ -688,9 +698,8 @@ def recalculate_wellness_score(conn, user_id, persist=True):
     activity_sessions = int(activity["sessions"])
     activity_score = round(min(100, float(activity_sessions) / 5 * 100))
     active_goals = conn.execute("SELECT topic, metric, component_key, direction, start_value, target_value FROM goals WHERE user_id = %s AND status = 'active'", (user_id,)).fetchall()
-    week_habits = conn.execute("SELECT habit_type, AVG(value) AS average FROM habit_logs WHERE user_id = %s AND logged_at >= date_trunc('day', now()) GROUP BY habit_type", (user_id,)).fetchall()
     habit_targets = {"sleep_hours": 8, "water_glasses": 8, "outdoor_minutes": 30, "meditation_minutes": 15}
-    habit_logs = conn.execute("SELECT habit_type, AVG(value) AS average FROM habit_logs WHERE user_id = %s AND logged_at >= date_trunc('day', now()) GROUP BY habit_type", (user_id,)).fetchall()
+    habit_logs = conn.execute("SELECT habit_type, AVG(value) AS average FROM habit_logs WHERE user_id = %s GROUP BY habit_type", (user_id,)).fetchall()
     habit_values = {row["habit_type"]: float(row["average"]) for row in habit_logs}
     habit_goal_rows = conn.execute("SELECT metric, component_key, target_value FROM goals WHERE user_id = %s AND topic = 'habits'", (user_id,)).fetchall()
     for row in habit_goal_rows:
@@ -735,12 +744,39 @@ def dashboard(authorization: str | None = Header(default=None)):
     with get_conn() as conn:
         calculated_metric = recalculate_wellness_score(conn, user_id, persist=False)
         metrics = conn.execute("SELECT * FROM health_metrics WHERE user_id = %s ORDER BY recorded_at DESC LIMIT 2", (user_id,)).fetchall()
-        profile = conn.execute("SELECT height_cm, weight_kg, initial_weight_kg, strength_pushups, strength_squats, endurance_run_minutes, endurance_walk_minutes FROM health_profiles WHERE user_id = %s", (user_id,)).fetchone() or {}
+        profile = conn.execute("SELECT height_cm, weight_kg, initial_weight_kg, strength_pushups, strength_squats, endurance_run_minutes, endurance_walk_minutes, updated_at FROM health_profiles WHERE user_id = %s", (user_id,)).fetchone() or {}
         activities = conn.execute("SELECT activity_type, intensity, duration_minutes, performed_at, note FROM activity_logs WHERE user_id = %s AND performed_at >= date_trunc('week', now()) ORDER BY performed_at DESC", (user_id,)).fetchall()
-        habits = conn.execute("SELECT habit_type, AVG(value) AS average FROM habit_logs WHERE user_id = %s AND logged_at >= date_trunc('day', now()) GROUP BY habit_type", (user_id,)).fetchall()
+        habits = conn.execute("SELECT habit_type, AVG(value) AS average, COUNT(*) AS entries, MAX(logged_at) AS last_logged_at FROM habit_logs WHERE user_id = %s GROUP BY habit_type", (user_id,)).fetchall()
         goals = conn.execute("SELECT id, topic, metric, component_key, direction, start_value, target_value, status FROM goals WHERE user_id = %s ORDER BY created_at", (user_id,)).fetchall()
         recent_metrics = conn.execute("SELECT id, weight_kg, recorded_at FROM health_metrics WHERE user_id = %s ORDER BY recorded_at DESC LIMIT 8", (user_id,)).fetchall()
-        achievements = conn.execute("SELECT a.id, a.code, a.title, a.description, a.icon, a.topic, (ua.id IS NOT NULL) AS reached FROM achievements a LEFT JOIN user_achievements ua ON ua.achievement_id = a.id AND ua.user_id = %s ORDER BY a.created_at", (user_id,)).fetchall()
+        achievement_rows = conn.execute("SELECT id, code, threshold FROM achievements").fetchall()
+        hydration_days = conn.execute("SELECT COUNT(DISTINCT logged_at::date) AS days FROM habit_logs WHERE user_id = %s AND habit_type = 'water_glasses' AND value >= 8", (user_id,)).fetchone()["days"]
+        sleep_days = conn.execute("SELECT COUNT(DISTINCT logged_at::date) AS days FROM habit_logs WHERE user_id = %s AND habit_type = 'sleep_hours' AND value >= 8", (user_id,)).fetchone()["days"]
+        meditation_entries = conn.execute("SELECT COUNT(*) AS entries FROM habit_logs WHERE user_id = %s AND habit_type = 'meditation_minutes'", (user_id,)).fetchone()["entries"]
+        run_achieved = conn.execute("SELECT EXISTS (SELECT 1 FROM activity_logs WHERE user_id = %s AND activity_type = 'run' AND duration_minutes >= 25) AS reached", (user_id,)).fetchone()["reached"]
+        active_week = conn.execute("SELECT EXISTS (SELECT 1 FROM (SELECT date_trunc('week', performed_at), COUNT(DISTINCT performed_at::date) AS days FROM activity_logs WHERE user_id = %s GROUP BY 1 HAVING COUNT(DISTINCT performed_at::date) >= 5) weeks) AS reached", (user_id,)).fetchone()["reached"]
+        log_days = conn.execute("SELECT logged_on FROM (SELECT performed_at::date AS logged_on FROM activity_logs WHERE user_id = %s UNION SELECT logged_at::date FROM habit_logs WHERE user_id = %s UNION SELECT recorded_at::date FROM health_metrics WHERE user_id = %s) logged GROUP BY logged_on ORDER BY logged_on", (user_id, user_id, user_id)).fetchall()
+        goal_milestone = conn.execute("SELECT EXISTS (SELECT 1 FROM goal_milestones milestones JOIN goals ON goals.id = milestones.goal_id WHERE goals.user_id = %s AND milestones.achieved_at IS NOT NULL) AS reached", (user_id,)).fetchone()["reached"]
+        current_bmi = float((calculated_metric or {}).get("bmi") or 0)
+        current_score = int((calculated_metric or {}).get("wellness_score") or 0)
+        achievement_checks = {"wellness_70": current_score >= 70, "healthy_bmi": 18.5 <= current_bmi < 25, "active_5": active_week, "first_goal": goal_milestone, "hydrated": int(hydration_days) >= 3, "run_25": run_achieved, "zen_10": int(meditation_entries) >= 10, "sleep_well": int(sleep_days) >= 5}
+        longest_log_streak = 0
+        streak = 0
+        previous_day = None
+        for row in log_days:
+            logged_day = row["logged_on"]
+            streak = streak + 1 if previous_day and (logged_day - previous_day).days == 1 else 1
+            longest_log_streak = max(longest_log_streak, streak)
+            previous_day = logged_day
+        achievement_checks["streak_3"] = longest_log_streak >= 3
+        achievement_checks["streak_7"] = longest_log_streak >= 7
+        achievement_checks["consistent_2w"] = longest_log_streak >= 14
+        for achievement in achievement_rows:
+            if achievement_checks.get(achievement["code"], False):
+                conn.execute("INSERT INTO user_achievements (user_id, achievement_id) VALUES (%s, %s) ON CONFLICT (user_id, achievement_id) DO NOTHING", (user_id, achievement["id"]))
+            else:
+                conn.execute("DELETE FROM user_achievements WHERE user_id = %s AND achievement_id = %s", (user_id, achievement["id"]))
+        achievements = conn.execute("SELECT a.id, a.code, a.title, a.description, a.icon, a.topic, ua.achieved_at, (ua.id IS NOT NULL) AS reached FROM achievements a LEFT JOIN user_achievements ua ON ua.achievement_id = a.id AND ua.user_id = %s ORDER BY a.created_at", (user_id,)).fetchall()
         insights = conn.execute("SELECT id, topic, observation, recommendation, impact, created_at FROM ai_insights WHERE user_id = %s ORDER BY created_at DESC LIMIT 5", (user_id,)).fetchall()
         recommendations = conn.execute("SELECT r.id, r.title, r.body, r.priority, r.created_at, i.topic, i.observation, i.impact FROM ai_recommendations r JOIN ai_insights i ON i.id = r.insight_id WHERE r.user_id = %s AND r.dismissed_at IS NULL ORDER BY r.created_at DESC LIMIT 5", (user_id,)).fetchall()
         weekly_totals = conn.execute("SELECT COUNT(*) AS sessions, COALESCE(SUM(duration_minutes), 0) AS minutes FROM activity_logs WHERE user_id = %s AND performed_at >= date_trunc('week', now())", (user_id,)).fetchone()
@@ -766,8 +802,6 @@ def dashboard(authorization: str | None = Header(default=None)):
     habit_target_map = {"sleep_hours": 8, "water_glasses": 8, "outdoor_minutes": 30, "meditation_minutes": 15}
     for category, label, metric_names, weights in categories:
         category_goals = [goal for name in metric_names for goal in goals_by_metric.get(name, []) if goal["topic"] == category and goal["status"] == "active"]
-        if category == "habits" and not category_goals:
-            category_goals = [{"topic": "habits", "metric": name, "component_key": name, "start_value": 0, "target_value": habit_target_map[name], "status": "active"} for name in metric_names]
         if not category_goals:
             continue
         parts = []
@@ -853,16 +887,16 @@ def create_habit_log(data: HabitLogInput, authorization: str | None = Header(def
 
 
 # Return onboarding data and use accepted consent plus core profile values as completion state
-@app.get("/api/profile")
+@app.get("/api/health_profile")
 def get_profile(authorization: str | None = Header(default=None)):
     user = get_authenticated_user(authorization)
     with get_conn() as conn:
         profile = conn.execute(
-            "SELECT age, gender, height_cm, weight_kg, target_weight_kg, occupation_type, activity_level, weekly_activity_sessions, avg_session_length, fitness_level, endurance_run_minutes, endurance_walk_minutes, strength_pushups, strength_squats, preferred_environment, preferred_time_of_day, exercise_types, avg_sleep_hours, water_goal_glasses, meditation_minutes, outdoor_minutes, dietary_preferences, dietary_restrictions, health_limitations, initial_age, initial_gender, initial_height_cm, initial_weight_kg, initial_activity_level, initial_weekly_activity_sessions, initial_endurance_run_minutes, initial_endurance_walk_minutes, initial_strength_pushups, initial_strength_squats FROM health_profiles WHERE user_id = %s",
+            "SELECT age, gender, height_cm, weight_kg, target_weight_kg, occupation_type, activity_level, weekly_activity_sessions, avg_session_length, fitness_level, endurance_run_minutes, endurance_walk_minutes, strength_pushups, strength_squats, preferred_environment, preferred_time_of_day, exercise_types, avg_sleep_hours, water_goal_glasses, meditation_minutes, outdoor_minutes, walking_minutes, dietary_preferences, dietary_restrictions, health_limitations, initial_age, initial_gender, initial_height_cm, initial_weight_kg, initial_activity_level, initial_weekly_activity_sessions, initial_endurance_run_minutes, initial_endurance_walk_minutes, initial_strength_pushups, initial_strength_squats, updated_at FROM health_profiles WHERE user_id = %s",
             (user["id"],),
         ).fetchone()
         goals = conn.execute(
-            "SELECT topic, metric, component_key, direction, start_value, target_value, status FROM goals WHERE user_id = %s ORDER BY created_at",
+            "SELECT id, topic, metric, component_key, direction, start_value, target_value, status FROM goals WHERE user_id = %s ORDER BY created_at",
             (user["id"],),
         ).fetchall()
         consents = conn.execute(
@@ -870,6 +904,12 @@ def get_profile(authorization: str | None = Header(default=None)):
             (user["id"],),
         ).fetchall()
         account = conn.execute("SELECT unit_preference FROM users WHERE id = %s", (user["id"],)).fetchone()
+        metric = recalculate_wellness_score(conn, user["id"], persist=False)
+        activity = conn.execute("SELECT COUNT(*) AS sessions, COALESCE(SUM(duration_minutes), 0) AS minutes FROM activity_logs WHERE user_id = %s AND performed_at >= date_trunc('week', now())", (user["id"],)).fetchone()
+        activity_entries = conn.execute("SELECT activity_type, duration_minutes, performed_at FROM activity_logs WHERE user_id = %s AND performed_at >= date_trunc('week', now()) ORDER BY performed_at DESC", (user["id"],)).fetchall()
+        habit_rows = conn.execute("SELECT habit_type, AVG(value) AS average, COUNT(*) AS entries, MAX(logged_at) AS last_logged_at FROM habit_logs WHERE user_id = %s GROUP BY habit_type", (user["id"],)).fetchall()
+        habit_entries = conn.execute("SELECT habit_type, value, unit, logged_at FROM habit_logs WHERE user_id = %s ORDER BY logged_at DESC", (user["id"],)).fetchall()
+        metric_history = conn.execute("SELECT weight_kg, height_cm, recorded_at FROM health_metrics WHERE user_id = %s ORDER BY recorded_at DESC LIMIT 1", (user["id"],)).fetchone()
     consent_state = {row["consent_type"]: row["granted"] for row in consents}
     profile = profile or {}
     complete = (
@@ -904,6 +944,110 @@ def get_profile(authorization: str | None = Header(default=None)):
             key = {"endurance": "general_fitness", "activity_level": "activity_level_goal"}.get(key, key)
             onboarding_goals[key] = goal["status"] == "active"
             onboarding_goals[value_key] = float(goal["target_value"])
+    profile = dict(profile)
+    # PostgreSQL arrays normally arrive as lists, but older rows may contain their string form
+    for field in ("exercise_types", "dietary_preferences", "dietary_restrictions", "health_limitations"):
+        value = profile.get(field)
+        if isinstance(value, str):
+            try:
+                parsed = json.loads(value)
+                profile[field] = parsed if isinstance(parsed, list) else []
+            except (json.JSONDecodeError, TypeError):
+                profile[field] = [item.strip().strip("'\"") for item in value.strip("{}[]").split(",") if item.strip()]
+        elif value is None:
+            profile[field] = []
+    active_goals = [dict(goal) for goal in goals if goal["status"] == "active"]
+    current_weight = float((metric or {}).get("weight_kg") or profile.get("weight_kg") or 0)
+    current_height = float((metric or {}).get("height_cm") or profile.get("height_cm") or 0)
+    bmi = float((metric or {}).get("bmi") or 0)
+    goal_details = []
+    for goal in active_goals:
+        name = goal.get("component_key") or goal["metric"]
+        start, target = float(goal["start_value"]), float(goal["target_value"])
+        score_current = start
+        if name == "weight_kg":
+            initial = float(profile.get("initial_weight_kg") or start)
+            current = current_weight or initial
+            start = initial
+            score_current = current
+            raw = (start - current) / (start - target) * 100 if start != target else (100 if current <= target else 0)
+        elif name in ("strength_pushups", "strength_squats", "endurance_run_minutes", "endurance_walk_minutes"):
+            current = float(profile.get(name) if profile.get(name) is not None else start)
+            raw = (current - start) / (target - start) * 100 if start != target else (100 if current >= target else 0)
+        elif name in ("weekly_activity_sessions", "activity_days"):
+            current = float(activity["sessions"])
+            start = 0
+            score_current = current
+            raw = current / target * 100 if target else 100
+        elif name == "weekly_activity_minutes":
+            current = float(activity["minutes"])
+            start = 0
+            score_current = current
+            raw = current / target * 100 if target else 100
+        elif name in ("sleep_hours", "water_glasses", "outdoor_minutes", "meditation_minutes"):
+            row = next((item for item in habit_rows if item["habit_type"] == name), None)
+            current = float(row["average"]) if row else 0
+            score_current = current
+            start = 0
+            raw = current / target * 100 if target else 100
+        else:
+            current = float((metric or {}).get("wellness_score") or start)
+            raw = (current - start) / (target - start) * 100 if target != start else 100
+        score_span = abs(target - start)
+        if score_span:
+            score_raw = (start - score_current) / score_span * 100 if goal["direction"] == "decrease" else (score_current - start) / score_span * 100
+        else:
+            score_raw = 100
+        goal_details.append({"topic": goal["topic"], "metric": name, "start": start, "current": current, "target": target, "progress": round(max(0, min(100, raw)), 1), "score_current": score_current, "score_progress": round(max(0, min(100, score_raw)), 1)})
+    habit_targets = {"sleep_hours": 8, "water_glasses": 8, "outdoor_minutes": 30, "meditation_minutes": 15}
+    for goal in active_goals:
+        name = goal.get("component_key") or goal["metric"]
+        if goal["topic"] == "habits" and name in habit_targets:
+            habit_targets[name] = float(goal["target_value"])
+    habit_details = []
+    habit_profile_answers = {
+        "sleep_hours": profile.get("avg_sleep_hours"),
+        "water_glasses": profile.get("water_goal_glasses"),
+        "outdoor_minutes": profile.get("outdoor_minutes") or profile.get("walking_minutes"),
+        "meditation_minutes": profile.get("meditation_minutes"),
+    }
+    for name, target in habit_targets.items():
+        row = next((item for item in habit_rows if item["habit_type"] == name), None)
+        current = float(row["average"]) if row else 0
+        profile_answer = habit_profile_answers[name]
+        habit_details.append({"metric": name, "profile_answer": float(profile_answer) if profile_answer is not None else None, "current": current, "target": target, "entries": int(row["entries"]) if row else 0, "last_logged_at": row["last_logged_at"] if row else None, "score": round(min(100, current / target * 100)) if target else 0})
+    bmi_class = (metric or {}).get("bmi_class") or ("underweight" if bmi < 18.5 else "normal" if bmi < 25 else "overweight" if bmi < 30 else "obese")
+    score_components = (metric or {}).get("score_components", {"bmi": 0, "activity": 0, "progress": 0, "habits": 0})
+    score_weights = {"bmi": 0.30, "activity": 0.30, "progress": 0.20, "habits": 0.20}
+    goal_labels = {
+        "weight_kg": "Weight", "strength_pushups": "Push-ups", "strength_squats": "Squats",
+        "endurance_run_minutes": "Continuous run", "endurance_walk_minutes": "Continuous walk",
+        "weekly_activity_sessions": "Weekly activity sessions", "weekly_activity_minutes": "Weekly activity minutes",
+        "sleep_hours": "Sleep", "water_glasses": "Water", "outdoor_minutes": "Outdoors / walking",
+        "meditation_minutes": "Meditation", "wellness_score": "Wellness score",
+    }
+    goal_category_labels = {"weight_loss": "Weight loss", "muscle_gain": "Muscle gain", "endurance": "Endurance", "activity_level": "Activity level", "habits": "Habits"}
+    activity_input_lines = [f"This week: {int(activity['sessions'])} logged sessions and {int(activity['minutes'])} minutes"]
+    if not activity_entries:
+        activity_input_lines.append("No dated activity logs this week")
+    else:
+        activity_input_lines.append(f"Latest activity log: {activity_entries[0]['performed_at'].date().isoformat()}")
+    habit_input_lines = []
+    for habit in habit_details:
+        name = habit["metric"].replace("_", " ").title()
+        if habit["entries"]:
+            last_logged = habit["last_logged_at"].date().isoformat()
+            habit_input_lines.append(f"{name}: average {habit['current']:.1f} from {habit['entries']} logged values (latest {last_logged}); target {habit['target']:.1f}; score {habit['score']}/100")
+        else:
+            habit_input_lines.append(f"{name}: no logged values; score input 0/100")
+    component_breakdown = [
+        {"key": "bmi", "label": "BMI range", "score": score_components.get("bmi", 0), "weight": score_weights["bmi"], "contribution": round(score_components.get("bmi", 0) * score_weights["bmi"], 1), "calculation": f"max(0, 100 − |{bmi:.1f} − 21.75| × 5) = {score_components.get('bmi', 0)}", "inputs": [f"Current weight: {current_weight:.1f} kg", f"Current height: {current_height:.1f} cm", f"BMI: {bmi:.1f} ({bmi_class})"]},
+        {"key": "activity", "label": "Activity", "score": score_components.get("activity", 0), "weight": score_weights["activity"], "contribution": round(score_components.get("activity", 0) * score_weights["activity"], 1), "calculation": f"min(100, {int(activity['sessions'])} sessions ÷ 5 × 100) = {score_components.get('activity', 0)}", "inputs": activity_input_lines},
+        {"key": "progress", "label": "Goal progress", "score": score_components.get("progress", 0), "weight": score_weights["progress"], "contribution": round(score_components.get("progress", 0) * score_weights["progress"], 1), "calculation": f"Increase: (current − baseline) ÷ (target − baseline). Decrease: (baseline − current) ÷ (baseline − target). Average active goal progress = {score_components.get('progress', 0)} / 100.", "inputs": [f"{goal_category_labels.get(goal['topic'], goal['topic'].replace('_', ' ').title())} · {goal_labels.get(goal['metric'], goal['metric'].replace('_', ' ').title())}: {goal['start']:.1f} → {goal['score_current']:.1f} → {goal['target']:.1f} ({goal['score_progress']:.1f}% progress)" for goal in goal_details] or ["No active goals; the existing progress component starts at 50"]},
+        {"key": "habits", "label": "Health habits", "score": score_components.get("habits", 0), "weight": score_weights["habits"], "contribution": round(score_components.get("habits", 0) * score_weights["habits"], 1), "calculation": f"Each habit: min(100, average ÷ target × 100); average of four habit scores = {score_components.get('habits', 0)}. Averages use logged values only.", "inputs": habit_input_lines},
+    ]
+    wellness_score = (metric or {}).get("wellness_score", 0)
+    final_calculation = " + ".join(f"({item['score']} × {item['weight']:.2f})" for item in component_breakdown) + f" = {wellness_score}"
     return {
         "profile": profile,
         "goals": goals,
@@ -911,11 +1055,24 @@ def get_profile(authorization: str | None = Header(default=None)):
         "unit_preference": account["unit_preference"] if account else "metric",
         "onboarding_completed": complete,
         "onboarding_goals": onboarding_goals,
+        "latest_metric": {**(metric or {}), "recorded_at": metric_history["recorded_at"] if metric_history else None},
+        "wellness_details": {
+            "bmi": {"value": bmi, "category": bmi_class, "weight_kg": current_weight, "height_cm": current_height, "formula": "weight_kg / (height_cm / 100)^2", "score": (metric or {}).get("score_components", {}).get("bmi", 0)},
+            "activity": {"sessions": int(activity["sessions"]), "minutes": int(activity["minutes"]), "entries": [dict(entry) for entry in activity_entries], "score": (metric or {}).get("score_components", {}).get("activity", 0)},
+            "goals": goal_details,
+            "progress_score": (metric or {}).get("score_components", {}).get("progress", 0),
+            "habits": [{**habit, "logs": [{"value": float(entry["value"]), "unit": entry["unit"], "logged_at": entry["logged_at"]} for entry in habit_entries if entry["habit_type"] == habit["metric"]]} for habit in habit_details],
+            "habits_score": (metric or {}).get("score_components", {}).get("habits", 0),
+            "wellness_score": (metric or {}).get("wellness_score", 0),
+            "score_components": score_components,
+            "component_breakdown": component_breakdown,
+            "final_calculation": final_calculation,
+        },
     }
 
 
-# Save consent and wizard data while retaining the original onboarding baseline
-@app.put("/api/profile")
+# Save consent and profile values while allowing the user to edit baseline and current fields
+@app.put("/api/health_profile")
 def update_profile(data: ProfileUpdateInput, authorization: str | None = Header(default=None)):
     user = get_authenticated_user(authorization)
     if data.consents is None and data.profile is None and data.goals is None:
@@ -939,6 +1096,27 @@ def update_profile(data: ProfileUpdateInput, authorization: str | None = Header(
             conn.execute("UPDATE users SET unit_preference = %s, updated_at = now() WHERE id = %s", (profile.pop("unit_preference"), user["id"]))
             existing_profile = conn.execute("SELECT 1 FROM health_profiles WHERE user_id = %s", (user["id"],)).fetchone()
             is_new_profile = existing_profile is None
+            baseline = {
+                "initial_age": profile["initial_age"], "initial_gender": profile["initial_gender"],
+                "initial_height_cm": profile["initial_height_cm"], "initial_weight_kg": profile["initial_weight_kg"],
+                "initial_activity_level": profile["initial_activity_level"],
+                "initial_weekly_activity_sessions": profile["initial_weekly_activity_sessions"],
+                "initial_endurance_run_minutes": profile["initial_endurance_run_minutes"],
+                "initial_endurance_walk_minutes": profile["initial_endurance_walk_minutes"],
+                "initial_strength_pushups": profile["initial_strength_pushups"],
+                "initial_strength_squats": profile["initial_strength_squats"],
+            }
+            if data.onboarding and is_new_profile:
+                for field, current_field in (
+                    ("initial_age", "age"), ("initial_gender", "gender"), ("initial_height_cm", "height_cm"),
+                    ("initial_weight_kg", "weight_kg"), ("initial_activity_level", "activity_level"),
+                    ("initial_weekly_activity_sessions", "weekly_activity_sessions"),
+                    ("initial_endurance_run_minutes", "endurance_run_minutes"),
+                    ("initial_endurance_walk_minutes", "endurance_walk_minutes"),
+                    ("initial_strength_pushups", "strength_pushups"), ("initial_strength_squats", "strength_squats"),
+                ):
+                    if baseline[field] is None:
+                        baseline[field] = profile[current_field]
             values = (
                 profile["age"], profile["gender"], profile["height_cm"], profile["weight_kg"], profile["occupation_type"],
                 profile["activity_level"], profile["weekly_activity_sessions"], profile["avg_session_length"], profile["fitness_level"],
@@ -946,28 +1124,32 @@ def update_profile(data: ProfileUpdateInput, authorization: str | None = Header(
                 profile["preferred_environment"], profile["preferred_time_of_day"], profile["exercise_types"], profile["avg_sleep_hours"],
                 profile["water_goal_glasses"], profile["meditation_minutes"], profile["outdoor_walking_minutes"], profile["outdoor_walking_minutes"],
                 profile["dietary_preferences"], profile["dietary_restrictions"], profile["health_limitations"], user["id"],
-                profile["age"] if data.onboarding and is_new_profile else None,
-                profile["gender"] if data.onboarding and is_new_profile else None,
-                profile["height_cm"] if data.onboarding and is_new_profile else None,
-                profile["weight_kg"] if data.onboarding and is_new_profile else None,
-                profile["activity_level"] if data.onboarding and is_new_profile else None,
-                profile["weekly_activity_sessions"] if data.onboarding and is_new_profile else None,
-                profile["endurance_run_minutes"] if data.onboarding and is_new_profile else None,
-                profile["endurance_walk_minutes"] if data.onboarding and is_new_profile else None,
-                profile["strength_pushups"] if data.onboarding and is_new_profile else None,
-                profile["strength_squats"] if data.onboarding and is_new_profile else None,
+                baseline["initial_age"], baseline["initial_gender"], baseline["initial_height_cm"], baseline["initial_weight_kg"],
+                baseline["initial_activity_level"], baseline["initial_weekly_activity_sessions"],
+                baseline["initial_endurance_run_minutes"], baseline["initial_endurance_walk_minutes"],
+                baseline["initial_strength_pushups"], baseline["initial_strength_squats"],
             )
             conn.execute(
-                "INSERT INTO health_profiles (age, gender, height_cm, weight_kg, occupation_type, activity_level, weekly_activity_sessions, avg_session_length, fitness_level, endurance_run_minutes, endurance_walk_minutes, strength_pushups, strength_squats, preferred_environment, preferred_time_of_day, exercise_types, avg_sleep_hours, water_goal_glasses, meditation_minutes, outdoor_minutes, walking_minutes, dietary_preferences, dietary_restrictions, health_limitations, user_id, initial_age, initial_gender, initial_height_cm, initial_weight_kg, initial_activity_level, initial_weekly_activity_sessions, initial_endurance_run_minutes, initial_endurance_walk_minutes, initial_strength_pushups, initial_strength_squats) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::exercise_type_t[], %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT (user_id) DO UPDATE SET age = EXCLUDED.age, gender = EXCLUDED.gender, height_cm = EXCLUDED.height_cm, weight_kg = EXCLUDED.weight_kg, occupation_type = EXCLUDED.occupation_type, activity_level = EXCLUDED.activity_level, weekly_activity_sessions = EXCLUDED.weekly_activity_sessions, avg_session_length = EXCLUDED.avg_session_length, fitness_level = EXCLUDED.fitness_level, endurance_run_minutes = EXCLUDED.endurance_run_minutes, endurance_walk_minutes = EXCLUDED.endurance_walk_minutes, strength_pushups = EXCLUDED.strength_pushups, strength_squats = EXCLUDED.strength_squats, preferred_environment = EXCLUDED.preferred_environment, preferred_time_of_day = EXCLUDED.preferred_time_of_day, exercise_types = EXCLUDED.exercise_types, avg_sleep_hours = EXCLUDED.avg_sleep_hours, water_goal_glasses = EXCLUDED.water_goal_glasses, meditation_minutes = EXCLUDED.meditation_minutes, outdoor_minutes = EXCLUDED.outdoor_minutes, walking_minutes = EXCLUDED.walking_minutes, dietary_preferences = EXCLUDED.dietary_preferences, dietary_restrictions = EXCLUDED.dietary_restrictions, health_limitations = EXCLUDED.health_limitations, initial_age = COALESCE(health_profiles.initial_age, EXCLUDED.initial_age), initial_gender = COALESCE(health_profiles.initial_gender, EXCLUDED.initial_gender), initial_height_cm = COALESCE(health_profiles.initial_height_cm, EXCLUDED.initial_height_cm), initial_weight_kg = COALESCE(health_profiles.initial_weight_kg, EXCLUDED.initial_weight_kg), initial_activity_level = COALESCE(health_profiles.initial_activity_level, EXCLUDED.initial_activity_level), initial_weekly_activity_sessions = COALESCE(health_profiles.initial_weekly_activity_sessions, EXCLUDED.initial_weekly_activity_sessions), initial_endurance_run_minutes = COALESCE(health_profiles.initial_endurance_run_minutes, EXCLUDED.initial_endurance_run_minutes), initial_endurance_walk_minutes = COALESCE(health_profiles.initial_endurance_walk_minutes, EXCLUDED.initial_endurance_walk_minutes), initial_strength_pushups = COALESCE(health_profiles.initial_strength_pushups, EXCLUDED.initial_strength_pushups), initial_strength_squats = COALESCE(health_profiles.initial_strength_squats, EXCLUDED.initial_strength_squats), updated_at = now()",
+                "INSERT INTO health_profiles (age, gender, height_cm, weight_kg, occupation_type, activity_level, weekly_activity_sessions, avg_session_length, fitness_level, endurance_run_minutes, endurance_walk_minutes, strength_pushups, strength_squats, preferred_environment, preferred_time_of_day, exercise_types, avg_sleep_hours, water_goal_glasses, meditation_minutes, outdoor_minutes, walking_minutes, dietary_preferences, dietary_restrictions, health_limitations, user_id, initial_age, initial_gender, initial_height_cm, initial_weight_kg, initial_activity_level, initial_weekly_activity_sessions, initial_endurance_run_minutes, initial_endurance_walk_minutes, initial_strength_pushups, initial_strength_squats) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::exercise_type_t[], %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT (user_id) DO UPDATE SET age = EXCLUDED.age, gender = EXCLUDED.gender, height_cm = EXCLUDED.height_cm, weight_kg = EXCLUDED.weight_kg, occupation_type = EXCLUDED.occupation_type, activity_level = EXCLUDED.activity_level, weekly_activity_sessions = EXCLUDED.weekly_activity_sessions, avg_session_length = EXCLUDED.avg_session_length, fitness_level = EXCLUDED.fitness_level, endurance_run_minutes = EXCLUDED.endurance_run_minutes, endurance_walk_minutes = EXCLUDED.endurance_walk_minutes, strength_pushups = EXCLUDED.strength_pushups, strength_squats = EXCLUDED.strength_squats, preferred_environment = EXCLUDED.preferred_environment, preferred_time_of_day = EXCLUDED.preferred_time_of_day, exercise_types = EXCLUDED.exercise_types, avg_sleep_hours = EXCLUDED.avg_sleep_hours, water_goal_glasses = EXCLUDED.water_goal_glasses, meditation_minutes = EXCLUDED.meditation_minutes, outdoor_minutes = EXCLUDED.outdoor_minutes, walking_minutes = EXCLUDED.walking_minutes, dietary_preferences = EXCLUDED.dietary_preferences, dietary_restrictions = EXCLUDED.dietary_restrictions, health_limitations = EXCLUDED.health_limitations, initial_age = COALESCE(EXCLUDED.initial_age, health_profiles.initial_age), initial_gender = COALESCE(EXCLUDED.initial_gender, health_profiles.initial_gender), initial_height_cm = COALESCE(EXCLUDED.initial_height_cm, health_profiles.initial_height_cm), initial_weight_kg = COALESCE(EXCLUDED.initial_weight_kg, health_profiles.initial_weight_kg), initial_activity_level = COALESCE(EXCLUDED.initial_activity_level, health_profiles.initial_activity_level), initial_weekly_activity_sessions = COALESCE(EXCLUDED.initial_weekly_activity_sessions, health_profiles.initial_weekly_activity_sessions), initial_endurance_run_minutes = COALESCE(EXCLUDED.initial_endurance_run_minutes, health_profiles.initial_endurance_run_minutes), initial_endurance_walk_minutes = COALESCE(EXCLUDED.initial_endurance_walk_minutes, health_profiles.initial_endurance_walk_minutes), initial_strength_pushups = COALESCE(EXCLUDED.initial_strength_pushups, health_profiles.initial_strength_pushups), initial_strength_squats = COALESCE(EXCLUDED.initial_strength_squats, health_profiles.initial_strength_squats), updated_at = now()",
                 values,
             )
         if data.goals is not None:
-            conn.execute("DELETE FROM goals WHERE user_id = %s", (user["id"],))
+            existing_goals = conn.execute("SELECT id, topic, metric, component_key, start_value, status FROM goals WHERE user_id = %s", (user["id"],)).fetchall()
+            submitted_keys = set()
             for goal in data.goals:
+                key = (goal.goal_key or goal.topic, goal.component_key or goal.metric)
+                submitted_keys.add(key)
+                existing_goal = next((item for item in existing_goals if (item["topic"], item["component_key"] or item["metric"]) == key), None)
+                start_value = existing_goal["start_value"] if existing_goal else goal.start_value
+                goal_id = existing_goal["id"] if existing_goal else uuid.uuid4()
                 conn.execute(
-                    "INSERT INTO goals (id, user_id, topic, metric, component_key, direction, start_value, target_value, status) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
-                    (uuid.uuid4(), user["id"], goal.goal_key or goal.topic, goal.metric, goal.component_key, goal.direction, goal.start_value, goal.target_value, "active" if goal.enabled else "abandoned"),
+                    "INSERT INTO goals (id, user_id, topic, metric, component_key, direction, start_value, target_value, status) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT (id) DO UPDATE SET direction = EXCLUDED.direction, start_value = EXCLUDED.start_value, target_value = EXCLUDED.target_value, status = EXCLUDED.status",
+                    (goal_id, user["id"], goal.goal_key or goal.topic, goal.metric, goal.component_key, goal.direction, start_value, goal.target_value, "active" if goal.enabled else "abandoned"),
                 )
+            for existing_goal in existing_goals:
+                key = (existing_goal["topic"], existing_goal["component_key"] or existing_goal["metric"])
+                if existing_goal["status"] == "active" and key not in submitted_keys:
+                    conn.execute("UPDATE goals SET status = 'abandoned' WHERE id = %s", (existing_goal["id"],))
         if data.profile is not None or data.goals is not None:
             recalculate_wellness_score(conn, user["id"])
     return {"saved": True}

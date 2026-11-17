@@ -3,12 +3,14 @@ import { useEffect, useState } from 'react'
 import Auth from './pages/Auth'
 import Onboarding from './pages/Onboarding'
 import Dashboard from './pages/Dashboard'
+import HealthProfile from './pages/HealthProfile'
 import { api, clearSession, saveSession } from './lib/api'
 
 // Restore a session once, then show the page that belongs to the signed-in user
 export default function App() {
   const [session, setSession] = useState(null)
   const [page, setPage] = useState('onboarding')
+  const [profileSection, setProfileSection] = useState('')
   const [sessionReady, setSessionReady] = useState(false)
 
   useEffect(() => {
@@ -55,6 +57,6 @@ export default function App() {
 
   if (!sessionReady) return null
   if (!session) return <Auth onAuthenticated={(user) => { setSession(user); setPage('onboarding') }} />
-  if (page === 'dashboard') return <div className="app-shell"><aside className="sidebar" id="sidebar"><div className="brand"><div className="brand-mark">W</div><div className="brand-name">WellnessAI</div></div><nav className="nav"><div className="nav-group">Health</div><div className="nav-item active"><span className="ico">📊</span>Dashboard</div><div className="nav-item"><span className="ico">📈</span>Progress</div><div className="nav-item"><span className="ico">🕘</span>History</div><div className="nav-item"><span className="ico">👤</span>Profile</div><div className="nav-group">Account</div><div className="nav-item"><span className="ico">⚙️</span>Settings</div></nav><div className="sidebar-footer"><div className="user-chip"><div className="avatar">{(session.display_name || session.email).split(' ').map((part) => part[0]).join('').toUpperCase()}</div><div><div>{session.display_name || 'Wellness user'}</div><div className="muted">{session.email}</div></div></div><button className="btn btn-ghost btn-sm" onClick={signOut}>Sign out</button></div></aside><div className="main"><Dashboard user={session} /><footer className="footer"><span>WellnessAI · <code>schema.dbml</code></span><span /></footer></div><style>{'@media (max-width: 900px) { #sidebar.open { transform: translateX(0); } }'}</style></div>
+  if (page === 'dashboard' || page === 'health_profile') return <div className="app-shell"><aside className="sidebar" id="sidebar"><div className="brand"><div className="brand-mark">W</div><div className="brand-name">WellnessAI</div></div><nav className="nav"><div className="nav-group">Health</div><a className={`nav-item ${page === 'dashboard' ? 'active' : ''}`} onClick={() => setPage('dashboard')}><span className="ico">📊</span>Dashboard</a><div className="nav-item"><span className="ico">📈</span>Progress</div><div className="nav-item"><span className="ico">🕘</span>History</div><a className={`nav-item ${page === 'health_profile' ? 'active' : ''}`} onClick={() => { setProfileSection(''); setPage('health_profile') }}><span className="ico">🩺</span>Health Profile</a><div className="nav-group">Account</div><div className="nav-item"><span className="ico">⚙️</span>Settings</div></nav><div className="sidebar-footer"><div className="user-chip"><div className="avatar">{(session.display_name || session.email).split(' ').map((part) => part[0]).join('').toUpperCase()}</div><div><div>{session.display_name || 'Wellness user'}</div><div className="muted">{session.email}</div></div></div><button className="btn btn-ghost btn-sm" onClick={signOut}>Sign out</button></div></aside><div className="main">{page === 'dashboard' ? <Dashboard user={session} onNavigate={(nextPage, section) => { setProfileSection(section || ''); setPage(nextPage) }} /> : <HealthProfile user={session} profileSection={profileSection} onNavigate={(nextPage) => { setProfileSection(''); setPage(nextPage) }} />}<footer className="footer"><span>WellnessAI · <code>schema.dbml</code></span><span /></footer></div><style>{'@media (max-width: 900px) { #sidebar.open { transform: translateX(0); } }'}</style></div>
   return <Onboarding onComplete={() => setPage('dashboard')} onSignOut={signOut} />
 }

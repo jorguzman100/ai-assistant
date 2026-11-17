@@ -86,7 +86,7 @@ export default function Onboarding({ onComplete, onSignOut }) {
     setOnboardingLoading(true)
     setOnboardingError('')
     try {
-      const data = await api('/api/profile')
+      const data = await api('/api/health_profile')
       setConsentChecks({ terms_of_service: data.consents?.terms_of_service === true, health_data: data.consents?.health_data === true, ai_processing: data.consents?.ai_processing === true })
       setWizardData({ ...defaultProfile(data.profile, data.unit_preference), goals: data.onboarding_completed ? data.onboarding_goals ?? {} : {} })
       if (data.onboarding_completed) onComplete()
@@ -105,7 +105,7 @@ export default function Onboarding({ onComplete, onSignOut }) {
     setBusy(true)
     setOnboardingError('')
     try {
-      await api('/api/profile', { method: 'PUT', body: JSON.stringify({ consents: consentChecks }) })
+      await api('/api/health_profile', { method: 'PUT', body: JSON.stringify({ consents: consentChecks }) })
       setOnboardingStage('wizard')
       setCurrentStep(0)
     } catch (error) {
@@ -142,7 +142,7 @@ export default function Onboarding({ onComplete, onSignOut }) {
     try {
       const profile = { ...data }
       ;['occupation_type', 'activity_level', 'avg_session_length', 'fitness_level', 'preferred_environment', 'preferred_time_of_day'].forEach((field) => { if (profile[field] === '') profile[field] = null })
-      await api('/api/profile', { method: 'PUT', body: JSON.stringify({ profile, goals, onboarding: true }) })
+      await api('/api/health_profile', { method: 'PUT', body: JSON.stringify({ profile, goals, onboarding: true }) })
       onComplete()
     } catch (error) {
       setOnboardingError(error.message)
