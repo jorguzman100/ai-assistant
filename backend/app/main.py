@@ -1037,7 +1037,7 @@ def read_dashboard_history_snapshot(authorization, as_of=None):
 
 
 # Save changed score and goal values, or their initial onboarding values
-def history_snapshot_changes(before, after, include_baseline=False, include_habit_metric=False):
+def history_snapshot_changes(before, after, include_baseline=False, include_habit_metric=False, include_goal_keys=(), include_progress_metric=False):
     old_components = before.get("score_components") or {}
     new_components = after.get("score_components") or {}
     metrics = []
@@ -1047,7 +1047,7 @@ def history_snapshot_changes(before, after, include_baseline=False, include_habi
         include_metric = old_value != new_value
         if include_baseline and old_value is None:
             include_metric = True
-        if include_habit_metric and key == "habits":
+        if (include_habit_metric and key == "habits") or (include_progress_metric and key == "progress"):
             include_metric = True
         if new_value is not None and include_metric:
             delta = 0 if old_value is None else new_value - old_value
@@ -1060,7 +1060,7 @@ def history_snapshot_changes(before, after, include_baseline=False, include_habi
         current = new_goals.get(key)
         old_value = previous["progress"] if previous else 0
         new_value = current["progress"] if current else 0
-        if current is not None and (old_value != new_value or include_baseline and previous is None):
+        if current is not None and (old_value != new_value or include_baseline and previous is None or key in include_goal_keys):
             label = current["label"] if current else previous["label"]
             delta = 0 if previous is None else new_value - old_value
             goal_changes.append({"key": key, "label": label, "value": history_number(new_value), "delta": history_number(delta)})
@@ -1157,9 +1157,12 @@ def history(authorization: str | None = Header(default=None)):
             activity_goal = next((goal for goal in active_goals if (goal["component_key"] or goal["metric"]) in ("activity_days", "activity_sessions", "weekly_activity_sessions")), None)
             if activity_goal:
                 goal = {"label": "Activity level", "goalType": "activity", "value": float(activity_goal["target_value"])}
+        activity_changes = [{"label": "Activity", "value": f"{activity['activity_type']} — {activity['duration_minutes']} min ({activity['intensity']})", "note": activity["note"] or ""}]
+        if activity["metric_snapshot"]:
+            activity_changes.extend(activity["metric_snapshot"].get("profileChanges", []))
         events.append({
             "when": activity["performed_at"], "type": "Activity", "typeKey": "activity", "icon": "🏃",
-            "changes": [{"label": "Activity", "value": f"{activity['activity_type']} — {activity['duration_minutes']} min ({activity['intensity']})", "note": activity["note"] or ""}],
+            "changes": activity_changes,
             "goal": goal, "metrics": [], "snapshotAt": activity["created_at"], "changeSnapshot": activity["metric_snapshot"] if activity["metric_snapshot"] else None,
         })
 
@@ -1209,6 +1212,8 @@ def history(authorization: str | None = Header(default=None)):
         })
 
     for profile_event in profile_history:
+        if profile_event["source_type"] == "activity":
+            continue
         stored_changes = profile_event["change_snapshot"] or {}
         changes = stored_changes.get("profileChanges") or []
         has_calculation_changes = bool(stored_changes.get("metrics") or stored_changes.get("goalChanges"))
@@ -1259,7 +1264,7 @@ def history(authorization: str | None = Header(default=None)):
         if not snapshot:
             continue
         if "goalChanges" in snapshot or "metrics" in snapshot or "profileChanges" in snapshot:
-            event["goalChanges"] = [change for change in snapshot.get("goalChanges", []) if snapshot.get("baseline") or change.get("delta") != 0]
+            event["goalChanges"] = [change for change in snapshot.get("goalChanges", []) if snapshot.get("baseline") or snapshot.get("includeZeroGoalChanges") or change.get("delta") != 0]
             event["metrics"] = snapshot.get("metrics", [])
             if "score_components" in snapshot:
                 previous_snapshot = snapshot
@@ -1614,7 +1619,6 @@ def create_activity_log(data: ActivityLogInput, authorization: str | None = Head
     ensure_history_baseline(authorization, user["id"])
     event_time = data.performed_at or datetime.now(timezone.utc)
     before_snapshot = read_dashboard_history_snapshot(authorization, event_time)
-    profile_history_id = None
     previous_profile = None
     profile_changes = []
     with get_conn() as conn:
@@ -1634,18 +1638,17 @@ def create_activity_log(data: ActivityLogInput, authorization: str | None = Head
                 previous_profile = decrypt_row(conn.execute("SELECT * FROM health_profiles WHERE user_id = %s", (user["id"],)).fetchone(), PROFILE_ENCRYPTED_FIELDS, PROFILE_NUMBER_FIELDS, PROFILE_JSON_FIELDS) or {}
             conn.execute("UPDATE health_profiles SET endurance_run_minutes = COALESCE(%s, endurance_run_minutes), endurance_walk_minutes = COALESCE(%s, endurance_walk_minutes), updated_at = now() WHERE user_id = %s", (encrypt_value(data.endurance_run_minutes), encrypt_value(data.endurance_walk_minutes), user["id"]))
         if data.strength_pushups is not None or data.strength_squats is not None or data.endurance_run_minutes is not None or data.endurance_walk_minutes is not None:
-            profile_history_id = record_profile_history(conn, user["id"], "activity", event_time)
             current_profile = decrypt_row(conn.execute("SELECT * FROM health_profiles WHERE user_id = %s", (user["id"],)).fetchone(), PROFILE_ENCRYPTED_FIELDS, PROFILE_NUMBER_FIELDS, PROFILE_JSON_FIELDS) or {}
             profile_changes = profile_field_changes(previous_profile or {}, current_profile)
         note = data.note
         activity_row = conn.execute("INSERT INTO activity_logs (user_id, activity_type, intensity, duration_minutes, performed_at, note) VALUES (%s, %s, %s, %s, %s, %s) RETURNING id", (user["id"], encrypt_value(data.activity_type), encrypt_value(data.intensity), encrypt_value(data.duration_minutes), event_time, encrypt_value(note))).fetchone()
+    with get_conn() as conn:
         recalculate_wellness_score(conn, user["id"])
     after_snapshot = read_dashboard_history_snapshot(authorization, event_time)
     changes = history_snapshot_changes(before_snapshot, after_snapshot)
     with get_conn() as conn:
-        conn.execute("UPDATE activity_logs SET metric_snapshot = %s WHERE id = %s", (encrypted_json(changes), activity_row["id"]))
-        if profile_history_id:
-            conn.execute("UPDATE health_profile_history SET change_snapshot = %s, snapshot_at = COALESCE(%s, now()) WHERE id = %s", (encrypted_json({"profileChanges": profile_changes}), data.performed_at, profile_history_id))
+        activity_snapshot = {**changes, "profileChanges": profile_changes}
+        conn.execute("UPDATE activity_logs SET metric_snapshot = %s WHERE id = %s", (encrypted_json(activity_snapshot), activity_row["id"]))
     return {"saved": True}
 
 
@@ -1872,6 +1875,7 @@ def update_profile(data: ProfileUpdateInput, authorization: str | None = Header(
     profile_history_id = None
     before_profile = {}
     saved_profile_changes = []
+    fitness_goal_keys = set()
     goal_history_ids = []
     with get_conn() as conn:
         if data.consents:
@@ -1928,10 +1932,20 @@ def update_profile(data: ProfileUpdateInput, authorization: str | None = Header(
                 "INSERT INTO health_profiles (age, gender, height_cm, weight_kg, occupation_type, activity_level, weekly_activity_sessions, avg_session_length, fitness_level, endurance_run_minutes, endurance_walk_minutes, strength_pushups, strength_squats, preferred_environment, preferred_time_of_day, exercise_types, avg_sleep_hours, water_goal_glasses, meditation_minutes, outdoor_minutes, walking_minutes, dietary_preferences, dietary_restrictions, health_limitations, user_id, initial_age, initial_gender, initial_height_cm, initial_weight_kg, initial_activity_level, initial_weekly_activity_sessions, initial_endurance_run_minutes, initial_endurance_walk_minutes, initial_strength_pushups, initial_strength_squats) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT (user_id) DO UPDATE SET age = EXCLUDED.age, gender = EXCLUDED.gender, height_cm = EXCLUDED.height_cm, weight_kg = EXCLUDED.weight_kg, occupation_type = EXCLUDED.occupation_type, activity_level = EXCLUDED.activity_level, weekly_activity_sessions = EXCLUDED.weekly_activity_sessions, avg_session_length = EXCLUDED.avg_session_length, fitness_level = EXCLUDED.fitness_level, endurance_run_minutes = EXCLUDED.endurance_run_minutes, endurance_walk_minutes = EXCLUDED.endurance_walk_minutes, strength_pushups = EXCLUDED.strength_pushups, strength_squats = EXCLUDED.strength_squats, preferred_environment = EXCLUDED.preferred_environment, preferred_time_of_day = EXCLUDED.preferred_time_of_day, exercise_types = EXCLUDED.exercise_types, avg_sleep_hours = EXCLUDED.avg_sleep_hours, water_goal_glasses = EXCLUDED.water_goal_glasses, meditation_minutes = EXCLUDED.meditation_minutes, outdoor_minutes = EXCLUDED.outdoor_minutes, walking_minutes = EXCLUDED.walking_minutes, dietary_preferences = EXCLUDED.dietary_preferences, dietary_restrictions = EXCLUDED.dietary_restrictions, health_limitations = EXCLUDED.health_limitations, initial_age = COALESCE(EXCLUDED.initial_age, health_profiles.initial_age), initial_gender = COALESCE(EXCLUDED.initial_gender, health_profiles.initial_gender), initial_height_cm = COALESCE(EXCLUDED.initial_height_cm, health_profiles.initial_height_cm), initial_weight_kg = COALESCE(EXCLUDED.initial_weight_kg, health_profiles.initial_weight_kg), initial_activity_level = COALESCE(EXCLUDED.initial_activity_level, health_profiles.initial_activity_level), initial_weekly_activity_sessions = COALESCE(EXCLUDED.initial_weekly_activity_sessions, health_profiles.initial_weekly_activity_sessions), initial_endurance_run_minutes = COALESCE(EXCLUDED.initial_endurance_run_minutes, health_profiles.initial_endurance_run_minutes), initial_endurance_walk_minutes = COALESCE(EXCLUDED.initial_endurance_walk_minutes, health_profiles.initial_endurance_walk_minutes), initial_strength_pushups = COALESCE(EXCLUDED.initial_strength_pushups, health_profiles.initial_strength_pushups), initial_strength_squats = COALESCE(EXCLUDED.initial_strength_squats, health_profiles.initial_strength_squats), updated_at = now()",
                 tuple(value if index == 24 else encrypt_value(json.dumps(value, separators=(",", ":")) if isinstance(value, (list, dict)) else value) for index, value in enumerate(values)),
             )
-            profile_history_id = record_profile_history(conn, user["id"])
+            profile_history_id = record_profile_history(conn, user["id"], source_type="profile")
             current_profile_row = conn.execute("SELECT * FROM health_profiles WHERE user_id = %s", (user["id"],)).fetchone()
             current_profile = decrypt_row(current_profile_row, PROFILE_ENCRYPTED_FIELDS, PROFILE_NUMBER_FIELDS, PROFILE_JSON_FIELDS) or {}
             saved_profile_changes = profile_field_changes(before_profile, current_profile)
+            fitness_goal_fields = {
+                "endurance_run_minutes": "endurance", "initial_endurance_run_minutes": "endurance",
+                "endurance_walk_minutes": "endurance", "initial_endurance_walk_minutes": "endurance",
+                "strength_pushups": "muscle_gain", "initial_strength_pushups": "muscle_gain",
+                "strength_squats": "muscle_gain", "initial_strength_squats": "muscle_gain",
+            }
+            fitness_goal_keys = {
+                goal_key for field, goal_key in fitness_goal_fields.items()
+                if before_profile.get(field) != current_profile.get(field)
+            }
         if data.goals is not None:
             existing_goals = [decrypt_row(row, GOAL_ENCRYPTED_FIELDS, ("start_value", "target_value")) for row in conn.execute("SELECT * FROM goals WHERE user_id = %s", (user["id"],)).fetchall()]
             submitted_keys = set()
@@ -1955,20 +1969,28 @@ def update_profile(data: ProfileUpdateInput, authorization: str | None = Header(
                 if existing_goal["status"] == "active" and key not in submitted_keys:
                     conn.execute("UPDATE goals SET status = 'abandoned' WHERE id = %s", (existing_goal["id"],))
                     goal_history_ids.append(record_goal_history(conn, user["id"], existing_goal["id"], "abandoned"))
-        if data.profile is not None or data.goals is not None:
+    if data.profile is not None or data.goals is not None:
+        with get_conn() as conn:
             recalculate_wellness_score(conn, user["id"])
     if profile_history_id or goal_history_ids:
         after_snapshot = read_dashboard_history_snapshot(authorization)
-        changes = history_snapshot_changes(before_snapshot, after_snapshot, include_baseline=data.onboarding)
+        changes = history_snapshot_changes(
+            before_snapshot,
+            after_snapshot,
+            include_baseline=data.onboarding,
+            include_goal_keys=fitness_goal_keys,
+            include_progress_metric=bool(fitness_goal_keys),
+        )
         with get_conn() as conn:
             snapshot_at = datetime.now(timezone.utc)
             if profile_history_id:
-                profile_goal_changes = [] if goal_history_ids else changes["goalChanges"]
+                profile_goal_changes = [] if goal_history_ids and not fitness_goal_keys else changes["goalChanges"]
                 profile_snapshot = {
                     "profileChanges": saved_profile_changes,
                     "metrics": changes["metrics"],
                     "goalChanges": profile_goal_changes,
                     "baseline": data.onboarding,
+                    "includeZeroGoalChanges": bool(fitness_goal_keys),
                 }
                 conn.execute("UPDATE health_profile_history SET change_snapshot = %s, snapshot_at = %s WHERE id = %s", (encrypted_json(profile_snapshot), snapshot_at, profile_history_id))
             saved_goal_change = False

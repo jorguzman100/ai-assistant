@@ -135,6 +135,8 @@ def demo_events():
         time = "09:00:00" if day == "2026-10-01" else "07:30:00"
         events.append((f"{day}T{time}+00:00", "weight", {"weight_kg": weight, "note": "Morning weigh-in"}))
 
+    events.append(("2026-11-01T10:00:00+00:00", "profile", {"weight_kg": 72.4}))
+
     activity_weeks = [
         ("2026-10-03", "2026-10-05", "2026-10-07", 9, 14, 12),
         ("2026-10-10", "2026-10-12", "2026-10-14", 10, 16, 14),
@@ -221,6 +223,12 @@ def seed_demo_user():
             main.create_health_metric(main.WeightLogInput(recorded_at=event_time, **values), authorization)
         elif kind == "activity":
             main.create_activity_log(main.ActivityLogInput(performed_at=event_time, **values), authorization)
+        elif kind == "profile":
+            current = main.get_profile(authorization)
+            profile_values = dict(current["profile"])
+            profile_values["weight_kg"] = values["weight_kg"]
+            profile_values["unit_preference"] = current["unit_preference"]
+            main.update_profile(main.ProfileUpdateInput(profile=main.ProfileInput(**profile_values)), authorization)
         else:
             main.create_habit_log(main.HabitLogInput(logged_at=event_time, **values), authorization)
         with get_conn() as conn:
