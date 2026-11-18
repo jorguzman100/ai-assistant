@@ -210,6 +210,18 @@ Table privacy_settings {
   updated_at timestamptz [not null, default: `now()`]
 }
 
+Table settings_history {
+  id uuid [pk, default: `gen_random_uuid()`]
+  user_id uuid [not null, ref: > users.id]
+  setting_key text [not null]
+  previous_value jsonb
+  new_value jsonb [not null]
+  changed_at timestamptz [not null, default: `now()`]
+  indexes {
+    (user_id, changed_at)
+  }
+}
+
 
 // 3. HEALTH PROFILE
 

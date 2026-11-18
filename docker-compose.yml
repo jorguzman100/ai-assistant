@@ -6,7 +6,7 @@ services:
       - "8025:8025"
 
   db:
-    image: pgvector/pgvector:pg18
+    image: postgres:18
     environment:
       POSTGRES_DB: wellnessai
       POSTGRES_USER: postgres

@@ -38,8 +38,6 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
 CREATE EXTENSION IF NOT EXISTS citext;
 
-CREATE EXTENSION IF NOT EXISTS vector;
-
 DO $$ BEGIN
     CREATE TYPE gender_t AS ENUM ('male', 'female', 'other', 'prefer_not_to_say');
 EXCEPTION WHEN duplicate_object THEN NULL;
@@ -183,6 +181,17 @@ CREATE TABLE IF NOT EXISTS privacy_settings (
     email_notifications boolean NOT NULL DEFAULT true,
     updated_at timestamptz NOT NULL DEFAULT now()
 );
+
+CREATE TABLE IF NOT EXISTS settings_history (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id uuid NOT NULL REFERENCES users(id),
+    setting_key text NOT NULL,
+    previous_value jsonb,
+    new_value jsonb NOT NULL,
+    changed_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS settings_history_user_changed_idx ON settings_history (user_id, changed_at DESC);
 
 CREATE TABLE IF NOT EXISTS health_profiles (
     user_id uuid PRIMARY KEY REFERENCES users(id),
@@ -453,7 +462,7 @@ def bootstrap():
         for table, rows in SEED_DATA.items():
             for row in rows:
                 columns = list(row)
-                values = [Jsonb(value) if isinstance(value, dict) else value for value in row.values()]
+                values = [Jsonb(value) if isinstance(value, dict) or (table == "settings_history" and column in ("previous_value", "new_value")) else value for column, value in row.items()]
                 # Identifiers are quoted separately from the parameterized data values
                 query = sql.SQL("INSERT INTO {} ({}) VALUES ({}) ON CONFLICT DO NOTHING").format(
                     sql.Identifier(table),

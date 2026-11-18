@@ -143,6 +143,21 @@ class ConsentInput(BaseModel):
     ai_processing: bool = False
 
 
+# Accept only settings represented by the existing privacy schema
+class SettingsInput(BaseModel):
+    display_name: str = Field(min_length=1, max_length=120)
+    allow_ai_processing: bool
+    allow_public_profile: bool
+    email_notifications: bool
+    allow_notes_in_ai: bool
+    ai_allowed_fields: list[str]
+
+
+class TotpSettingsInput(BaseModel):
+    enabled: bool
+    code: str = Field(min_length=6, max_length=6)
+
+
 class GoalInput(BaseModel):
     topic: str = Field(min_length=1, max_length=40)
     metric: str = Field(min_length=1, max_length=40)
@@ -532,6 +547,10 @@ def reset_password(data: ResetInput):
             raise HTTPException(status_code=400, detail="This reset link is invalid or expired.")
         conn.execute("UPDATE auth_tokens SET used_at = now() WHERE id = %s", (row["id"],))
         conn.execute("UPDATE users SET password_hash = %s WHERE id = %s", (password_hasher.hash(data.password), row["user_id"]))
+        conn.execute(
+            "INSERT INTO settings_history (user_id, setting_key, previous_value, new_value) VALUES (%s, 'password', %s, %s)",
+            (row["user_id"], Jsonb("Existing password"), Jsonb("Password reset")),
+        )
         conn.execute("UPDATE refresh_tokens SET revoked_at = now() WHERE user_id = %s AND revoked_at IS NULL", (row["user_id"],))
     return {"message": "Password updated. Please sign in."}
 
@@ -684,6 +703,201 @@ def me(authorization: str | None = Header(default=None)):
     return get_authenticated_user(authorization)
 
 
+# Return only the signed-in user's settings, consent history, and shared field catalog
+@app.get("/api/settings")
+def get_settings(authorization: str | None = Header(default=None)):
+    user = get_authenticated_user(authorization)
+    token_payload = authorization[7:].split(".")[1]
+    access_expires_at = json.loads(base64.urlsafe_b64decode(token_payload + "=" * (-len(token_payload) % 4)))["exp"]
+    with get_conn() as conn:
+        account = conn.execute("SELECT email, display_name, email_verified, totp_enabled FROM users WHERE id = %s", (user["id"],)).fetchone()
+        settings = conn.execute(
+            "SELECT allow_ai_processing, allow_public_profile, email_notifications, allow_notes_in_ai, ai_allowed_fields FROM privacy_settings WHERE user_id = %s",
+            (user["id"],),
+        ).fetchone()
+        if not settings:
+            raise HTTPException(status_code=409, detail="Privacy settings have not been initialized for this account.")
+        catalog = conn.execute("SELECT field_name, description, is_pii FROM ai_field_catalog ORDER BY CASE WHEN field_name = 'notes' THEN 1 ELSE 0 END, field_name").fetchall()
+        consents = conn.execute(
+            "SELECT consent_type, granted, policy_version, granted_at, revoked_at FROM consent_records WHERE user_id = %s ORDER BY granted_at, id",
+            (user["id"],),
+        ).fetchall()
+    return {
+        "email": account["email"],
+        "display_name": account["display_name"],
+        "email_verified": account["email_verified"],
+        "totp_enabled": account["totp_enabled"],
+        "access_expires_at": access_expires_at,
+        "allow_ai_processing": settings["allow_ai_processing"],
+        "allow_public_profile": settings["allow_public_profile"],
+        "email_notifications": settings["email_notifications"],
+        "allow_notes_in_ai": settings["allow_notes_in_ai"],
+        "ai_allowed_fields": settings["ai_allowed_fields"],
+        "ai_field_catalog": [dict(item) for item in catalog],
+        "consent_records": [dict(item) for item in consents],
+    }
+
+
+# Save each changed setting and keep consent choices in their dedicated audit trail
+@app.put("/api/settings")
+def update_settings(data: SettingsInput, authorization: str | None = Header(default=None)):
+    user = get_authenticated_user(authorization)
+    if not data.display_name.strip():
+        raise HTTPException(status_code=422, detail="Enter a display name.")
+    fields = set(data.ai_allowed_fields)
+    with get_conn() as conn:
+        catalog = conn.execute("SELECT field_name, is_pii FROM ai_field_catalog").fetchall()
+        catalog_by_name = {item["field_name"]: item["is_pii"] for item in catalog}
+        unknown = fields - catalog_by_name.keys()
+        if unknown:
+            raise HTTPException(status_code=422, detail="Choose AI fields from the available catalog.")
+        if "notes" in fields and not data.allow_notes_in_ai:
+            raise HTTPException(status_code=422, detail="Enable notes opt-in before sharing notes with AI.")
+
+        previous = conn.execute(
+            "SELECT allow_ai_processing, allow_public_profile, email_notifications, allow_notes_in_ai, ai_allowed_fields FROM privacy_settings WHERE user_id = %s",
+            (user["id"],),
+        ).fetchone()
+        if not previous:
+            raise HTTPException(status_code=409, detail="Privacy settings have not been initialized for this account.")
+        account = conn.execute("SELECT display_name FROM users WHERE id = %s", (user["id"],)).fetchone()
+        current_values = {
+            "display_name": account["display_name"],
+            "allow_ai_processing": previous["allow_ai_processing"],
+            "allow_public_profile": previous["allow_public_profile"],
+            "email_notifications": previous["email_notifications"],
+            "allow_notes_in_ai": previous["allow_notes_in_ai"],
+            "ai_allowed_fields": previous["ai_allowed_fields"],
+        }
+        new_values = {
+            "display_name": data.display_name.strip(),
+            "allow_ai_processing": data.allow_ai_processing,
+            "allow_public_profile": data.allow_public_profile,
+            "email_notifications": data.email_notifications,
+            "allow_notes_in_ai": data.allow_notes_in_ai,
+            "ai_allowed_fields": sorted(fields),
+        }
+        setting_labels = {
+            "display_name": "Display name",
+            "allow_notes_in_ai": "Include notes in AI",
+        }
+        for key in setting_labels:
+            old_value, new_value = current_values[key], new_values[key]
+            if key == "ai_allowed_fields":
+                old_value, new_value = sorted(old_value), sorted(new_value)
+            if old_value != new_value:
+                conn.execute(
+                    "INSERT INTO settings_history (user_id, setting_key, previous_value, new_value) VALUES (%s, %s, %s, %s)",
+                    (user["id"], key, Jsonb(old_value), Jsonb(new_value)),
+                )
+        previous_fields = set(current_values["ai_allowed_fields"])
+        for field_name in sorted(previous_fields | fields):
+            if (field_name in previous_fields) == (field_name in fields):
+                continue
+            conn.execute(
+                "INSERT INTO settings_history (user_id, setting_key, previous_value, new_value) VALUES (%s, %s, %s, %s)",
+                (user["id"], f"ai_field:{field_name}", Jsonb(field_name in previous_fields), Jsonb(field_name in fields)),
+            )
+        conn.execute("UPDATE users SET display_name = %s, updated_at = now() WHERE id = %s", (data.display_name.strip(), user["id"]))
+        conn.execute(
+            "INSERT INTO privacy_settings (user_id, allow_ai_processing, allow_public_profile, email_notifications, allow_notes_in_ai, ai_allowed_fields) VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (user_id) DO UPDATE SET allow_ai_processing = EXCLUDED.allow_ai_processing, allow_public_profile = EXCLUDED.allow_public_profile, email_notifications = EXCLUDED.email_notifications, allow_notes_in_ai = EXCLUDED.allow_notes_in_ai, ai_allowed_fields = EXCLUDED.ai_allowed_fields, updated_at = now()",
+            (user["id"], data.allow_ai_processing, data.allow_public_profile, data.email_notifications, data.allow_notes_in_ai, data.ai_allowed_fields),
+        )
+
+        now = datetime.now(timezone.utc)
+        changed_consents = {
+            "ai_processing": (previous["allow_ai_processing"], data.allow_ai_processing),
+            "data_sharing": (previous["allow_public_profile"], data.allow_public_profile),
+            "marketing_email": (previous["email_notifications"], data.email_notifications),
+        }
+        for consent_type, (old_value, new_value) in changed_consents.items():
+            if old_value == new_value:
+                continue
+            conn.execute(
+                "UPDATE consent_records SET revoked_at = %s WHERE id = (SELECT id FROM consent_records WHERE user_id = %s AND consent_type = %s ORDER BY granted_at DESC, id DESC LIMIT 1) AND revoked_at IS NULL",
+                (now, user["id"], consent_type),
+            )
+            conn.execute(
+                "INSERT INTO consent_records (id, user_id, consent_type, granted, policy_version, granted_at) VALUES (%s, %s, %s, %s, '2026-01-01', %s)",
+                (uuid.uuid4(), user["id"], consent_type, new_value, now),
+            )
+    return get_settings(authorization)
+
+
+# Create a real authenticator secret for a signed-in account enabling two-factor
+@app.post("/api/settings/totp/setup")
+def settings_totp_setup(authorization: str | None = Header(default=None)):
+    user = get_authenticated_user(authorization)
+    secret = base64.b32encode(secrets.token_bytes(20)).decode().rstrip("=")
+    label = urllib.parse.quote(f"WellnessAI:{user['email']}")
+    uri = f"otpauth://totp/{label}?secret={secret}&issuer=WellnessAI&algorithm=SHA1&digits=6&period=30"
+    with get_conn() as conn:
+        enabled = conn.execute("SELECT totp_enabled FROM users WHERE id = %s", (user["id"],)).fetchone()
+        if enabled and enabled["totp_enabled"]:
+            raise HTTPException(status_code=409, detail="Two-factor authentication is already on.")
+        encrypted = encrypt_totp_secret(conn, secret)
+        conn.execute("UPDATE users SET totp_secret_enc = %s, updated_at = now() WHERE id = %s", (encrypted, user["id"]))
+    return {"secret": secret, "otpauth_uri": uri}
+
+
+# Clear an unfinished authenticator setup when the user cancels it
+@app.delete("/api/settings/totp/setup")
+def cancel_settings_totp_setup(authorization: str | None = Header(default=None)):
+    user = get_authenticated_user(authorization)
+    with get_conn() as conn:
+        conn.execute("UPDATE users SET totp_secret_enc = NULL, updated_at = now() WHERE id = %s AND totp_enabled = false", (user["id"],))
+    return {"cleared": True}
+
+
+# Change two-factor only after confirming the current authenticator code
+@app.put("/api/settings/totp")
+def update_settings_totp(data: TotpSettingsInput, authorization: str | None = Header(default=None)):
+    user = get_authenticated_user(authorization)
+    with get_conn() as conn:
+        account = conn.execute("SELECT totp_secret_enc, totp_enabled FROM users WHERE id = %s", (user["id"],)).fetchone()
+        if not account or not account["totp_secret_enc"]:
+            raise HTTPException(status_code=409, detail="Set up an authenticator app before enabling two-factor.")
+        secret = decrypt_totp_secret(conn, account["totp_secret_enc"])
+        if not valid_totp(secret, data.code):
+            raise HTTPException(status_code=400, detail="That authenticator code is not correct.")
+        if data.enabled:
+            conn.execute("UPDATE users SET totp_enabled = true, updated_at = now() WHERE id = %s", (user["id"],))
+        else:
+            conn.execute("UPDATE users SET totp_enabled = false, totp_secret_enc = NULL, updated_at = now() WHERE id = %s", (user["id"],))
+        if account["totp_enabled"] != data.enabled:
+            conn.execute(
+                "INSERT INTO settings_history (user_id, setting_key, previous_value, new_value) VALUES (%s, 'totp_enabled', %s, %s)",
+                (user["id"], Jsonb(account["totp_enabled"]), Jsonb(data.enabled)),
+            )
+    return {"totp_enabled": data.enabled}
+
+
+# Remove the signed-in user's records in foreign-key order without changing the schema
+@app.delete("/api/account")
+def delete_account(authorization: str | None = Header(default=None)):
+    user = get_authenticated_user(authorization)
+    with get_conn() as conn:
+        conn.execute("DELETE FROM ai_recommendations WHERE user_id = %s", (user["id"],))
+        conn.execute("DELETE FROM ai_insights WHERE user_id = %s", (user["id"],))
+        conn.execute("DELETE FROM goal_milestones WHERE goal_id IN (SELECT id FROM goals WHERE user_id = %s)", (user["id"],))
+        conn.execute("DELETE FROM goal_history WHERE user_id = %s", (user["id"],))
+        conn.execute("DELETE FROM goals WHERE user_id = %s", (user["id"],))
+        conn.execute("DELETE FROM user_achievements WHERE user_id = %s", (user["id"],))
+        conn.execute("DELETE FROM settings_history WHERE user_id = %s", (user["id"],))
+        conn.execute("DELETE FROM health_profile_history WHERE user_id = %s", (user["id"],))
+        conn.execute("DELETE FROM health_metrics WHERE user_id = %s", (user["id"],))
+        conn.execute("DELETE FROM activity_logs WHERE user_id = %s", (user["id"],))
+        conn.execute("DELETE FROM habit_logs WHERE user_id = %s", (user["id"],))
+        conn.execute("DELETE FROM health_profiles WHERE user_id = %s", (user["id"],))
+        conn.execute("DELETE FROM privacy_settings WHERE user_id = %s", (user["id"],))
+        conn.execute("DELETE FROM consent_records WHERE user_id = %s", (user["id"],))
+        conn.execute("DELETE FROM refresh_tokens WHERE user_id = %s", (user["id"],))
+        conn.execute("DELETE FROM auth_tokens WHERE user_id = %s", (user["id"],))
+        conn.execute("DELETE FROM oauth_accounts WHERE user_id = %s", (user["id"],))
+        conn.execute("DELETE FROM users WHERE id = %s", (user["id"],))
+    return {"deleted": True}
+
+
 # Save a full profile snapshot so later edits can be shown in the history timeline
 def record_profile_history(conn, user_id, source_type="profile"):
     row = conn.execute(
@@ -775,7 +989,11 @@ def history(authorization: str | None = Header(default=None)):
             (user["id"],),
         ).fetchall()
         consents = conn.execute(
-            "SELECT consent_type, granted, policy_version, granted_at FROM consent_records WHERE user_id = %s ORDER BY granted_at",
+            "SELECT consent_type, granted, policy_version, granted_at, revoked_at FROM consent_records WHERE user_id = %s ORDER BY granted_at, id",
+            (user["id"],),
+        ).fetchall()
+        settings_changes = conn.execute(
+            "SELECT setting_key, previous_value, new_value, changed_at FROM settings_history WHERE user_id = %s ORDER BY changed_at, id",
             (user["id"],),
         ).fetchall()
         profile_history = conn.execute(
@@ -831,9 +1049,37 @@ def history(authorization: str | None = Header(default=None)):
 
     consent_labels = {"terms_of_service": "Terms of Service", "health_data": "Health Data Processing", "ai_processing": "AI Processing", "data_sharing": "Data Sharing", "marketing_email": "Marketing Email"}
     for consent in consents:
+        consent_note = f"Policy v{consent['policy_version']}"
+        if consent["revoked_at"]:
+            consent_note += f" · Revoked {consent['revoked_at'].strftime('%b %d, %Y %I:%M %p')}"
         events.append({
             "when": consent["granted_at"], "type": "Privacy & settings", "typeKey": "privacy", "icon": "🔒",
-            "changes": [{"label": "Consent", "value": f"{consent_labels.get(consent['consent_type'], consent['consent_type'])}: {'Granted' if consent['granted'] else 'Declined'}", "note": f"Policy v{consent['policy_version']}"}],
+            "changes": [{"label": "Consent", "value": f"{consent_labels.get(consent['consent_type'], consent['consent_type'])}: {'Granted' if consent['granted'] else 'Declined'}", "note": consent_note}],
+            "goal": None, "metrics": [],
+        })
+
+    setting_labels = {
+        "display_name": "Display name",
+        "allow_notes_in_ai": "Include notes in AI",
+        "totp_enabled": "Two-factor authentication",
+        "password": "Password",
+    }
+    for change in settings_changes:
+        key = change["setting_key"]
+        previous_value = change["previous_value"]
+        new_value = change["new_value"]
+        if key in ("allow_notes_in_ai", "totp_enabled"):
+            previous_value = "On" if previous_value else "Off"
+            new_value = "On" if new_value else "Off"
+        if key.startswith("ai_field:"):
+            setting_label = f"AI field: {key.removeprefix('ai_field:')}"
+            previous_value = "On" if previous_value else "Off"
+            new_value = "On" if new_value else "Off"
+        else:
+            setting_label = setting_labels.get(key, key.replace("_", " ").title())
+        events.append({
+            "when": change["changed_at"], "type": "Privacy & settings", "typeKey": "privacy", "icon": "🔒",
+            "changes": [{"label": setting_label, "value": new_value, "previous_value": previous_value}],
             "goal": None, "metrics": [],
         })
 
@@ -1075,8 +1321,13 @@ def dashboard(authorization: str | None = Header(default=None)):
             else:
                 conn.execute("DELETE FROM user_achievements WHERE user_id = %s AND achievement_id = %s", (user_id, achievement["id"]))
         achievements = conn.execute("SELECT a.id, a.code, a.title, a.description, a.icon, a.topic, ua.achieved_at, (ua.id IS NOT NULL) AS reached FROM achievements a LEFT JOIN user_achievements ua ON ua.achievement_id = a.id AND ua.user_id = %s ORDER BY a.created_at", (user_id,)).fetchall()
-        insights = conn.execute("SELECT id, topic, observation, recommendation, impact, created_at FROM ai_insights WHERE user_id = %s ORDER BY created_at DESC LIMIT 5", (user_id,)).fetchall()
-        recommendations = conn.execute("SELECT r.id, r.title, r.body, r.priority, r.created_at, i.topic, i.observation, i.impact FROM ai_recommendations r JOIN ai_insights i ON i.id = r.insight_id WHERE r.user_id = %s AND r.dismissed_at IS NULL ORDER BY r.created_at DESC LIMIT 5", (user_id,)).fetchall()
+        privacy = conn.execute("SELECT allow_ai_processing FROM privacy_settings WHERE user_id = %s", (user_id,)).fetchone()
+        if privacy and privacy["allow_ai_processing"]:
+            insights = conn.execute("SELECT id, topic, observation, recommendation, impact, created_at FROM ai_insights WHERE user_id = %s ORDER BY created_at DESC LIMIT 5", (user_id,)).fetchall()
+            recommendations = conn.execute("SELECT r.id, r.title, r.body, r.priority, r.created_at, i.topic, i.observation, i.impact FROM ai_recommendations r JOIN ai_insights i ON i.id = r.insight_id WHERE r.user_id = %s AND r.dismissed_at IS NULL ORDER BY r.created_at DESC LIMIT 5", (user_id,)).fetchall()
+        else:
+            insights = []
+            recommendations = []
         weekly_totals = conn.execute("SELECT COUNT(*) AS sessions, COALESCE(SUM(duration_minutes), 0) AS minutes FROM activity_logs WHERE user_id = %s AND performed_at >= date_trunc('week', now())", (user_id,)).fetchone()
         account = conn.execute("SELECT unit_preference, display_name, email FROM users WHERE id = %s", (user_id,)).fetchone()
     latest = dict(metrics[0]) if metrics else calculated_metric
@@ -1148,8 +1399,13 @@ def progress(authorization: str | None = Header(default=None)):
         activities = conn.execute("SELECT activity_type, duration_minutes, performed_at FROM activity_logs WHERE user_id = %s ORDER BY performed_at", (user["id"],)).fetchall()
         habits = conn.execute("SELECT habit_type, value, logged_at FROM habit_logs WHERE user_id = %s ORDER BY logged_at", (user["id"],)).fetchall()
         goals = conn.execute("SELECT id, topic, metric, component_key, direction, start_value, target_value, status FROM goals WHERE user_id = %s ORDER BY created_at", (user["id"],)).fetchall()
-        insights = conn.execute("SELECT id, topic, observation, recommendation, impact, created_at FROM ai_insights WHERE user_id = %s ORDER BY created_at DESC", (user["id"],)).fetchall()
-        recommendations = conn.execute("SELECT r.id, r.title, r.body, r.priority, i.topic, i.observation, i.impact FROM ai_recommendations r JOIN ai_insights i ON i.id = r.insight_id WHERE r.user_id = %s AND r.dismissed_at IS NULL ORDER BY r.created_at DESC", (user["id"],)).fetchall()
+        privacy = conn.execute("SELECT allow_ai_processing FROM privacy_settings WHERE user_id = %s", (user["id"],)).fetchone()
+        if privacy and privacy["allow_ai_processing"]:
+            insights = conn.execute("SELECT id, topic, observation, recommendation, impact, created_at FROM ai_insights WHERE user_id = %s ORDER BY created_at DESC", (user["id"],)).fetchall()
+            recommendations = conn.execute("SELECT r.id, r.title, r.body, r.priority, i.topic, i.observation, i.impact FROM ai_recommendations r JOIN ai_insights i ON i.id = r.insight_id WHERE r.user_id = %s AND r.dismissed_at IS NULL ORDER BY r.created_at DESC", (user["id"],)).fetchall()
+        else:
+            insights = []
+            recommendations = []
         account = conn.execute("SELECT unit_preference FROM users WHERE id = %s", (user["id"],)).fetchone()
     return {"unit_preference": account["unit_preference"] if account else "metric", "profile": dict(profile), "profile_history": [dict(row) for row in profile_history], "metrics": [dict(row) for row in metrics], "activities": [dict(row) for row in activities], "habits": [dict(row) for row in habits], "goals": [dict(row) for row in goals], "insights": [dict(row) for row in insights], "recommendations": [dict(row) for row in recommendations]}
 

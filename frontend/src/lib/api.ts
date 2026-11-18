@@ -6,6 +6,19 @@ function sessionStore() {
   return localStorage.getItem('wellnessai_remember') === 'true' ? localStorage : sessionStorage
 }
 
+// Read the access token expiry only to show the signed-in user a countdown
+export function getAccessTokenExpiry() {
+  const token = sessionStore().getItem('wellnessai_access')
+  if (!token) return 0
+  try {
+    const encoded = token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')
+    const payload = encoded + '='.repeat((4 - encoded.length % 4) % 4)
+    return JSON.parse(atob(payload)).exp || 0
+  } catch {
+    return 0
+  }
+}
+
 // Save or clear both tokens together so refresh rotation stays consistent
 export function saveSession(session, remember = true) {
   localStorage.removeItem('wellnessai_access')
