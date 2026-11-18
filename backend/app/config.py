@@ -1,12 +1,25 @@
 # Read values supplied by Compose from the root .env file
+import base64
+import hashlib
 import os
 
 APP_ENV = os.getenv("APP_ENV", "")
 DATABASE_URL = os.getenv("DATABASE_URL", "")
 POSTGRES_PASSWORD = os.getenv("POSTGRES_PASSWORD", "")
 AUTH_SECRET = os.getenv("AUTH_SECRET", "")
-FRONTEND_URL = os.getenv("FRONTEND_URL", "")
-BACKEND_URL = os.getenv("BACKEND_URL", "")
+DATA_ENCRYPTION_KEY = os.getenv("DATA_ENCRYPTION_KEY", "")
+if not DATA_ENCRYPTION_KEY:
+    with open("/secrets/data.key", encoding="utf-8") as key_file:
+        DATA_ENCRYPTION_KEY = key_file.read().strip()
+# Convert existing hex-form local secrets into a valid URL-safe Fernet key
+if len(DATA_ENCRYPTION_KEY) != 44:
+    DATA_ENCRYPTION_KEY = base64.urlsafe_b64encode(hashlib.sha256(DATA_ENCRYPTION_KEY.encode()).digest()).decode()
+FRONTEND_URL = os.getenv("FRONTEND_URL", "https://localhost:5173")
+BACKEND_URL = os.getenv("BACKEND_URL", "https://localhost:8000")
+if FRONTEND_URL == "http://localhost:5173":
+    FRONTEND_URL = "https://localhost:5173"
+if BACKEND_URL == "http://localhost:8000":
+    BACKEND_URL = "https://localhost:8000"
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")

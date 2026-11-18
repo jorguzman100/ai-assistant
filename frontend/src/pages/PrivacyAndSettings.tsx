@@ -30,7 +30,7 @@ function formatRemaining(seconds) {
   return `${Math.floor(remaining / 60)}m ${String(remaining % 60).padStart(2, '0')}s`
 }
 
-export default function PrivacyAndSettings({ user, onUserUpdated, onAccountDeleted }) {
+export default function PrivacyAndSettings({ user, onDataChanged, onUserUpdated, onAccountDeleted }) {
   const [settings, setSettings] = useState(null)
   const [draft, setDraft] = useState(null)
   const [secondsLeft, setSecondsLeft] = useState(0)
@@ -105,6 +105,7 @@ export default function PrivacyAndSettings({ user, onUserUpdated, onAccountDelet
       setSettings(saved)
       setDraft(readDraft(saved))
       onUserUpdated({ ...user, display_name: saved.display_name })
+      onDataChanged?.()
       setNotice('Your settings are saved.')
     } catch (requestError) {
       setError(requestError.message)
@@ -140,6 +141,7 @@ export default function PrivacyAndSettings({ user, onUserUpdated, onAccountDelet
       const updated = await api('/api/settings/totp', { method: 'PUT', body: JSON.stringify({ enabled: totpSetup.enabled, code: totpCode }) })
       setSettings((current) => ({ ...current, totp_enabled: updated.totp_enabled }))
       onUserUpdated({ ...user, totp_enabled: updated.totp_enabled })
+      onDataChanged?.()
       setTotpSetup(null)
       setTotpCode('')
       setNotice(updated.totp_enabled ? 'Two-factor authentication is on.' : 'Two-factor authentication is off.')

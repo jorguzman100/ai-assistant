@@ -28,7 +28,7 @@ function GoalProgressGroup({ goal, unit }) {
 
 // Load the same Chart.js browser build used by the prototype
 
-function Progress({}) {
+function Progress({ dataVersion }) {
   const [data, setData] = useState(null)
   const [goalProgress, setGoalProgress] = useState([])
   const [goalProgressReady, setGoalProgressReady] = useState(false)
@@ -42,9 +42,16 @@ function Progress({}) {
   const weightCanvas = useRef(null)
   const radarCanvas = useRef(null)
   useEffect(() => {
-    api('/api/progress').then(setData).catch((requestError) => setError(requestError.message))
-    api('/api/dashboard').then((dashboard) => { setGoalProgress(dashboard.goal_progress || []); setGoalProgressReady(true) }).catch((requestError) => { setGoalError(requestError.message); setGoalProgressReady(true) })
-  }, [])
+    let active = true
+    setData(null)
+    setGoalProgress([])
+    setGoalProgressReady(false)
+    setGoalError('')
+    setError('')
+    api('/api/progress').then((result) => { if (active) setData(result) }).catch((requestError) => { if (active) setError(requestError.message) })
+    api('/api/dashboard').then((dashboard) => { if (active) { setGoalProgress(dashboard.goal_progress || []); setGoalProgressReady(true) } }).catch((requestError) => { if (active) { setGoalError(requestError.message); setGoalProgressReady(true) } })
+    return () => { active = false }
+  }, [dataVersion])
   useEffect(() => {
     if (chartLibrary()) { setChartReady(true); return }
     const script = document.createElement('script')

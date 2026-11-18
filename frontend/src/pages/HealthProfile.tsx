@@ -81,7 +81,7 @@ function displayValue(value, unit, kind) {
 }
 
 // Load profile data, save edits through the backend, and render the prototype sections
-function HealthProfile({ onNavigate, profileSection }) {
+function HealthProfile({ onDataChanged, onNavigate, profileSection }) {
   const [data, setData] = useState(null)
   const [form, setForm] = useState(null)
   const [savedForm, setSavedForm] = useState(null)
@@ -115,6 +115,7 @@ function HealthProfile({ onNavigate, profileSection }) {
   async function saveEntry(path, body) {
     try {
       await api(path, { method: 'POST', body: JSON.stringify(body) })
+      onDataChanged?.()
       const result = await api('/api/health_profile')
       setError('')
       setData(result)
@@ -229,6 +230,7 @@ function HealthProfile({ onNavigate, profileSection }) {
     setMessage('')
     try {
       await api('/api/health_profile', { method: 'PUT', body: JSON.stringify({ profile: profilePayload(), goals: goalPayload() }) })
+      onDataChanged?.()
       await loadProfile()
       setMessage('Profile saved')
     } catch (saveError) {

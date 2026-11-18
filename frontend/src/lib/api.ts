@@ -1,5 +1,5 @@
 // Send JSON requests to the backend and attach the active access token
-export const baseUrl = import.meta.env.VITE_API_URL || 'http://localhost:8000'
+export const baseUrl = import.meta.env.VITE_API_URL || ''
 
 // Read session values from the storage choice made on the sign-in form
 function sessionStore() {
@@ -44,43 +44,85 @@ async function readResponse(response) {
   const data = await response.json().catch(() => ({}))
   if (!response.ok) {
     const detail = Array.isArray(data.detail) ? data.detail.map((item) => item.msg).join(' ') : data.detail
-    throw new Error(detail || `API request failed (${response.status})`)
+    throw Object.assign(new Error(detail || `API request failed (${response.status})`), { status: response.status })
   }
   return data
+}
+
+let refreshInProgress = null
+
+// Share one refresh request so concurrent expired requests do not rotate the same token twice
+export async function refreshSession() {
+  if (refreshInProgress) return refreshInProgress
+  refreshInProgress = rotateSession()
+  try {
+    return await refreshInProgress
+  } finally {
+    refreshInProgress = null
+  }
 }
 
 // Rotate a refresh token once when an authenticated request expires
 async function rotateSession() {
   const refreshToken = sessionStore().getItem('wellnessai_refresh')
-  if (!refreshToken) return false
-  const response = await fetch(`${baseUrl}/api/auth/refresh`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ token: refreshToken }),
-  })
-  if (!response.ok) {
-    clearSession()
-    return false
+  if (!refreshToken) return null
+  const controller = new AbortController()
+  const timeout = window.setTimeout(() => controller.abort(), 15000)
+  let response
+  try {
+    response = await fetch(`${baseUrl}/api/auth/refresh`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: refreshToken }),
+      signal: controller.signal,
+    })
+  } catch (error) {
+    if (error.name === 'AbortError') throw new Error('Session refresh timed out. Your session is still saved; retrying shortly.')
+    throw error
+  } finally {
+    window.clearTimeout(timeout)
   }
+  if (response.status === 401) {
+    clearSession()
+    window.dispatchEvent(new Event('wellnessai:session-expired'))
+    return null
+  }
+  if (!response.ok) throw new Error(`Session refresh failed (${response.status})`)
   const session = await response.json()
   saveSession(session, localStorage.getItem('wellnessai_remember') === 'true')
-  return true
+  return session
 }
 
 // Make one JSON API request and refresh the access token after a 401
 export async function api(path, options = {}) {
+  const controller = new AbortController()
+  const timeout = window.setTimeout(() => controller.abort(), options.timeout ?? 15000)
   const send = () => {
     const headers = new Headers(options.headers)
     headers.set('Accept', 'application/json')
     headers.set('Content-Type', 'application/json')
     const accessToken = sessionStore().getItem('wellnessai_access')
     if (accessToken) headers.set('Authorization', `Bearer ${accessToken}`)
-    return fetch(`${baseUrl}${path}`, { ...options, headers })
+    return fetch(`${baseUrl}${path}`, { ...options, headers, signal: options.signal || controller.signal })
   }
 
-  let response = await send()
-  if (response.status === 401 && (!path.includes('/api/auth/') || path.endsWith('/api/auth/me'))) {
-    if (await rotateSession()) response = await send()
+  try {
+    const initialAccessToken = sessionStore().getItem('wellnessai_access')
+    let response = await send()
+    if (response.status === 401 && (!path.includes('/api/auth/') || path.endsWith('/api/auth/me'))) {
+      const currentAccessToken = sessionStore().getItem('wellnessai_access')
+      if (currentAccessToken && currentAccessToken !== initialAccessToken) {
+        response = await send()
+      } else {
+        const session = await refreshSession()
+        if (session) response = await send()
+      }
+    }
+    return await readResponse(response)
+  } catch (error) {
+    if (error.name === 'AbortError') throw new Error('API request timed out. Please try again.')
+    throw error
+  } finally {
+    window.clearTimeout(timeout)
   }
-  return readResponse(response)
 }

@@ -7,7 +7,7 @@ import HealthProfile from './pages/HealthProfile'
 import History from './pages/History'
 import Progress from './pages/Progress'
 import PrivacyAndSettings from './pages/PrivacyAndSettings'
-import { api, clearSession, saveSession } from './lib/api'
+import { api, clearSession, refreshSession } from './lib/api'
 
 // Restore a session once, then show the page that belongs to the signed-in user
 export default function App() {
@@ -15,35 +15,85 @@ export default function App() {
   const [page, setPage] = useState('onboarding')
   const [profileSection, setProfileSection] = useState('')
   const [sessionReady, setSessionReady] = useState(false)
+  const [dataVersion, setDataVersion] = useState(0)
+
+  // Tell every health page to reload values after one saved change
+  function markDataChanged() {
+    setDataVersion((version) => version + 1)
+  }
 
   useEffect(() => {
     const accessToken = localStorage.getItem('wellnessai_access') || sessionStorage.getItem('wellnessai_access')
-    if (!accessToken) {
+    const refreshToken = localStorage.getItem('wellnessai_refresh') || sessionStorage.getItem('wellnessai_refresh')
+    if (!accessToken && !refreshToken) {
       setSessionReady(true)
       return
     }
-    api('/api/auth/me')
-      .then(setSession)
-      .catch(() => clearSession())
-      .finally(() => setSessionReady(true))
+
+    let active = true
+    let retryTimer
+    async function restoreSession() {
+      try {
+        const user = await api('/api/auth/me')
+        if (!active) return
+        setSession(user)
+        setSessionReady(true)
+      } catch (error) {
+        if (!active) return
+        if (error.status === 403) {
+          clearSession()
+          setSession(null)
+          setSessionReady(true)
+          return
+        }
+        const savedRefreshToken = localStorage.getItem('wellnessai_refresh') || sessionStorage.getItem('wellnessai_refresh')
+        if (!savedRefreshToken) {
+          setSessionReady(true)
+          return
+        }
+        retryTimer = window.setTimeout(restoreSession, 60 * 1000)
+      }
+    }
+
+    restoreSession()
+    return () => {
+      active = false
+      window.clearTimeout(retryTimer)
+    }
+  }, [])
+
+  // Return to sign-in only when the refresh token itself is rejected
+  useEffect(() => {
+    const expireSession = () => {
+      clearSession()
+      setSession(null)
+      setSessionReady(true)
+    }
+    window.addEventListener('wellnessai:session-expired', expireSession)
+    return () => window.removeEventListener('wellnessai:session-expired', expireSession)
   }, [])
 
   // Refresh the short-lived access token while a session stays active
   useEffect(() => {
     if (!session) return
-    const timer = window.setTimeout(async () => {
-      const refreshToken = localStorage.getItem('wellnessai_refresh') || sessionStorage.getItem('wellnessai_refresh')
-      if (!refreshToken) return
-      try {
-        const nextSession = await api('/api/auth/refresh', { method: 'POST', body: JSON.stringify({ token: refreshToken }) })
-        saveSession(nextSession, localStorage.getItem('wellnessai_remember') === 'true')
-        setSession(nextSession.user)
-      } catch {
-        clearSession()
-        setSession(null)
-      }
-    }, 12 * 60 * 1000)
-    return () => window.clearTimeout(timer)
+    let timer
+    let active = true
+    const scheduleRefresh = (delay) => {
+      timer = window.setTimeout(async () => {
+        try {
+          const nextSession = await refreshSession()
+          if (!active || !nextSession) return
+          setSession(nextSession.user)
+        } catch {
+          if (active) scheduleRefresh(60 * 1000)
+        }
+      }, delay)
+    }
+    scheduleRefresh(12 * 60 * 1000)
+    return () => {
+      active = false
+      window.clearTimeout(timer)
+    }
   }, [session])
 
   // Revoke the refresh token before returning to the authentication page
@@ -80,11 +130,11 @@ export default function App() {
         </div>
       </aside>
       <div className="main">
-        {page === 'dashboard' ? <Dashboard user={session} onNavigate={(nextPage, section) => { setProfileSection(section || ''); setPage(nextPage) }} />
-          : page === 'progress' ? <Progress />
-            : page === 'history' ? <History onNavigate={setPage} />
-              : page === 'settings' ? <PrivacyAndSettings user={session} onUserUpdated={setSession} onAccountDeleted={() => { clearSession(); setSession(null); setPage('onboarding') }} />
-                : <HealthProfile user={session} profileSection={profileSection} onNavigate={(nextPage) => { setProfileSection(''); setPage(nextPage) }} />}
+        {page === 'dashboard' ? <Dashboard user={session} dataVersion={dataVersion} onDataChanged={markDataChanged} onNavigate={(nextPage, section) => { setProfileSection(section || ''); setPage(nextPage) }} />
+          : page === 'progress' ? <Progress dataVersion={dataVersion} />
+            : page === 'history' ? <History dataVersion={dataVersion} onNavigate={setPage} />
+              : page === 'settings' ? <PrivacyAndSettings user={session} onDataChanged={markDataChanged} onUserUpdated={setSession} onAccountDeleted={() => { clearSession(); setSession(null); setPage('onboarding') }} />
+                : <HealthProfile user={session} onDataChanged={markDataChanged} profileSection={profileSection} onNavigate={(nextPage) => { setProfileSection(''); setPage(nextPage) }} />}
         <footer className="footer"><span>WellnessAI · <code>schema.dbml</code></span><span /></footer>
       </div>
       <style>{'@media (max-width: 900px) { #sidebar.open { transform: translateX(0); } }'}</style>

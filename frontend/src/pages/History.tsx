@@ -43,7 +43,7 @@ function displayChangeValue(change, unit) {
   return change.value
 }
 
-function History({ onNavigate }) {
+function History({ dataVersion, onNavigate }) {
   const [data, setData] = useState(null)
   const [filter, setFilter] = useState('all')
   const [error, setError] = useState('')
@@ -51,8 +51,12 @@ function History({ onNavigate }) {
   const unit = data?.unit_preference || 'metric'
 
   useEffect(() => {
-    api('/api/history').then(setData).catch((requestError) => setError(requestError.message))
-  }, [])
+    let active = true
+    setData(null)
+    setError('')
+    api('/api/history').then((result) => { if (active) setData(result) }).catch((requestError) => { if (active) setError(requestError.message) })
+    return () => { active = false }
+  }, [dataVersion])
 
   const events = (data?.events || []).filter((event) => filter === 'all' || event.typeKey === filter)
 
@@ -75,7 +79,7 @@ function History({ onNavigate }) {
               <td><span className="ht-type"><span className="ht-type-icon">{event.icon}</span>{event.type}</span></td>
               <td><div className="ht-changes">{event.changes.map((change, changeIndex) => <div key={changeIndex}><div className="ht-change-line"><span className="ht-change-label">{change.label}:</span><span className="ht-change-value">{displayChangeValue(change, unit)}</span></div>{change.previous_value != null && <div className="ht-change-note">Previous: {displayChangeValue({ ...change, value: change.previous_value }, unit)}</div>}{change.note && <div className="ht-change-note">{change.note}</div>}</div>)}</div></td>
               <td><div className="ht-goal" style={{ whiteSpace: 'normal', display: 'flex', flexDirection: 'column', gap: 4 }}>{event.goalChanges?.length ? event.goalChanges.map((goal, goalIndex) => <span className={`ht-goal-capsule ${goal.key === 'activity_level' ? 'activity' : goal.key}`} style={{ whiteSpace: 'normal', alignItems: 'baseline' }} key={goalIndex}>{goal.label} {goal.value}% <span className={`ht-metric-delta ${goal.delta > 0 ? 'up' : goal.delta < 0 ? 'down' : 'neutral'}`}>{goal.delta > 0 ? '+' : ''}{goal.delta}%</span></span>) : <span className="ht-goal-empty">—</span>}</div></td>
-              <td><div className="ht-metric" style={{ whiteSpace: 'normal' }}>{event.metrics?.length ? <div className="ht-metric-list">{event.metrics.map((metric, metricIndex) => <div className="ht-metric-item" style={{ flexWrap: 'wrap' }} key={metricIndex}><span className="ht-metric-label">{metric.label}:</span><span className="ht-metric-value">{metric.value}</span><span className={`ht-metric-delta ${metric.delta > 0 ? 'up' : 'down'}`}>{metric.delta > 0 ? '+' : ''}{metric.delta}</span></div>)}</div> : <span className="ht-metric-empty">—</span>}</div></td>
+          <td><div className="ht-metric" style={{ whiteSpace: 'normal' }}>{event.metrics?.length ? <div className="ht-metric-list">{event.metrics.map((metric, metricIndex) => <div className="ht-metric-item" style={{ flexWrap: 'wrap' }} key={metricIndex}><span className="ht-metric-label">{metric.label}:</span><span className="ht-metric-value">{metric.value}</span><span className={`ht-metric-delta ${metric.delta > 0 ? 'up' : metric.delta < 0 ? 'down' : 'neutral'}`}>{metric.delta > 0 ? '+' : ''}{metric.delta}</span></div>)}</div> : <span className="ht-metric-empty">—</span>}</div></td>
             </tr>
           })}</tbody>
         </table> : <div className="ht-empty"><div className="ht-empty-icon">📭</div>No entries in this filter.</div>}

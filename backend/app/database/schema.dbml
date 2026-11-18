@@ -143,6 +143,7 @@ Table users {
   email_verified boolean [not null, default: false]
   password_hash text
   totp_secret_enc bytea
+  totp_encryption_version smallint [not null, default: 1]
   totp_enabled boolean [not null, default: false]
   display_name text
   unit_preference text [not null, default: 'metric']

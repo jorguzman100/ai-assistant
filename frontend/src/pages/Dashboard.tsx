@@ -1,5 +1,5 @@
 // Show the user's current wellness data and keep the log controls close by
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { api } from '../lib/api'
 import ActivityLogModal from '../components/ActivityLogModal'
 import LifestyleLogModal from '../components/LifestyleLogModal'
@@ -19,21 +19,25 @@ function goalPartLabel(metric) {
   return ({ strength_pushups: 'PUSHUPS', strength_squats: 'SQUATS', endurance_run_minutes: 'RUN', endurance_walk_minutes: 'WALK', weekly_activity_sessions: 'SESSIONS', weekly_activity_minutes: 'MINUTES', sleep_hours: 'SLEEP', water_glasses: 'WATER', outdoor_minutes: 'OUTDOORS', meditation_minutes: 'MEDITATION' })[metric] || ''
 }
 
-function Dashboard({ user, onNavigate }) {
+function Dashboard({ user, dataVersion, onDataChanged, onNavigate }) {
   const [data, setData] = useState(null)
   const [modal, setModal] = useState('')
   const [menuOpen, setMenuOpen] = useState(false)
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [toast, setToast] = useState('')
+  const loadVersion = useRef(0)
   const unit = data?.unit_preference || 'metric'
 
   async function refresh() {
-    setData(await api('/api/dashboard'))
+    const version = ++loadVersion.current
+    const result = await api('/api/dashboard')
+    if (version === loadVersion.current) setData(result)
   }
 
   useEffect(() => {
+    setData(null)
     refresh().catch((error) => setToast(error.message))
-  }, [])
+  }, [dataVersion])
 
   useEffect(() => {
     function closeWithEscape(event) {
@@ -47,7 +51,7 @@ function Dashboard({ user, onNavigate }) {
     try {
       await api(path, { method: 'POST', body: JSON.stringify(body) })
       setModal('')
-      await refresh()
+      onDataChanged?.()
       setToast('Entry saved')
       window.setTimeout(() => setToast(''), 2400)
     } catch (error) {
@@ -56,7 +60,7 @@ function Dashboard({ user, onNavigate }) {
     }
   }
 
-  if (!data) return <><header className="topbar"><button className="icon-btn" id="menu-toggle" aria-label="Toggle menu" onClick={() => { const open = !sidebarOpen; setSidebarOpen(open); document.getElementById('sidebar')?.classList.toggle('open', open) }}>☰</button><div className="topbar-title">Dashboard</div></header>{sidebarOpen && <button className="drawer-backdrop" aria-label="Close menu" onClick={() => { setSidebarOpen(false); document.getElementById('sidebar')?.classList.remove('open') }} />}<main className="view"><div className="empty">Loading your dashboard…</div></main></>
+  if (!data) return <><header className="topbar"><button className="icon-btn" id="menu-toggle" aria-label="Toggle menu" onClick={() => { const open = !sidebarOpen; setSidebarOpen(open); document.getElementById('sidebar')?.classList.toggle('open', open) }}>☰</button><div className="topbar-title">Dashboard</div></header>{sidebarOpen && <button className="drawer-backdrop" aria-label="Close menu" onClick={() => { setSidebarOpen(false); document.getElementById('sidebar')?.classList.remove('open') }} />}<main className="view"><div className="empty">{toast || 'Loading your dashboard…'}</div></main></>
 
   const metric = data.latest_metric || {
     weight_kg: data.profile?.weight_kg || 0,

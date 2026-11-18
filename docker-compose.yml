@@ -1,5 +1,14 @@
 # Start the database and both development servers with one command
 services:
+  certs:
+    image: alpine/openssl:latest
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - 'set -e; if [ ! -s /certs/localhost.crt ] || [ ! -s /certs/localhost.key ] || ! openssl x509 -in /certs/localhost.crt -noout -ext subjectAltName | grep -q DNS:backend; then openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 365 -keyout /certs/localhost.key -out /certs/localhost.crt -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost,DNS:db,DNS:backend,IP:127.0.0.1"; fi; chmod 600 /certs/localhost.key && chown 999:999 /certs/localhost.key && chmod 644 /certs/localhost.crt; if [ ! -s /secrets/data.key ]; then openssl rand -hex 32 > /secrets/data.key && chmod 600 /secrets/data.key; fi'
+    volumes:
+      - local_certs:/certs
+      - data_secrets:/secrets
+
   mailpit:
     image: axllent/mailpit:latest
     ports:
@@ -7,6 +16,7 @@ services:
 
   db:
     image: postgres:18
+    command: ["postgres", "-c", "ssl=on", "-c", "ssl_cert_file=/certs/localhost.crt", "-c", "ssl_key_file=/certs/localhost.key"]
     environment:
       POSTGRES_DB: wellnessai
       POSTGRES_USER: postgres
@@ -15,6 +25,11 @@ services:
       - "5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql
+      - local_certs:/certs:ro
+    depends_on:
+      certs:
+        condition: service_completed_successfully
+        restart: true
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d wellnessai"]
       interval: 5s
@@ -29,7 +44,12 @@ services:
       - "8000:8000"
     volumes:
       - ./backend/app:/app/app
+      - local_certs:/certs:ro
+      - data_secrets:/secrets:ro
     depends_on:
+      certs:
+        condition: service_completed_successfully
+        restart: true
       db:
         condition: service_healthy
       mailpit:
@@ -42,6 +62,13 @@ services:
     volumes:
       - ./frontend/src:/app/src
       - ./frontend/index.html:/app/index.html
+      - local_certs:/certs:ro
+    depends_on:
+      certs:
+        condition: service_completed_successfully
+        restart: true
 
 volumes:
   postgres_data:
+  local_certs:
+  data_secrets:
