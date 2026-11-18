@@ -1137,6 +1137,23 @@ def dashboard(authorization: str | None = Header(default=None)):
     return {"user": account, "profile": profile, "unit_preference": account["unit_preference"] if account else "metric", "latest_metric": latest, "previous_metric": previous, "recent_metrics": [dict(row) for row in reversed(recent_metrics)], "activity_logs": [dict(row) for row in activities], "habit_averages": {row["habit_type"]: float(row["average"]) for row in habits}, "habit_targets": habit_targets, "goals": [dict(row) for row in goals], "goal_progress": goal_progress, "achievements": [dict(row) for row in achievements], "insights": [dict(row) for row in insights], "recommendations": [dict(row) for row in recommendations]}
 
 
+# Return the authenticated user's real progress history and current targets
+@app.get("/api/progress")
+def progress(authorization: str | None = Header(default=None)):
+    user = get_authenticated_user(authorization)
+    with get_conn() as conn:
+        profile = conn.execute("SELECT height_cm, weight_kg, target_weight_kg, initial_weight_kg, strength_pushups, strength_squats, endurance_run_minutes, endurance_walk_minutes FROM health_profiles WHERE user_id = %s", (user["id"],)).fetchone() or {}
+        profile_history = conn.execute("SELECT profile_snapshot, COALESCE(snapshot_at, recorded_at) AS recorded_at FROM health_profile_history WHERE user_id = %s ORDER BY COALESCE(snapshot_at, recorded_at)", (user["id"],)).fetchall()
+        metrics = conn.execute("SELECT recorded_at, weight_kg, bmi, wellness_score, score_components, is_milestone FROM health_metrics WHERE user_id = %s ORDER BY recorded_at", (user["id"],)).fetchall()
+        activities = conn.execute("SELECT activity_type, duration_minutes, performed_at FROM activity_logs WHERE user_id = %s ORDER BY performed_at", (user["id"],)).fetchall()
+        habits = conn.execute("SELECT habit_type, value, logged_at FROM habit_logs WHERE user_id = %s ORDER BY logged_at", (user["id"],)).fetchall()
+        goals = conn.execute("SELECT id, topic, metric, component_key, direction, start_value, target_value, status FROM goals WHERE user_id = %s ORDER BY created_at", (user["id"],)).fetchall()
+        insights = conn.execute("SELECT id, topic, observation, recommendation, impact, created_at FROM ai_insights WHERE user_id = %s ORDER BY created_at DESC", (user["id"],)).fetchall()
+        recommendations = conn.execute("SELECT r.id, r.title, r.body, r.priority, i.topic, i.observation, i.impact FROM ai_recommendations r JOIN ai_insights i ON i.id = r.insight_id WHERE r.user_id = %s AND r.dismissed_at IS NULL ORDER BY r.created_at DESC", (user["id"],)).fetchall()
+        account = conn.execute("SELECT unit_preference FROM users WHERE id = %s", (user["id"],)).fetchone()
+    return {"unit_preference": account["unit_preference"] if account else "metric", "profile": dict(profile), "profile_history": [dict(row) for row in profile_history], "metrics": [dict(row) for row in metrics], "activities": [dict(row) for row in activities], "habits": [dict(row) for row in habits], "goals": [dict(row) for row in goals], "insights": [dict(row) for row in insights], "recommendations": [dict(row) for row in recommendations]}
+
+
 # Store a normalized weight and write the recalculated wellness score
 @app.post("/api/health-metrics")
 def create_health_metric(data: WeightLogInput, authorization: str | None = Header(default=None)):
