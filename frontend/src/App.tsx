@@ -131,7 +131,7 @@ export default function App() {
           <button className="btn btn-ghost btn-sm" onClick={signOut}>Sign out</button>
         </div>
       </aside>
-      <div className="main">
+      <div className="main" style={{ overflow: 'clip' }}>
         {page === 'dashboard' ? <Dashboard user={session} dataVersion={dataVersion} onDataChanged={markDataChanged} onNavigate={(nextPage, section) => { setProfileSection(section || ''); setPage(nextPage) }} />
           : page === 'progress' ? <Progress dataVersion={dataVersion} />
             : page === 'history' ? <History dataVersion={dataVersion} onNavigate={setPage} />

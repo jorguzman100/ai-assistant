@@ -2,6 +2,7 @@
 fastapi
 pydantic
 psycopg[binary]
+httpx
 argon2-cffi
 cryptography
 uvicorn[standard]

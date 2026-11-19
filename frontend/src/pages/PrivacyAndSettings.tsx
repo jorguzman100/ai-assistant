@@ -1,5 +1,5 @@
 // Manage account, security, privacy, AI sharing, and consent history
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { api, getAccessTokenExpiry } from '../lib/api'
 
 const consentLabels = {
@@ -39,49 +39,6 @@ const aiFieldLabels = {
   notes: 'Free-text notes',
 }
 
-// Build the visible prompt data from database values and the unsaved checkbox draft
-function makeAiPayload(source, draft) {
-  if (!source || !draft) return null
-  const selected = draft.ai_allowed_fields.filter((field) => field !== 'age' && field !== 'gender')
-  const fields = new Set(selected)
-  const userMetrics = {
-    consent: { ai_processing: draft.allow_ai_processing },
-    allowed_fields: selected.filter((field) => field !== 'notes' || draft.allow_notes_in_ai),
-  }
-  const currentState = {}
-
-  if (fields.has('height_cm') || fields.has('weight_kg')) {
-    currentState.body_metrics = {}
-    if (fields.has('height_cm')) currentState.body_metrics.height_cm = source.height_cm
-    if (fields.has('weight_kg')) currentState.body_metrics.weight_kg = source.weight_kg
-  }
-  if (fields.has('occupation_type') || fields.has('activity_level') || fields.has('weekly_activity_frequency')) {
-    currentState.lifestyle = {}
-    if (fields.has('occupation_type')) currentState.lifestyle.occupation_type = source.occupation_type
-    if (fields.has('activity_level')) currentState.lifestyle.activity_level = source.activity_level
-    if (fields.has('weekly_activity_frequency')) currentState.lifestyle.weekly_activity_frequency = source.weekly_activity_frequency
-  }
-  if (fields.has('fitness_assessment')) currentState.fitness_assessment = source.fitness_assessment
-  if (fields.has('habit_targets')) currentState.habit_targets = source.habit_targets
-  if (Object.keys(currentState).length) userMetrics.current_state = currentState
-  if (fields.has('goals')) userMetrics.target_state = source.goals
-  if (fields.has('dietary_preferences')) userMetrics.preferences = source.dietary_preferences
-  if (fields.has('dietary_restrictions') || fields.has('health_limitations')) {
-    userMetrics.restrictions = {}
-    if (fields.has('dietary_restrictions')) userMetrics.restrictions.dietary = source.dietary_restrictions
-    if (fields.has('health_limitations')) userMetrics.restrictions.health_limitations = source.health_limitations
-  }
-  const history = {}
-  if (fields.has('metric_history')) history.health_metrics = source.metric_history
-  if (fields.has('activity_history')) history.activity_logs = source.activity_history
-  if (fields.has('habit_history')) history.habit_logs = source.habit_history
-  if (Object.keys(history).length) userMetrics.history = history
-  if (fields.has('wellness_analytics')) userMetrics.wellness_analytics = source.wellness_analytics
-  if (fields.has('notes') && draft.allow_notes_in_ai) userMetrics.notes = source.notes
-
-  return { user_metrics: userMetrics }
-}
-
 function dateLabel(value) {
   return new Date(value).toLocaleString('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' })
 }
@@ -105,8 +62,8 @@ function formatRemaining(seconds) {
 export default function PrivacyAndSettings({ user, onDataChanged, onUserUpdated, onAccountDeleted }) {
   const [settings, setSettings] = useState(null)
   const [draft, setDraft] = useState(null)
-  const [aiSource, setAiSource] = useState(null)
-  const [aiSourceError, setAiSourceError] = useState('')
+  const [aiPayload, setAiPayload] = useState(null)
+  const [aiPayloadError, setAiPayloadError] = useState('')
   const [secondsLeft, setSecondsLeft] = useState(0)
   const [totpSetup, setTotpSetup] = useState(null)
   const [totpCode, setTotpCode] = useState('')
@@ -140,8 +97,8 @@ export default function PrivacyAndSettings({ user, onDataChanged, onUserUpdated,
   useEffect(() => {
     let active = true
     api('/api/ai-payload')
-      .then((payload) => { if (active) setAiSource(payload) })
-      .catch((requestError) => { if (active) setAiSourceError(requestError.message) })
+      .then((payload) => { if (active) setAiPayload(payload) })
+      .catch((requestError) => { if (active) setAiPayloadError(requestError.message) })
     return () => { active = false }
   }, [user])
 
@@ -186,6 +143,12 @@ export default function PrivacyAndSettings({ user, onDataChanged, onUserUpdated,
       const saved = await api('/api/settings', { method: 'PUT', body: JSON.stringify(draft) })
       setSettings(saved)
       setDraft(readDraft(saved))
+      try {
+        setAiPayload(await api('/api/ai-payload'))
+        setAiPayloadError('')
+      } catch (previewError) {
+        setAiPayloadError(previewError.message)
+      }
       onUserUpdated({ ...user, display_name: saved.display_name })
       onDataChanged?.()
       setNotice('Your settings are saved.')
@@ -290,8 +253,6 @@ export default function PrivacyAndSettings({ user, onDataChanged, onUserUpdated,
     settings.allow_notes_in_ai !== draft.allow_notes_in_ai ||
     JSON.stringify([...(settings.ai_allowed_fields || [])].sort()) !== JSON.stringify([...draft.ai_allowed_fields].sort())
   )
-  const aiPayload = useMemo(() => makeAiPayload(aiSource, draft), [aiSource, draft])
-
   function consentStatus(record, index) {
     const earlierGrant = settings.consent_records.slice(0, index).some((previous) => previous.consent_type === record.consent_type && previous.granted)
     const nextChoice = settings.consent_records.slice(index + 1).find((next) => next.consent_type === record.consent_type)
@@ -314,7 +275,7 @@ export default function PrivacyAndSettings({ user, onDataChanged, onUserUpdated,
   }
 
   return <>
-    <header className="topbar"><button className="icon-btn" id="menu-toggle" aria-label="Toggle menu" onClick={() => { const open = !sidebarOpen; setSidebarOpen(open); document.getElementById('sidebar')?.classList.toggle('open', open) }}>☰</button><div className="topbar-title">Privacy &amp; Settings</div></header>
+    <header className="topbar"><button className="icon-btn" id="menu-toggle" aria-label="Toggle menu" onClick={() => { const open = !sidebarOpen; setSidebarOpen(open); document.getElementById('sidebar')?.classList.toggle('open', open) }}>☰</button><div className="topbar-title">Privacy &amp; Settings</div><div className="topbar-actions" style={{ gap: 6 }}><span className="muted" style={{ fontSize: 11, whiteSpace: 'nowrap' }}>{!draft ? 'Loading…' : hasChanges ? 'Unsaved' : notice ? 'Saved' : ''}</span><button className="btn btn-ghost btn-sm" style={{ padding: '6px 8px' }} onClick={discardChanges} disabled={!hasChanges || saving}>Discard</button><button className="btn btn-primary btn-sm" style={{ padding: '6px 8px' }} onClick={saveSettings} disabled={!hasChanges || saving}>{saving ? 'Saving…' : 'Save changes'}</button></div></header>
     {sidebarOpen && <button className="drawer-backdrop" aria-label="Close menu" onClick={() => { setSidebarOpen(false); document.getElementById('sidebar')?.classList.remove('open') }} />}
     <main className="view">
       <p className="muted mt-0">Manage your account, security, and privacy choices.</p>
@@ -369,17 +330,18 @@ export default function PrivacyAndSettings({ user, onDataChanged, onUserUpdated,
                 const neverShare = field.field_name === 'age' || field.field_name === 'gender'
                 const checked = !neverShare && draft.ai_allowed_fields.includes(field.field_name)
                 const badgeClass = neverShare || !checked ? 'badge-muted' : field.is_pii ? 'badge-warning' : 'badge-success'
+                const mutedNonPiiStyle = !field.is_pii && !checked ? { background: 'var(--surface)', border: '1px solid var(--border-strong)' } : undefined
                 return <label className={`ai-field-row ${field.is_pii ? 'pii' : ''}`} key={field.field_name}>
                   <input type="checkbox" checked={checked} disabled={neverShare || field.field_name === 'notes' && !draft.allow_notes_in_ai} onChange={(event) => toggleAiField(field.field_name, event.target.checked)} />
-                  <div className="ai-field-body"><div className="ai-field-name">{aiFieldLabels[field.field_name] || field.field_name}</div><div className="ai-field-desc">{field.description}</div><div className="ai-field-badges"><span className={`badge ${badgeClass}`}>{field.is_pii ? neverShare ? 'PII — never shared' : 'PII — opt-in' : 'non-PII'}</span></div>{field.field_name === 'notes' && !draft.allow_notes_in_ai && <div className="hint">Enable “Include notes in AI” above to opt in.</div>}</div>
+                  <div className="ai-field-body"><div className="ai-field-name">{aiFieldLabels[field.field_name] || field.field_name}</div><div className="ai-field-desc">{field.description}</div><div className="ai-field-badges"><span className={`badge ${badgeClass}`} style={mutedNonPiiStyle}>{field.is_pii ? neverShare ? 'PII — never shared' : 'PII — opt-in' : 'non-PII'}</span></div>{field.field_name === 'notes' && !draft.allow_notes_in_ai && <div className="hint">Enable “Include notes in AI” above to opt in.</div>}</div>
                 </label>
               })}
             </div>
           })}
           <details style={{ marginTop: 16, paddingTop: 14, borderTop: '1px solid var(--border)' }}>
             <summary style={{ cursor: 'pointer', color: 'var(--text-muted)', fontWeight: 600 }}>What AI actually receives <span className="badge badge-success" style={{ marginLeft: 8 }}>PII stripped</span></summary>
-            <p className="muted mt-8">This preview updates immediately from your current choices. Your name, email, age, and gender are excluded. Notes appear only when selected and opted in.{!draft.allow_ai_processing && ' AI recommendations are paused, so no AI request will be sent.'}</p>
-            {aiPayload ? <pre className="json" style={{ maxHeight: 340, overflow: 'auto' }}>{JSON.stringify(aiPayload, null, 2)}</pre> : aiSourceError ? <div className="form-error" role="alert">{aiSourceError}</div> : <div className="hint">Preparing your preview…</div>}
+            <p className="muted mt-8">This preview shows the payload built from your saved sharing choices. Save changes to update it. Your name, email, age, and gender are excluded. Notes appear only when selected and opted in.{!draft.allow_ai_processing && ' AI recommendations are paused, so no AI request will be sent.'}</p>
+            {aiPayload ? <pre className="json" style={{ maxHeight: 340, overflow: 'auto' }}>{JSON.stringify(aiPayload, null, 2)}</pre> : aiPayloadError ? <div className="form-error" role="alert">{aiPayloadError}</div> : <div className="hint">Preparing your preview…</div>}
           </details>
         </div>
 
@@ -396,7 +358,6 @@ export default function PrivacyAndSettings({ user, onDataChanged, onUserUpdated,
           <div className="list-item" style={{ padding: 0, borderBottom: 'none' }}><div><div className="list-label">Delete account and all data</div><div className="list-desc">Removes your profile, health records, goals, insights, and consent history. This cannot be undone.</div></div><button className="btn btn-danger btn-sm" onClick={() => { setDeleteError(''); setDeleteConfirmOpen(true) }}>Delete account</button></div>
         </div>
 
-        <div className="save-bar"><span className="save-status">{notice || (hasChanges ? 'Unsaved changes' : 'All changes saved')}</span><button className="btn btn-ghost" onClick={discardChanges} disabled={!hasChanges || saving}>Discard</button><button className="btn btn-primary" onClick={saveSettings} disabled={!hasChanges || saving}>{saving ? 'Saving…' : 'Save changes'}</button></div>
       </>}
     </main>
     {deleteConfirmOpen && <div className="modal-backdrop" role="presentation" onClick={(event) => { if (event.target === event.currentTarget && !deleteLoading) setDeleteConfirmOpen(false) }}>

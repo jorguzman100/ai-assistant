@@ -977,85 +977,54 @@ def email_export(authorization: str | None = Header(default=None)):
     return {"sent": True, "email": user["email"]}
 
 
-# Return anonymised data candidates so the form can update its AI payload locally
+# Return the same simplified snapshot used by AI generation
 @app.get("/api/ai-payload")
-def get_ai_payload_source(authorization: str | None = Header(default=None)):
+def get_ai_payload(authorization: str | None = Header(default=None)):
     user = get_authenticated_user(authorization)
+    from app.ai import build_ai_payload
+
+    return build_ai_payload(user["id"])
+
+
+# Generate and save a fresh insight batch when the account has enabled AI processing
+@app.post("/api/ai/refresh")
+def refresh_ai(authorization: str | None = Header(default=None)):
+    user = get_authenticated_user(authorization)
+    from app.ai import build_ai_payload, generate_ai_response, load_latest_ai_metadata, load_latest_ai_results, save_ai_raw_fallback, save_ai_response
+
     with get_conn() as conn:
-        profile_row = conn.execute("SELECT * FROM health_profiles WHERE user_id = %s", (user["id"],)).fetchone()
-        metric_rows = conn.execute("SELECT * FROM health_metrics WHERE user_id = %s ORDER BY recorded_at, created_at, id", (user["id"],)).fetchall()
-        activity_rows = conn.execute("SELECT * FROM activity_logs WHERE user_id = %s ORDER BY performed_at, created_at, id", (user["id"],)).fetchall()
-        habit_rows = conn.execute("SELECT * FROM habit_logs WHERE user_id = %s ORDER BY logged_at, created_at, id", (user["id"],)).fetchall()
-        goal_rows = conn.execute("SELECT * FROM goals WHERE user_id = %s ORDER BY created_at, id", (user["id"],)).fetchall()
-        milestone_rows = conn.execute(
-            "SELECT milestones.id, milestones.goal_id, milestones.label, milestones.threshold, milestones.achieved_at FROM goal_milestones milestones JOIN goals ON goals.id = milestones.goal_id WHERE goals.user_id = %s ORDER BY milestones.achieved_at NULLS LAST, milestones.id",
+        privacy = conn.execute(
+            "SELECT allow_ai_processing FROM privacy_settings WHERE user_id = %s",
             (user["id"],),
-        ).fetchall()
-        goal_history_rows = conn.execute("SELECT * FROM goal_history WHERE user_id = %s ORDER BY recorded_at, id", (user["id"],)).fetchall()
+        ).fetchone()
+    if not privacy or not privacy["allow_ai_processing"]:
+        raise HTTPException(status_code=403, detail="Enable AI recommendations in Privacy & Settings first.")
 
-    profile = decrypt_row(profile_row, PROFILE_ENCRYPTED_FIELDS, PROFILE_NUMBER_FIELDS, PROFILE_JSON_FIELDS) or {}
-    metrics = [decrypt_row(row, METRIC_ENCRYPTED_FIELDS, ("weight_kg", "height_cm", "activity_sessions", "session_minutes", "bmi", "wellness_score"), ("score_components", "goal_progress_snapshot", "change_snapshot")) for row in metric_rows]
-    activities = [decrypt_row(row, ("activity_type", "intensity", "duration_minutes", "note", "metric_snapshot"), ("duration_minutes",), ("metric_snapshot",)) for row in activity_rows]
-    habits = [decrypt_row(row, ("habit_type", "value", "unit", "note", "metric_snapshot"), ("value",), ("metric_snapshot",)) for row in habit_rows]
-    goals = [decrypt_row(row, GOAL_ENCRYPTED_FIELDS, ("start_value", "target_value")) for row in goal_rows]
-    goal_history = [
-        {**dict(row), "goal_snapshot": decrypt_snapshot(row["goal_snapshot"]), "change_snapshot": decrypt_snapshot(row["change_snapshot"])}
-        for row in goal_history_rows
-    ]
-    current_metric = metrics[-1] if metrics else {}
-    notes = []
-    for source, records, timestamp in (
-        ("metric", metrics, "recorded_at"),
-        ("activity", activities, "performed_at"),
-        ("habit", habits, "logged_at"),
-    ):
-        notes.extend(
-            {"source": source, "recorded_at": record.get(timestamp), "text": record["note"]}
-            for record in records if record.get("note")
-        )
+    payload = build_ai_payload(user["id"])
+    result, metadata, error = generate_ai_response(payload)
+    if result is None:
+        if metadata and metadata.get("raw_fallback") is not None:
+            save_ai_raw_fallback(user["id"], payload, metadata["raw_fallback"], metadata["provider"], metadata["model"])
+        with get_conn() as conn:
+            insights, recommendations = load_latest_ai_results(conn, user["id"])
+            cached_metadata = load_latest_ai_metadata(conn, user["id"])
+        return {
+            "available": False,
+            "error": error,
+            "insights": [dict(row) for row in insights],
+            "recommendations": [dict(row) for row in recommendations],
+            "metadata": cached_metadata,
+        }
 
-    for record in metrics + activities + habits:
-        record.pop("user_id", None)
-        record.pop("note", None)
-    for record in goals + goal_history:
-        record.pop("user_id", None)
-
-    fitness_fields = (
-        "exercise_types", "avg_session_length", "fitness_level", "preferred_environment", "preferred_time_of_day",
-        "endurance_run_minutes", "endurance_walk_minutes", "strength_pushups", "strength_squats",
-    )
-    habit_target_fields = (
-        "avg_sleep_hours", "stress_baseline", "water_goal_glasses", "calm_minutes", "meditation_minutes",
-        "outdoor_minutes", "walking_minutes", "meals_per_day",
-    )
+    save_ai_response(user["id"], payload, result, metadata)
+    with get_conn() as conn:
+        insights, recommendations = load_latest_ai_results(conn, user["id"])
     return {
-        "height_cm": profile.get("height_cm"),
-        "weight_kg": profile.get("weight_kg"),
-        "occupation_type": profile.get("occupation_type"),
-        "activity_level": profile.get("activity_level"),
-        "weekly_activity_frequency": profile.get("weekly_activity_sessions"),
-        "fitness_assessment": {field: profile.get(field) for field in fitness_fields},
-        "dietary_preferences": profile.get("dietary_preferences") or [],
-        "dietary_restrictions": profile.get("dietary_restrictions") or [],
-        "health_limitations": profile.get("health_limitations") or [],
-        "habit_targets": {field: profile.get(field) for field in habit_target_fields},
-        "goals": goals,
-        "metric_history": metrics,
-        "activity_history": activities,
-        "habit_history": habits,
-        "wellness_analytics": {
-            "current": {
-                "bmi": current_metric.get("bmi"),
-                "bmi_class": current_metric.get("bmi_class"),
-                "wellness_score": current_metric.get("wellness_score"),
-                "score_components": current_metric.get("score_components"),
-            },
-            "history": [
-                {"recorded_at": metric.get("recorded_at"), "bmi": metric.get("bmi"), "bmi_class": metric.get("bmi_class"), "wellness_score": metric.get("wellness_score"), "score_components": metric.get("score_components")}
-                for metric in metrics
-            ],
-        },
-        "notes": notes,
+        "available": True,
+        "error": None,
+        "insights": [dict(row) for row in insights],
+        "recommendations": [dict(row) for row in recommendations],
+        "metadata": metadata,
     }
 
 
@@ -1783,11 +1752,14 @@ def dashboard(authorization: str | None = Header(default=None), as_of: datetime 
         achievements = conn.execute("SELECT a.id, a.code, a.title, a.description, a.icon, a.topic, ua.achieved_at, (ua.id IS NOT NULL) AS reached FROM achievements a LEFT JOIN user_achievements ua ON ua.achievement_id = a.id AND ua.user_id = %s ORDER BY a.created_at", (user_id,)).fetchall()
         privacy = conn.execute("SELECT allow_ai_processing FROM privacy_settings WHERE user_id = %s", (user_id,)).fetchone()
         if privacy and privacy["allow_ai_processing"]:
-            insights = conn.execute("SELECT id, topic, observation, recommendation, impact, created_at FROM ai_insights WHERE user_id = %s ORDER BY created_at DESC LIMIT 5", (user_id,)).fetchall()
-            recommendations = conn.execute("SELECT r.id, r.title, r.body, r.priority, r.created_at, i.topic, i.observation, i.impact FROM ai_recommendations r JOIN ai_insights i ON i.id = r.insight_id WHERE r.user_id = %s AND r.dismissed_at IS NULL ORDER BY r.created_at DESC LIMIT 5", (user_id,)).fetchall()
+            from app.ai import load_latest_ai_metadata, load_latest_ai_results
+
+            insights, recommendations = load_latest_ai_results(conn, user_id)
+            ai_metadata = load_latest_ai_metadata(conn, user_id)
         else:
             insights = []
             recommendations = []
+            ai_metadata = None
         weekly_totals = {"sessions": len(activities), "minutes": sum(float(row["duration_minutes"]) for row in activities)}
         account = decrypt_user(conn.execute("SELECT unit_preference, display_name, email FROM users WHERE id = %s", (user_id,)).fetchone())
     latest = dict(metrics[0]) if metrics else calculated_metric
@@ -1845,7 +1817,7 @@ def dashboard(authorization: str | None = Header(default=None), as_of: datetime 
         score = sum(part["progress"] * part["weight"] for part in parts)
         goal_progress.append({"key": category, "label": label, "progress": round(score), "parts": parts})
     habit_targets = {name: float(next((goal["target_value"] for goal in goals_by_metric.get(name, []) if goal["topic"] == "habits"), target)) for name, target in habit_target_map.items()}
-    return {"user": account, "profile": profile, "unit_preference": account["unit_preference"] if account else "metric", "latest_metric": latest, "previous_metric": previous, "recent_metrics": [dict(row) for row in reversed(recent_metrics)], "activity_logs": [dict(row) for row in activities], "habit_averages": {row["habit_type"]: float(row["average"]) for row in habits}, "habit_targets": habit_targets, "goals": [dict(row) for row in goals], "goal_progress": goal_progress, "achievements": [dict(row) for row in achievements], "insights": [dict(row) for row in insights], "recommendations": [dict(row) for row in recommendations]}
+    return {"user": account, "profile": profile, "unit_preference": account["unit_preference"] if account else "metric", "latest_metric": latest, "previous_metric": previous, "recent_metrics": [dict(row) for row in reversed(recent_metrics)], "activity_logs": [dict(row) for row in activities], "habit_averages": {row["habit_type"]: float(row["average"]) for row in habits}, "habit_targets": habit_targets, "goals": [dict(row) for row in goals], "goal_progress": goal_progress, "achievements": [dict(row) for row in achievements], "insights": [dict(row) for row in insights], "recommendations": [dict(row) for row in recommendations], "ai_metadata": ai_metadata}
 
 
 # Return the authenticated user's real progress history and current targets
@@ -1861,8 +1833,9 @@ def progress(authorization: str | None = Header(default=None)):
         goals = conn.execute("SELECT * FROM goals WHERE user_id = %s ORDER BY created_at", (user["id"],)).fetchall()
         privacy = conn.execute("SELECT allow_ai_processing FROM privacy_settings WHERE user_id = %s", (user["id"],)).fetchone()
         if privacy and privacy["allow_ai_processing"]:
-            insights = conn.execute("SELECT id, topic, observation, recommendation, impact, created_at FROM ai_insights WHERE user_id = %s ORDER BY created_at DESC", (user["id"],)).fetchall()
-            recommendations = conn.execute("SELECT r.id, r.title, r.body, r.priority, i.topic, i.observation, i.impact FROM ai_recommendations r JOIN ai_insights i ON i.id = r.insight_id WHERE r.user_id = %s AND r.dismissed_at IS NULL ORDER BY r.created_at DESC", (user["id"],)).fetchall()
+            from app.ai import load_latest_ai_results
+
+            insights, recommendations = load_latest_ai_results(conn, user["id"])
         else:
             insights = []
             recommendations = []

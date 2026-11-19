@@ -20,6 +20,7 @@ def clear_demo_data(conn, user_id):
         "habit_logs",
         "consent_records",
         "settings_history",
+        "ai_recommendations",
         "ai_insights",
         "refresh_tokens",
         "auth_tokens",

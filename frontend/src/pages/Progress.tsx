@@ -37,10 +37,27 @@ function Progress({ dataVersion }) {
   const [range, setRange] = useState(30)
   const [compare, setCompare] = useState('weekly')
   const [sidebarOpen, setSidebarOpen] = useState(false)
+  const [aiLoading, setAiLoading] = useState(false)
+  const [expandedAiId, setExpandedAiId] = useState(null)
+  const [toast, setToast] = useState('')
   const [chartReady, setChartReady] = useState(Boolean(chartLibrary()))
   const wellnessCanvas = useRef(null)
   const weightCanvas = useRef(null)
   const radarCanvas = useRef(null)
+
+  async function refreshAi() {
+    setAiLoading(true)
+    try {
+      const result = await api('/api/ai/refresh', { method: 'POST', timeout: 65000 })
+      setData((current) => current ? { ...current, insights: result.insights || [], recommendations: result.recommendations || [] } : current)
+      setToast(result.available ? 'AI insights refreshed' : 'AI is temporarily unavailable. Showing cached insights.')
+    } catch (requestError) {
+      setToast(requestError.status === 403 ? requestError.message : 'AI is temporarily unavailable. Showing cached insights.')
+    } finally {
+      setAiLoading(false)
+      window.setTimeout(() => setToast(''), 4000)
+    }
+  }
   useEffect(() => {
     let active = true
     setData(null)
@@ -187,9 +204,31 @@ function Progress({ dataVersion }) {
 
   function insightFor(topic) {
     const insightTopic = topic.goal === 'habits' ? 'lifestyle' : topic.key
-    const recommendation = (data?.recommendations || []).find((item) => item.topic === insightTopic)
-    const insight = (data?.insights || []).find((item) => item.topic === insightTopic)
-    if (recommendation) return <div className="ai-rec"><div className={`ai-priority-dot ${recommendation.priority}`} /><div className="ai-rec-body"><div className="ai-rec-title">{recommendation.title}<span className={`badge ${recommendation.priority === 'high' ? 'badge-danger' : recommendation.priority === 'medium' ? 'badge-warning' : 'badge-info'}`}>{recommendation.priority}</span><span className={`ai-goal-capsule ${topic.goal}`}>{topic.label}</span></div><div className="ai-rec-text">{recommendation.body}</div>{insight && <div className="ai-rec-details"><p><strong>Finding:</strong> {insight.observation || '—'}</p><p><strong>Impact:</strong> {insight.impact || '—'}</p></div>}</div></div>
+    const recommendations = data?.recommendations || []
+    const recommendation = recommendations.find((item) => item.goal_category === topic.goal) || recommendations.find((item) => item.topic === insightTopic)
+    if (aiLoading) return <div className="ai-summary-skeleton" aria-label="Generating AI insights"><div className="ai-skeleton-line" /><div className="ai-skeleton-line medium" /></div>
+    if (recommendation) {
+      const hasDetails = Boolean(recommendation.observation || recommendation.impact || recommendation.reference_label || recommendation.reference_url)
+      const expanded = expandedAiId === recommendation.id
+      const goalClass = topic.goal === 'activity_level' ? 'activity' : topic.goal
+      return <div className={`ai-rec${expanded ? ' expanded' : ''}`}>
+        <div className={`ai-priority-dot ${recommendation.priority}`} />
+        <div className="ai-rec-body">
+          <div className="ai-rec-header" role={hasDetails ? 'button' : undefined} tabIndex={hasDetails ? 0 : undefined} aria-expanded={hasDetails ? expanded : undefined} aria-controls={hasDetails ? `progress-ai-rec-details-${recommendation.id}` : undefined} onClick={hasDetails ? () => setExpandedAiId(expanded ? null : recommendation.id) : undefined} onKeyDown={hasDetails ? (event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); setExpandedAiId(expanded ? null : recommendation.id) } } : undefined}>
+            <div className="ai-rec-content">
+              <div className="ai-rec-title">{recommendation.title}<span className={`badge ${recommendation.priority === 'high' ? 'badge-danger' : recommendation.priority === 'medium' ? 'badge-warning' : 'badge-info'}`}>{recommendation.priority}</span><span className={`ai-goal-capsule ${goalClass}`}>{topic.label}</span></div>
+              <div className="ai-rec-text">{recommendation.body}</div>
+            </div>
+            {hasDetails && <span className="ai-rec-expand-icon">▼</span>}
+          </div>
+          {hasDetails && <div className="ai-rec-details" id={`progress-ai-rec-details-${recommendation.id}`} aria-hidden={!expanded}>
+            {recommendation.observation && <p><strong>Finding:</strong> {recommendation.observation}</p>}
+            {recommendation.impact && <p><strong>Impact:</strong> {recommendation.impact}</p>}
+            {recommendation.reference_label && recommendation.reference_url && <p><strong>Useful reference:</strong> <a href={recommendation.reference_url} target="_blank" rel="noopener noreferrer" onClick={(event) => event.stopPropagation()}>{recommendation.reference_label}</a></p>}
+          </div>}
+        </div>
+      </div>
+    }
     return <div className="ai-rec" style={{ opacity: 0.6 }}><div className="ai-priority-dot low" /><div className="ai-rec-body"><div className="ai-rec-title">No insights yet<span className={`ai-goal-capsule ${topic.goal}`}>{topic.label}</span></div><div className="ai-rec-text">Keep logging to generate personalized insights.</div></div></div>
   }
 
@@ -247,11 +286,13 @@ function Progress({ dataVersion }) {
     return () => charts.forEach((chart) => chart.destroy())
   }, [chartReady, data, filteredMetrics, radar, targetWeightRaw, unit, wellnessGoal, range])
 
-  if (!data) return <><header className="topbar"><button className="icon-btn" id="menu-toggle" aria-label="Toggle menu" onClick={() => { const open = !sidebarOpen; setSidebarOpen(open); document.getElementById('sidebar')?.classList.toggle('open', open) }}>☰</button><div className="topbar-title">Progress</div></header>{sidebarOpen && <button className="drawer-backdrop" aria-label="Close menu" onClick={() => { setSidebarOpen(false); document.getElementById('sidebar')?.classList.remove('open') }} />}<main className="view"><div className="empty">{error || 'Loading your progress…'}</div></main></>
+  if (!data) return <><header className="topbar"><button className="icon-btn" id="menu-toggle" aria-label="Toggle menu" onClick={() => { const open = !sidebarOpen; setSidebarOpen(open); document.getElementById('sidebar')?.classList.toggle('open', open) }}>☰</button><div className="topbar-title">Progress</div><div className="topbar-actions"><button id="progress-ai-refresh" className={`progress-ai-refresh${aiLoading ? ' refreshing' : ''}`} onClick={refreshAi} disabled={!data || aiLoading} aria-busy={aiLoading}><span className="refresh-icon">↺</span> {aiLoading ? 'Refreshing…' : 'Refresh AI'}</button></div></header>{sidebarOpen && <button className="drawer-backdrop" aria-label="Close menu" onClick={() => { setSidebarOpen(false); document.getElementById('sidebar')?.classList.remove('open') }} />}<main className="view"><div className="empty">{error || 'Loading your progress…'}</div></main></>
 
-  return <><header className="topbar"><button className="icon-btn" id="menu-toggle" aria-label="Toggle menu" onClick={() => { const open = !sidebarOpen; setSidebarOpen(open); document.getElementById('sidebar')?.classList.toggle('open', open) }}>☰</button><div className="topbar-title">Progress</div></header>{sidebarOpen && <button className="drawer-backdrop" aria-label="Close menu" onClick={() => { setSidebarOpen(false); document.getElementById('sidebar')?.classList.remove('open') }} />}
+  return <><header className="topbar"><button className="icon-btn" id="menu-toggle" aria-label="Toggle menu" onClick={() => { const open = !sidebarOpen; setSidebarOpen(open); document.getElementById('sidebar')?.classList.toggle('open', open) }}>☰</button><div className="topbar-title">Progress</div><div className="topbar-actions"><button id="progress-ai-refresh" className={`progress-ai-refresh${aiLoading ? ' refreshing' : ''}`} onClick={refreshAi} disabled={aiLoading} aria-busy={aiLoading}><span className="refresh-icon">↺</span> {aiLoading ? 'Refreshing…' : 'Refresh AI'}</button></div></header>{sidebarOpen && <button className="drawer-backdrop" aria-label="Close menu" onClick={() => { setSidebarOpen(false); document.getElementById('sidebar')?.classList.remove('open') }} />}
     <main className="view">
-      <p className="muted mb-16" style={{ marginTop: 0 }}>Goals, charts, and AI insights for each topic — side by side.</p>
+      <div className="progress-header-controls" style={{ justifyContent: 'flex-start', marginBottom: 16 }}>
+        <p className="muted" style={{ margin: 0 }}>Goals, charts, and AI insights for each topic — side by side.</p>
+      </div>
       <div className="card mb-24"><div className="card-header"><div className="card-title">📊 Goal comparison · this {compare === 'weekly' ? 'week' : 'month'} vs previous <span style={{ color: 'var(--text-muted)', fontSize: 11, fontWeight: 500 }}>· {dateLabel(currentStart)}–{dateLabel(progressEnd)} vs {dateLabel(previousStart)}–{dateLabel(currentStart)} · {filteredMetrics.filter((item) => item.weight_kg != null || item.wellness_score != null).length} entries</span></div><div className="compare-toggle"><button className={compare === 'weekly' ? 'active' : ''} onClick={() => setCompare('weekly')}>Weekly</button><button className={compare === 'monthly' ? 'active' : ''} onClick={() => setCompare('monthly')}>Monthly</button></div></div><div className="compare-cards-grid">{comparisonItems.map((item) => { const known = item.entries.filter((entry) => entry.current != null && entry.previous != null); const change = known.length ? delta(known[0].current, known[0].previous, item.down) : null; return <div className="compare-item-enhanced" data-topic={item.topic} key={item.title}><div className="ci-label">{item.title}</div>{item.entries.length ? <div className="compare-bars-chart">{item.entries.map((entry) => { const max = Math.max(entry.current || 0, entry.previous || 0, 1); return <div className="compare-bar-group" key={entry.label}><div className="compare-bar-pair" style={{ height: '72px' }}>{[{ type: 'previous', value: entry.previous }, { type: 'current', value: entry.current }].map((bar) => <div key={bar.type} style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'flex-end', height: '72px' }}><span className="compare-bar-value">{bar.value == null ? '—' : bar.value}</span><div className={`compare-bar ${bar.type}`} style={{ height: `${bar.value == null ? 0 : Math.max(6, bar.value / max * 52)}px`, width: '18px' }} title={bar.value == null ? `No ${bar.type} record` : `${bar.type === 'previous' ? 'Previous' : 'Current'}: ${bar.value}`} /></div>)}</div><div className="compare-bar-label">{entry.label}</div>{entry.current == null && <span className="hint">No current record</span>}{entry.current != null && entry.previous == null && <span className="hint">No previous record</span>}</div> })}</div> : <div className="empty" style={{ padding: 16 }}>No records yet</div>}{change && <div className="ci-delta"><span className={`ci-capsule ${change.className}`}>{change.value ? '↗' : '●'} {change.value}% · {change.label}</span></div>}</div> })}</div></div>
       <div className="flex mb-16" style={{ justifyContent: 'flex-end' }}><div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 6 }}><span className="hint">Time range applies to charts and heatmap below</span><div className="segmented">{ranges.map((item) => <button className={`seg ${range === item.days ? 'active' : ''}`} onClick={() => setRange(item.days)} key={item.days}>{item.label}</button>)}</div></div></div>
       <div className="card mb-24" data-topic="general"><div className="card-header"><div className="card-title"><span className="topic-dot" />Wellness score</div>{statusCapsule(wellnessStatus)}</div>{filteredMetrics.some((item) => item.wellness_score != null && item.score_components) ? chartReady ? <div className="chart-wrap tall"><canvas ref={wellnessCanvas} /></div> : <div className="empty">Loading charts…</div> : <div className="empty"><div className="empty-icon">📭</div>No progress records yet.</div>}</div>
@@ -272,13 +313,13 @@ function Progress({ dataVersion }) {
         </> : <div className="empty"><div className="empty-icon">📭</div>No activity records yet.</div>}
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 280px), 1fr))', columnGap: 28, rowGap: 32, marginTop: 28 }}>
           {goalError ? <div className="empty">{goalError}</div> : !goalProgressReady ? <div className="muted" style={{ fontSize: 13 }}>Loading goal progress…</div> : goalProgress.filter((goal) => ['activity_level', 'muscle_gain', 'endurance'].includes(goal.key)).length ? goalProgress.filter((goal) => ['activity_level', 'muscle_gain', 'endurance'].includes(goal.key)).map((goal) => {
-            const topic = topics.find((item) => item.goal === goal.key) || topics[1]
+            const topic = topics.find((item) => item.goal === goal.key) || { ...topics[1], goal: goal.key, label: goal.label }
             return <div key={goal.key}><GoalProgressGroup goal={goal} unit={unit} /><div className="progress-side-section"><div className="progress-side-label"><span className="icon">✨</span> AI insight</div>{insightFor(topic)}</div></div>
           }) : <div className="muted" style={{ fontSize: 13 }}>No activity goals set.</div>}
         </div>
       </div>
       <div className="card mb-24" data-topic="lifestyle"><div className="card-header"><div className="card-title"><span className="topic-dot" />Lifestyle habits</div>{statusCapsule(lifestyleStatus)}</div><div className="topic-card"><div className="topic-main">{selectedRangeHabits.length || selectedRangeActivities.length ? chartReady ? <div className="chart-wrap tall"><canvas ref={radarCanvas} /></div> : <div className="empty">{error || 'Loading charts…'}</div> : <div className="empty"><div className="empty-icon">📭</div>No lifestyle or activity records in this range.</div>}<div className="hint mt-8">Radar uses average logged habit values and activity days within the selected range.</div></div><div className="topic-side">{goalError ? <div className="empty">{goalError}</div> : !goalProgressReady ? <div className="muted" style={{ fontSize: 13 }}>Loading goal progress…</div> : goalProgress.find((goal) => goal.key === 'habits') ? <GoalProgressGroup goal={goalProgress.find((goal) => goal.key === 'habits')} unit={unit} /> : <div className="muted" style={{ fontSize: 13 }}>No habits goal set.</div>}<div className="progress-side-section"><div className="progress-side-label"><span className="icon">✨</span> AI insight</div>{insightFor(topics[4])}</div></div></div></div>
-    </main></>
+    </main>{toast && <div className="toast">{toast}</div>}</>
 }
 
 export default Progress
