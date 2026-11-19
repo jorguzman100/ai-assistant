@@ -126,3 +126,39 @@ export async function api(path, options = {}) {
     window.clearTimeout(timeout)
   }
 }
+
+// Download a file through the authenticated API and refresh an expired access token once
+export async function apiBlob(path) {
+  const controller = new AbortController()
+  const timeout = window.setTimeout(() => controller.abort(), 30000)
+  const send = () => {
+    const headers = new Headers({ Accept: '*/*' })
+    const accessToken = sessionStore().getItem('wellnessai_access')
+    if (accessToken) headers.set('Authorization', `Bearer ${accessToken}`)
+    return fetch(`${baseUrl}${path}`, { headers, signal: controller.signal })
+  }
+
+  try {
+    const initialAccessToken = sessionStore().getItem('wellnessai_access')
+    let response = await send()
+    if (response.status === 401) {
+      const currentAccessToken = sessionStore().getItem('wellnessai_access')
+      if (currentAccessToken && currentAccessToken !== initialAccessToken) {
+        response = await send()
+      } else {
+        const session = await refreshSession()
+        if (session) response = await send()
+      }
+    }
+    if (!response.ok) {
+      await readResponse(response)
+      throw new Error(`File download failed (${response.status})`)
+    }
+    return await response.blob()
+  } catch (error) {
+    if (error.name === 'AbortError') throw new Error('File download timed out. Please try again.')
+    throw error
+  } finally {
+    window.clearTimeout(timeout)
+  }
+}

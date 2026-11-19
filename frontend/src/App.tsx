@@ -7,6 +7,7 @@ import HealthProfile from './pages/HealthProfile'
 import History from './pages/History'
 import Progress from './pages/Progress'
 import PrivacyAndSettings from './pages/PrivacyAndSettings'
+import Export from './pages/Export'
 import { api, clearSession, refreshSession } from './lib/api'
 
 // Restore a session once, then show the page that belongs to the signed-in user
@@ -111,7 +112,7 @@ export default function App() {
   if (!sessionReady) return null
   const authPath = window.location.pathname === '/verify' || window.location.pathname === '/reset'
   if (!session || authPath) return <Auth onAuthenticated={(user) => { setSession(user); setPage('onboarding') }} />
-  if (page === 'dashboard' || page === 'progress' || page === 'health_profile' || page === 'history' || page === 'settings') {
+  if (page === 'dashboard' || page === 'progress' || page === 'health_profile' || page === 'history' || page === 'settings' || page === 'export') {
     return <div className="app-shell">
       <aside className="sidebar" id="sidebar">
         <div className="brand"><div className="brand-mark">W</div><div className="brand-name">WellnessAI</div></div>
@@ -123,6 +124,7 @@ export default function App() {
           <a className={`nav-item ${page === 'history' ? 'active' : ''}`} onClick={() => setPage('history')}><span className="ico">🕘</span>History</a>
           <div className="nav-group">Account</div>
           <a className={`nav-item ${page === 'settings' ? 'active' : ''}`} onClick={() => setPage('settings')}><span className="ico">⚙️</span>Privacy &amp; Settings</a>
+          <a className={`nav-item ${page === 'export' ? 'active' : ''}`} onClick={() => setPage('export')}><span className="ico">📥</span>Export Data</a>
         </nav>
         <div className="sidebar-footer">
           <div className="user-chip"><div className="avatar">{(session.display_name || session.email).split(' ').map((part) => part[0]).join('').toUpperCase()}</div><div><div>{session.display_name || 'Wellness user'}</div><div className="muted">{session.email}</div></div></div>
@@ -134,7 +136,8 @@ export default function App() {
           : page === 'progress' ? <Progress dataVersion={dataVersion} />
             : page === 'history' ? <History dataVersion={dataVersion} onNavigate={setPage} />
               : page === 'settings' ? <PrivacyAndSettings user={session} onDataChanged={markDataChanged} onUserUpdated={setSession} onAccountDeleted={() => { clearSession(); setSession(null); setPage('onboarding') }} />
-                : <HealthProfile user={session} onDataChanged={markDataChanged} profileSection={profileSection} onNavigate={(nextPage) => { setProfileSection(''); setPage(nextPage) }} />}
+                : page === 'export' ? <Export user={session} />
+                  : <HealthProfile user={session} onDataChanged={markDataChanged} profileSection={profileSection} onNavigate={(nextPage) => { setProfileSection(''); setPage(nextPage) }} />}
         <footer className="footer"><span>WellnessAI · <code>schema.dbml</code></span><span /></footer>
       </div>
       <style>{'@media (max-width: 900px) { #sidebar.open { transform: translateX(0); } }'}</style>

@@ -1,5 +1,5 @@
 // Manage account, security, privacy, AI sharing, and consent history
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { api, getAccessTokenExpiry } from '../lib/api'
 
 const consentLabels = {
@@ -8,6 +8,78 @@ const consentLabels = {
   ai_processing: 'AI recommendations',
   data_sharing: 'Profile sharing',
   marketing_email: 'Email updates',
+}
+
+const aiFieldSections = [
+  { title: 'Personal details', fields: ['age', 'gender'] },
+  { title: 'Sensitive details', fields: ['notes'] },
+  { title: 'Profile', fields: ['height_cm', 'weight_kg', 'occupation_type', 'activity_level', 'weekly_activity_frequency', 'fitness_assessment', 'habit_targets'] },
+  { title: 'Goals and nutrition', fields: ['goals', 'dietary_preferences', 'dietary_restrictions', 'health_limitations'] },
+  { title: 'History and wellness', fields: ['metric_history', 'activity_history', 'habit_history', 'wellness_analytics'] },
+]
+
+const aiFieldLabels = {
+  age: 'Age',
+  gender: 'Gender',
+  height_cm: 'Height',
+  weight_kg: 'Weight',
+  occupation_type: 'Occupation type',
+  activity_level: 'Activity level',
+  weekly_activity_frequency: 'Weekly activity frequency',
+  fitness_assessment: 'Fitness assessment',
+  habit_targets: 'Lifestyle and habit targets',
+  goals: 'Fitness goals',
+  dietary_preferences: 'Dietary preferences',
+  dietary_restrictions: 'Dietary restrictions',
+  health_limitations: 'Health limitations',
+  metric_history: 'Historical health metrics',
+  activity_history: 'Activity history',
+  habit_history: 'Habit history',
+  wellness_analytics: 'BMI and wellness analytics',
+  notes: 'Free-text notes',
+}
+
+// Build the visible prompt data from database values and the unsaved checkbox draft
+function makeAiPayload(source, draft) {
+  if (!source || !draft) return null
+  const selected = draft.ai_allowed_fields.filter((field) => field !== 'age' && field !== 'gender')
+  const fields = new Set(selected)
+  const userMetrics = {
+    consent: { ai_processing: draft.allow_ai_processing },
+    allowed_fields: selected.filter((field) => field !== 'notes' || draft.allow_notes_in_ai),
+  }
+  const currentState = {}
+
+  if (fields.has('height_cm') || fields.has('weight_kg')) {
+    currentState.body_metrics = {}
+    if (fields.has('height_cm')) currentState.body_metrics.height_cm = source.height_cm
+    if (fields.has('weight_kg')) currentState.body_metrics.weight_kg = source.weight_kg
+  }
+  if (fields.has('occupation_type') || fields.has('activity_level') || fields.has('weekly_activity_frequency')) {
+    currentState.lifestyle = {}
+    if (fields.has('occupation_type')) currentState.lifestyle.occupation_type = source.occupation_type
+    if (fields.has('activity_level')) currentState.lifestyle.activity_level = source.activity_level
+    if (fields.has('weekly_activity_frequency')) currentState.lifestyle.weekly_activity_frequency = source.weekly_activity_frequency
+  }
+  if (fields.has('fitness_assessment')) currentState.fitness_assessment = source.fitness_assessment
+  if (fields.has('habit_targets')) currentState.habit_targets = source.habit_targets
+  if (Object.keys(currentState).length) userMetrics.current_state = currentState
+  if (fields.has('goals')) userMetrics.target_state = source.goals
+  if (fields.has('dietary_preferences')) userMetrics.preferences = source.dietary_preferences
+  if (fields.has('dietary_restrictions') || fields.has('health_limitations')) {
+    userMetrics.restrictions = {}
+    if (fields.has('dietary_restrictions')) userMetrics.restrictions.dietary = source.dietary_restrictions
+    if (fields.has('health_limitations')) userMetrics.restrictions.health_limitations = source.health_limitations
+  }
+  const history = {}
+  if (fields.has('metric_history')) history.health_metrics = source.metric_history
+  if (fields.has('activity_history')) history.activity_logs = source.activity_history
+  if (fields.has('habit_history')) history.habit_logs = source.habit_history
+  if (Object.keys(history).length) userMetrics.history = history
+  if (fields.has('wellness_analytics')) userMetrics.wellness_analytics = source.wellness_analytics
+  if (fields.has('notes') && draft.allow_notes_in_ai) userMetrics.notes = source.notes
+
+  return { user_metrics: userMetrics }
 }
 
 function dateLabel(value) {
@@ -33,6 +105,8 @@ function formatRemaining(seconds) {
 export default function PrivacyAndSettings({ user, onDataChanged, onUserUpdated, onAccountDeleted }) {
   const [settings, setSettings] = useState(null)
   const [draft, setDraft] = useState(null)
+  const [aiSource, setAiSource] = useState(null)
+  const [aiSourceError, setAiSourceError] = useState('')
   const [secondsLeft, setSecondsLeft] = useState(0)
   const [totpSetup, setTotpSetup] = useState(null)
   const [totpCode, setTotpCode] = useState('')
@@ -60,6 +134,14 @@ export default function PrivacyAndSettings({ user, onDataChanged, onUserUpdated,
       }
     }
     loadSettings()
+    return () => { active = false }
+  }, [user])
+
+  useEffect(() => {
+    let active = true
+    api('/api/ai-payload')
+      .then((payload) => { if (active) setAiSource(payload) })
+      .catch((requestError) => { if (active) setAiSourceError(requestError.message) })
     return () => { active = false }
   }, [user])
 
@@ -208,6 +290,7 @@ export default function PrivacyAndSettings({ user, onDataChanged, onUserUpdated,
     settings.allow_notes_in_ai !== draft.allow_notes_in_ai ||
     JSON.stringify([...(settings.ai_allowed_fields || [])].sort()) !== JSON.stringify([...draft.ai_allowed_fields].sort())
   )
+  const aiPayload = useMemo(() => makeAiPayload(aiSource, draft), [aiSource, draft])
 
   function consentStatus(record, index) {
     const earlierGrant = settings.consent_records.slice(0, index).some((previous) => previous.consent_type === record.consent_type && previous.granted)
@@ -275,11 +358,29 @@ export default function PrivacyAndSettings({ user, onDataChanged, onUserUpdated,
         </div>
 
         <div className="settings-form-card" data-topic="activity">
-          <div className="settings-form-head"><div><div className="settings-form-title"><span className="topic-dot" />Choose AI fields</div><div className="settings-form-desc">Only checked fields are allowed for AI recommendations. PII fields need explicit opt-in.</div></div></div>
-          {settings.ai_field_catalog.map((field) => <label className={`ai-field-row ${field.is_pii ? 'pii' : ''}`} key={field.field_name}>
-            <input type="checkbox" checked={draft.ai_allowed_fields.includes(field.field_name)} disabled={field.field_name === 'notes' && !draft.allow_notes_in_ai} onChange={(event) => toggleAiField(field.field_name, event.target.checked)} />
-            <div className="ai-field-body"><div className="ai-field-name">{field.field_name}</div><div className="ai-field-desc">{field.description}</div><div className="ai-field-badges">{field.is_pii ? <span className="badge badge-warning">PII — opt-in</span> : <span className="badge badge-success">non-PII</span>}</div></div>
-          </label>)}
+          <div className="settings-form-head"><div><div className="settings-form-title"><span className="topic-dot" />Fields shared with AI</div><div className="settings-form-desc">Only checked fields are allowed for AI recommendations. Age and gender are never shared; notes need separate opt-in.</div></div></div>
+          {aiFieldSections.map((section) => {
+            const fields = section.fields.filter((name) => settings.ai_field_catalog.some((field) => field.field_name === name))
+            if (!fields.length) return null
+            return <div key={section.title}>
+              <div className="section-title">{section.title}</div>
+              {fields.map((name) => {
+                const field = settings.ai_field_catalog.find((item) => item.field_name === name)
+                const neverShare = field.field_name === 'age' || field.field_name === 'gender'
+                const checked = !neverShare && draft.ai_allowed_fields.includes(field.field_name)
+                const badgeClass = neverShare || !checked ? 'badge-muted' : field.is_pii ? 'badge-warning' : 'badge-success'
+                return <label className={`ai-field-row ${field.is_pii ? 'pii' : ''}`} key={field.field_name}>
+                  <input type="checkbox" checked={checked} disabled={neverShare || field.field_name === 'notes' && !draft.allow_notes_in_ai} onChange={(event) => toggleAiField(field.field_name, event.target.checked)} />
+                  <div className="ai-field-body"><div className="ai-field-name">{aiFieldLabels[field.field_name] || field.field_name}</div><div className="ai-field-desc">{field.description}</div><div className="ai-field-badges"><span className={`badge ${badgeClass}`}>{field.is_pii ? neverShare ? 'PII — never shared' : 'PII — opt-in' : 'non-PII'}</span></div>{field.field_name === 'notes' && !draft.allow_notes_in_ai && <div className="hint">Enable “Include notes in AI” above to opt in.</div>}</div>
+                </label>
+              })}
+            </div>
+          })}
+          <details style={{ marginTop: 16, paddingTop: 14, borderTop: '1px solid var(--border)' }}>
+            <summary style={{ cursor: 'pointer', color: 'var(--text-muted)', fontWeight: 600 }}>What AI actually receives <span className="badge badge-success" style={{ marginLeft: 8 }}>PII stripped</span></summary>
+            <p className="muted mt-8">This preview updates immediately from your current choices. Your name, email, age, and gender are excluded. Notes appear only when selected and opted in.{!draft.allow_ai_processing && ' AI recommendations are paused, so no AI request will be sent.'}</p>
+            {aiPayload ? <pre className="json" style={{ maxHeight: 340, overflow: 'auto' }}>{JSON.stringify(aiPayload, null, 2)}</pre> : aiSourceError ? <div className="form-error" role="alert">{aiSourceError}</div> : <div className="hint">Preparing your preview…</div>}
+          </details>
         </div>
 
         <div className="settings-form-card" data-topic="goals">

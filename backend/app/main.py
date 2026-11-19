@@ -1,7 +1,9 @@
 # Run the schema bootstrap and expose the health and authentication API
 import base64
+import csv
 import hashlib
 import hmac
+import io
 import json
 import re
 import secrets
@@ -22,9 +24,10 @@ from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
 from psycopg.types.json import Jsonb
 from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
-from starlette.responses import RedirectResponse, Response
+from starlette.responses import JSONResponse, PlainTextResponse, RedirectResponse, Response
 
 from app.database.bootstrap import bootstrap
 from app.config import APP_ENV, AUTH_SECRET, DATA_ENCRYPTION_KEY, EMAIL_PREVIEW, FRONTEND_URL, BACKEND_URL, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET, SMTP_FROM, SMTP_HOST, SMTP_PASSWORD, SMTP_PORT, SMTP_USERNAME
@@ -41,6 +44,12 @@ PROFILE_NUMBER_FIELDS = set(PROFILE_ENCRYPTED_FIELDS) - {"gender", "initial_gend
 PROFILE_JSON_FIELDS = ("exercise_types", "dietary_preferences", "dietary_restrictions", "health_limitations", "extra")
 METRIC_ENCRYPTED_FIELDS = ("weight_kg", "height_cm", "activity_sessions", "session_minutes", "bmi", "bmi_class", "wellness_score", "score_components", "goal_progress_snapshot", "change_snapshot", "note", "is_milestone")
 GOAL_ENCRYPTED_FIELDS = ("topic", "metric", "component_key", "direction", "start_value", "target_value")
+AI_FIELD_ALIASES = {
+    "preferences": ("dietary_preferences",),
+    "restrictions": ("dietary_restrictions", "health_limitations"),
+    "fitness_profile": ("fitness_assessment",),
+}
+AI_BLOCKED_FIELDS = {"age", "gender"}
 
 
 # Decrypt encrypted row fields and restore the Python types expected by calculations
@@ -781,6 +790,275 @@ def me(authorization: str | None = Header(default=None)):
     return get_authenticated_user(authorization)
 
 
+# Decrypt a JSON value that was stored as one encrypted snapshot
+def decrypt_snapshot(value):
+    return json.loads(decrypt_value(value)) if value is not None else None
+
+
+# Read every account-owned record while leaving authentication secrets out of the export
+def get_export_data(user):
+    with get_conn() as conn:
+        account = conn.execute(
+            "SELECT id, email, email_verified, display_name, unit_preference, created_at, updated_at, last_login_at FROM users WHERE id = %s",
+            (user["id"],),
+        ).fetchone()
+        oauth_accounts = conn.execute("SELECT id, provider, provider_user_id, created_at FROM oauth_accounts WHERE user_id = %s ORDER BY created_at, id", (user["id"],)).fetchall()
+        refresh_sessions = conn.execute("SELECT id, expires_at, revoked_at, created_at FROM refresh_tokens WHERE user_id = %s ORDER BY created_at, id", (user["id"],)).fetchall()
+        auth_events = conn.execute("SELECT id, purpose, expires_at, used_at FROM auth_tokens WHERE user_id = %s ORDER BY expires_at, id", (user["id"],)).fetchall()
+        profile = conn.execute("SELECT * FROM health_profiles WHERE user_id = %s", (user["id"],)).fetchone()
+        profile_history = conn.execute("SELECT * FROM health_profile_history WHERE user_id = %s ORDER BY recorded_at, id", (user["id"],)).fetchall()
+        metrics = conn.execute("SELECT * FROM health_metrics WHERE user_id = %s ORDER BY recorded_at, created_at, id", (user["id"],)).fetchall()
+        activities = conn.execute("SELECT * FROM activity_logs WHERE user_id = %s ORDER BY performed_at, created_at, id", (user["id"],)).fetchall()
+        habits = conn.execute("SELECT * FROM habit_logs WHERE user_id = %s ORDER BY logged_at, created_at, id", (user["id"],)).fetchall()
+        goals = conn.execute("SELECT * FROM goals WHERE user_id = %s ORDER BY created_at, id", (user["id"],)).fetchall()
+        milestones = conn.execute(
+            "SELECT milestones.id, milestones.goal_id, milestones.label, milestones.threshold, milestones.achieved_at FROM goal_milestones milestones JOIN goals ON goals.id = milestones.goal_id WHERE goals.user_id = %s ORDER BY milestones.achieved_at NULLS LAST, milestones.id",
+            (user["id"],),
+        ).fetchall()
+        user_achievements = conn.execute(
+            "SELECT ua.id, ua.achievement_id, ua.achieved_at, a.code, a.title, a.description, a.icon, a.topic, a.threshold, a.created_at AS achievement_created_at FROM user_achievements ua JOIN achievements a ON a.id = ua.achievement_id WHERE ua.user_id = %s ORDER BY ua.achieved_at, ua.id",
+            (user["id"],),
+        ).fetchall()
+        consents = conn.execute("SELECT * FROM consent_records WHERE user_id = %s ORDER BY granted_at, id", (user["id"],)).fetchall()
+        privacy = conn.execute("SELECT * FROM privacy_settings WHERE user_id = %s", (user["id"],)).fetchone()
+        settings_history = conn.execute("SELECT * FROM settings_history WHERE user_id = %s ORDER BY changed_at, id", (user["id"],)).fetchall()
+        goal_history = conn.execute("SELECT * FROM goal_history WHERE user_id = %s ORDER BY recorded_at, id", (user["id"],)).fetchall()
+        insights = conn.execute("SELECT * FROM ai_insights WHERE user_id = %s ORDER BY created_at, id", (user["id"],)).fetchall()
+        recommendations = conn.execute("SELECT * FROM ai_recommendations WHERE user_id = %s ORDER BY created_at, id", (user["id"],)).fetchall()
+
+    account = decrypt_user(account)
+    account.pop("password_hash", None)
+    profile = decrypt_row(profile, PROFILE_ENCRYPTED_FIELDS, PROFILE_NUMBER_FIELDS, PROFILE_JSON_FIELDS)
+    profile_history = [
+        {**dict(row), "profile_snapshot": decrypt_snapshot(row["profile_snapshot"]), "change_snapshot": decrypt_snapshot(row["change_snapshot"])}
+        for row in profile_history
+    ]
+    metrics = [decrypt_row(row, METRIC_ENCRYPTED_FIELDS, ("weight_kg", "height_cm", "activity_sessions", "session_minutes", "bmi", "wellness_score"), ("score_components", "goal_progress_snapshot", "change_snapshot")) for row in metrics]
+    activities = [decrypt_row(row, ("activity_type", "intensity", "duration_minutes", "note", "metric_snapshot"), ("duration_minutes",), ("metric_snapshot",)) for row in activities]
+    habits = [decrypt_row(row, ("habit_type", "value", "unit", "note", "metric_snapshot"), ("value",), ("metric_snapshot",)) for row in habits]
+    goals = [decrypt_row(row, GOAL_ENCRYPTED_FIELDS, ("start_value", "target_value")) for row in goals]
+    goal_history = [
+        {**dict(row), "goal_snapshot": decrypt_snapshot(row["goal_snapshot"]), "change_snapshot": decrypt_snapshot(row["change_snapshot"])}
+        for row in goal_history
+    ]
+    if privacy:
+        privacy = dict(privacy)
+    return {
+        "user_id": str(user["id"]),
+        "exported_at": datetime.now(timezone.utc).isoformat(),
+        "account": account,
+        "connected_accounts": [dict(row) for row in oauth_accounts],
+        "session_history": [dict(row) for row in refresh_sessions],
+        "email_token_history": [dict(row) for row in auth_events],
+        "profile": profile,
+        "profile_history": profile_history,
+        "metrics": metrics,
+        "activity_logs": activities,
+        "habit_logs": habits,
+        "goals": {
+            "current": goals,
+            "milestones": [dict(row) for row in milestones],
+            "history": goal_history,
+        },
+        "milestones": [dict(row) for row in milestones],
+        "achievements": [dict(row) for row in user_achievements],
+        "user_achievements": [dict(row) for row in user_achievements],
+        "consent_records": [dict(row) for row in consents],
+        "privacy_settings": privacy,
+        "settings_history": [dict(row) for row in settings_history],
+        "goal_history": goal_history,
+        "ai_insights": [dict(row) for row in insights],
+        "ai_recommendations": [dict(row) for row in recommendations],
+    }
+
+
+# Put each exported database record on its own row and keep nested values as JSON cells
+def export_csv(data):
+    output = io.StringIO(newline="")
+    writer = csv.writer(output)
+    rows = [{"record_type": "export_metadata", "user_id": data.get("user_id"), "exported_at": data.get("exported_at")}]
+
+    def add_records(record_type, records):
+        if isinstance(records, list):
+            if not records:
+                rows.append({"record_type": record_type, "value": "[]"})
+            for record in records:
+                rows.append({**record, "record_type": record_type} if isinstance(record, dict) else {"record_type": record_type, "value": record})
+        elif isinstance(records, dict):
+            rows.append({**records, "record_type": record_type} if records else {"record_type": record_type, "value": "{}"})
+        else:
+            rows.append({"record_type": record_type, "value": records})
+
+    for section, value in data.items():
+        if section in ("user_id", "exported_at"):
+            continue
+        if section == "goals" and isinstance(value, dict):
+            for goal_section, records in value.items():
+                add_records(f"goals_{goal_section}", records)
+        else:
+            add_records(section, value)
+
+    columns = ["record_type"]
+    for row in rows:
+        for key in row:
+            if key not in columns:
+                columns.append(key)
+    writer.writerow(columns)
+    for row in rows:
+        cells = []
+        for column in columns:
+            if column not in row:
+                cells.append("")
+                continue
+            value = row[column]
+            if isinstance(value, (dict, list)) or value is None or isinstance(value, bool):
+                value = json.dumps(value, separators=(",", ":"), default=str)
+            cells.append(value)
+        writer.writerow(cells)
+    return output.getvalue()
+
+
+# Return the user's decrypted records as JSON or a complete flattened CSV
+@app.get("/api/export")
+def export_data(format: Literal["json", "csv"] = "json", authorization: str | None = Header(default=None)):
+    user = get_authenticated_user(authorization)
+    data = round_api_values(jsonable_encoder(get_export_data(user)))
+    if format == "csv":
+        return PlainTextResponse(
+            export_csv(data),
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="wellnessai-export.csv"'},
+        )
+    return JSONResponse(
+        jsonable_encoder(data),
+        headers={"Content-Disposition": 'attachment; filename="wellnessai-export.json"'},
+    )
+
+
+# Send both export formats to the signed-in user's email through configured SMTP
+@app.post("/api/export/email")
+def email_export(authorization: str | None = Header(default=None)):
+    user = get_authenticated_user(authorization)
+    if (SMTP_HOST or SMTP_FROM or SMTP_USERNAME or SMTP_PASSWORD) and not (SMTP_HOST and SMTP_FROM):
+        raise HTTPException(status_code=503, detail="SMTP_HOST and SMTP_FROM are both required in .env to send email.")
+    if not SMTP_HOST or not SMTP_FROM:
+        raise HTTPException(status_code=503, detail="Email delivery is not configured.")
+
+    data = round_api_values(jsonable_encoder(get_export_data(user)))
+    json_file = json.dumps(jsonable_encoder(data), indent=2, default=str).encode()
+    csv_file = export_csv(data).encode()
+    email = EmailMessage()
+    email["Subject"] = "Your WellnessAI data export"
+    email["From"] = SMTP_FROM
+    email["To"] = user["email"]
+    email.set_content("Your requested WellnessAI data export is attached in JSON and CSV formats.")
+    email.add_attachment(json_file, maintype="application", subtype="octet-stream", filename="wellnessai-export.json")
+    email.add_attachment(csv_file, maintype="text", subtype="csv", filename="wellnessai-export.csv")
+    try:
+        port = int(SMTP_PORT or 587)
+        if SMTP_HOST == "mailpit":
+            with smtplib.SMTP(SMTP_HOST, port) as server:
+                server.send_message(email)
+        elif port == 465:
+            with smtplib.SMTP_SSL(SMTP_HOST, port, context=ssl.create_default_context()) as server:
+                if SMTP_USERNAME:
+                    server.login(SMTP_USERNAME, SMTP_PASSWORD)
+                server.send_message(email)
+        else:
+            with smtplib.SMTP(SMTP_HOST, port) as server:
+                server.starttls(context=ssl.create_default_context())
+                if SMTP_USERNAME:
+                    server.login(SMTP_USERNAME, SMTP_PASSWORD)
+                server.send_message(email)
+    except ValueError as error:
+        raise HTTPException(status_code=503, detail="SMTP_PORT must be a number, usually 587.") from error
+    except (OSError, smtplib.SMTPException) as error:
+        raise HTTPException(status_code=502, detail="Email could not be sent. Check the SMTP settings in .env.") from error
+    return {"sent": True, "email": user["email"]}
+
+
+# Return anonymised data candidates so the form can update its AI payload locally
+@app.get("/api/ai-payload")
+def get_ai_payload_source(authorization: str | None = Header(default=None)):
+    user = get_authenticated_user(authorization)
+    with get_conn() as conn:
+        profile_row = conn.execute("SELECT * FROM health_profiles WHERE user_id = %s", (user["id"],)).fetchone()
+        metric_rows = conn.execute("SELECT * FROM health_metrics WHERE user_id = %s ORDER BY recorded_at, created_at, id", (user["id"],)).fetchall()
+        activity_rows = conn.execute("SELECT * FROM activity_logs WHERE user_id = %s ORDER BY performed_at, created_at, id", (user["id"],)).fetchall()
+        habit_rows = conn.execute("SELECT * FROM habit_logs WHERE user_id = %s ORDER BY logged_at, created_at, id", (user["id"],)).fetchall()
+        goal_rows = conn.execute("SELECT * FROM goals WHERE user_id = %s ORDER BY created_at, id", (user["id"],)).fetchall()
+        milestone_rows = conn.execute(
+            "SELECT milestones.id, milestones.goal_id, milestones.label, milestones.threshold, milestones.achieved_at FROM goal_milestones milestones JOIN goals ON goals.id = milestones.goal_id WHERE goals.user_id = %s ORDER BY milestones.achieved_at NULLS LAST, milestones.id",
+            (user["id"],),
+        ).fetchall()
+        goal_history_rows = conn.execute("SELECT * FROM goal_history WHERE user_id = %s ORDER BY recorded_at, id", (user["id"],)).fetchall()
+
+    profile = decrypt_row(profile_row, PROFILE_ENCRYPTED_FIELDS, PROFILE_NUMBER_FIELDS, PROFILE_JSON_FIELDS) or {}
+    metrics = [decrypt_row(row, METRIC_ENCRYPTED_FIELDS, ("weight_kg", "height_cm", "activity_sessions", "session_minutes", "bmi", "wellness_score"), ("score_components", "goal_progress_snapshot", "change_snapshot")) for row in metric_rows]
+    activities = [decrypt_row(row, ("activity_type", "intensity", "duration_minutes", "note", "metric_snapshot"), ("duration_minutes",), ("metric_snapshot",)) for row in activity_rows]
+    habits = [decrypt_row(row, ("habit_type", "value", "unit", "note", "metric_snapshot"), ("value",), ("metric_snapshot",)) for row in habit_rows]
+    goals = [decrypt_row(row, GOAL_ENCRYPTED_FIELDS, ("start_value", "target_value")) for row in goal_rows]
+    goal_history = [
+        {**dict(row), "goal_snapshot": decrypt_snapshot(row["goal_snapshot"]), "change_snapshot": decrypt_snapshot(row["change_snapshot"])}
+        for row in goal_history_rows
+    ]
+    current_metric = metrics[-1] if metrics else {}
+    notes = []
+    for source, records, timestamp in (
+        ("metric", metrics, "recorded_at"),
+        ("activity", activities, "performed_at"),
+        ("habit", habits, "logged_at"),
+    ):
+        notes.extend(
+            {"source": source, "recorded_at": record.get(timestamp), "text": record["note"]}
+            for record in records if record.get("note")
+        )
+
+    for record in metrics + activities + habits:
+        record.pop("user_id", None)
+        record.pop("note", None)
+    for record in goals + goal_history:
+        record.pop("user_id", None)
+
+    fitness_fields = (
+        "exercise_types", "avg_session_length", "fitness_level", "preferred_environment", "preferred_time_of_day",
+        "endurance_run_minutes", "endurance_walk_minutes", "strength_pushups", "strength_squats",
+    )
+    habit_target_fields = (
+        "avg_sleep_hours", "stress_baseline", "water_goal_glasses", "calm_minutes", "meditation_minutes",
+        "outdoor_minutes", "walking_minutes", "meals_per_day",
+    )
+    return {
+        "height_cm": profile.get("height_cm"),
+        "weight_kg": profile.get("weight_kg"),
+        "occupation_type": profile.get("occupation_type"),
+        "activity_level": profile.get("activity_level"),
+        "weekly_activity_frequency": profile.get("weekly_activity_sessions"),
+        "fitness_assessment": {field: profile.get(field) for field in fitness_fields},
+        "dietary_preferences": profile.get("dietary_preferences") or [],
+        "dietary_restrictions": profile.get("dietary_restrictions") or [],
+        "health_limitations": profile.get("health_limitations") or [],
+        "habit_targets": {field: profile.get(field) for field in habit_target_fields},
+        "goals": goals,
+        "metric_history": metrics,
+        "activity_history": activities,
+        "habit_history": habits,
+        "wellness_analytics": {
+            "current": {
+                "bmi": current_metric.get("bmi"),
+                "bmi_class": current_metric.get("bmi_class"),
+                "wellness_score": current_metric.get("wellness_score"),
+                "score_components": current_metric.get("score_components"),
+            },
+            "history": [
+                {"recorded_at": metric.get("recorded_at"), "bmi": metric.get("bmi"), "bmi_class": metric.get("bmi_class"), "wellness_score": metric.get("wellness_score"), "score_components": metric.get("score_components")}
+                for metric in metrics
+            ],
+        },
+        "notes": notes,
+    }
+
+
 # Return only the signed-in user's settings, consent history, and shared field catalog
 @app.get("/api/settings")
 def get_settings(authorization: str | None = Header(default=None)):
@@ -801,6 +1079,14 @@ def get_settings(authorization: str | None = Header(default=None)):
             "SELECT consent_type, granted, policy_version, granted_at, revoked_at FROM consent_records WHERE user_id = %s ORDER BY granted_at, id",
             (user["id"],),
         ).fetchall()
+    catalog_fields = {item["field_name"] for item in catalog}
+    allowed_fields = set(settings["ai_allowed_fields"] or []) & catalog_fields
+    allowed_fields.difference_update(AI_BLOCKED_FIELDS)
+    for old_name, new_names in AI_FIELD_ALIASES.items():
+        if old_name in settings["ai_allowed_fields"]:
+            allowed_fields.update(new_names)
+    if not settings["allow_notes_in_ai"]:
+        allowed_fields.discard("notes")
     return {
         "email": account["email"],
         "display_name": account["display_name"],
@@ -811,7 +1097,7 @@ def get_settings(authorization: str | None = Header(default=None)):
         "allow_public_profile": settings["allow_public_profile"],
         "email_notifications": settings["email_notifications"],
         "allow_notes_in_ai": settings["allow_notes_in_ai"],
-        "ai_allowed_fields": settings["ai_allowed_fields"],
+        "ai_allowed_fields": sorted(allowed_fields),
         "ai_field_catalog": [dict(item) for item in catalog],
         "consent_records": [dict(item) for item in consents],
     }
@@ -824,6 +1110,8 @@ def update_settings(data: SettingsInput, authorization: str | None = Header(defa
     if not data.display_name.strip():
         raise HTTPException(status_code=422, detail="Enter a display name.")
     fields = set(data.ai_allowed_fields)
+    if fields & AI_BLOCKED_FIELDS:
+        raise HTTPException(status_code=422, detail="Age and gender cannot be shared with AI.")
     with get_conn() as conn:
         catalog = conn.execute("SELECT field_name, is_pii FROM ai_field_catalog").fetchall()
         catalog_by_name = {item["field_name"]: item["is_pii"] for item in catalog}
@@ -1887,7 +2175,7 @@ def update_profile(data: ProfileUpdateInput, authorization: str | None = Header(
                 )
             conn.execute(
                 "INSERT INTO privacy_settings (user_id, allow_ai_processing, ai_allowed_fields) VALUES (%s, %s, %s) ON CONFLICT (user_id) DO UPDATE SET allow_ai_processing = EXCLUDED.allow_ai_processing, updated_at = now()",
-                (user["id"], data.consents.ai_processing, ["age", "gender", "height_cm", "weight_kg", "activity_level", "goals", "preferences", "restrictions", "fitness_profile"]),
+                (user["id"], data.consents.ai_processing, ["height_cm", "weight_kg", "activity_level", "fitness_assessment", "dietary_preferences", "dietary_restrictions", "health_limitations", "goals"]),
             )
         if data.profile:
             profile = data.profile.model_dump()

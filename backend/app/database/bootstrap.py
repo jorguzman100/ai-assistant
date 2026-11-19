@@ -146,6 +146,30 @@ CREATE TABLE IF NOT EXISTS ai_field_catalog (
     added_at timestamptz NOT NULL DEFAULT now()
 );
 
+-- Keep the AI field choices available in settings and validate them from one catalog
+INSERT INTO ai_field_catalog (field_name, description, is_pii) VALUES
+    ('age', 'Age in years; never shared with AI', true),
+    ('gender', 'Self-reported gender; never shared with AI', true),
+    ('height_cm', 'Current height in centimeters', false),
+    ('weight_kg', 'Current weight in kilograms', false),
+    ('occupation_type', 'Occupation activity type', false),
+    ('activity_level', 'Self-reported activity level', false),
+    ('weekly_activity_frequency', 'Current weekly activity frequency from zero to seven days', false),
+    ('fitness_assessment', 'Exercise types, session duration, fitness level, environment, time, endurance, and strength', false),
+    ('dietary_preferences', 'Dietary preferences', false),
+    ('dietary_restrictions', 'Dietary restrictions', false),
+    ('health_limitations', 'Health limitations that recommendations must respect', false),
+    ('habit_targets', 'Sleep, stress, water, calm, meditation, outdoor, walking, and meal targets', false),
+    ('goals', 'Stated fitness goals, targets, progress, and milestones', false),
+    ('metric_history', 'Timestamped historical health metrics in standard units', false),
+    ('activity_history', 'Timestamped activity types, intensity, and duration', false),
+    ('habit_history', 'Timestamped sleep, water, meditation, outdoor, walking, and calm logs', false),
+    ('wellness_analytics', 'BMI classification, wellness scores, components, and goal proximity', false),
+    ('notes', 'Free-text notes from health metrics, activities, and habits; opt-in only', true)
+ON CONFLICT (field_name) DO UPDATE SET description = EXCLUDED.description, is_pii = EXCLUDED.is_pii;
+
+DELETE FROM ai_field_catalog WHERE field_name IN ('preferences', 'restrictions', 'fitness_profile');
+
 CREATE TABLE IF NOT EXISTS privacy_settings (
     user_id uuid PRIMARY KEY REFERENCES users(id),
     allow_ai_processing boolean NOT NULL DEFAULT true,
