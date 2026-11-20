@@ -1,6 +1,26 @@
 # Create the schema and seed data together in one startup transaction
+import re
+
+from psycopg.types.json import Jsonb
+
 from app.database.db import get_conn
 from app.config import AUTH_SECRET, DATA_ENCRYPTION_KEY
+
+
+# Keep achievement descriptions in the database while user awards come from live records
+ACHIEVEMENT_DEFINITIONS = [
+    ("wellness_70", "Wellness 70", "Reach wellness score 70", "🌟", "general", 70),
+    ("healthy_bmi", "Healthy BMI", "Enter the healthy BMI range", "⚖️", "bmi", 25),
+    ("active_5", "Active 5", "5 activity days in one week", "🏃", "activity", 5),
+    ("first_goal", "First Goal", "Reach your first goal milestone", "🎯", "goals", 1),
+    ("hydrated", "Hydration Hero", "Log 8+ glasses for 3 days", "💧", "lifestyle", 3),
+    ("streak_3", "3-Day Streak", "Log something 3 days in a row", "🔥", "general", 3),
+    ("streak_7", "7-Day Streak", "Log something 7 days in a row", "⚡", "general", 7),
+    ("run_25", "Runner 25", "Run 25 minutes continuously", "🏃‍♀️", "activity", 25),
+    ("zen_10", "Zen 10", "Log 10 meditation sessions", "🧘", "lifestyle", 10),
+    ("sleep_well", "Sleep Well", "Log 8+ hours for 5 days", "😴", "lifestyle", 5),
+    ("consistent_2w", "Consistent", "2 weeks of regular logging", "📅", "general", 14),
+]
 
 
 # Keep the raw SQL aligned with the prototype schema
@@ -165,7 +185,7 @@ INSERT INTO ai_field_catalog (field_name, description, is_pii) VALUES
     ('activity_history', 'Timestamped activity types, intensity, and duration', false),
     ('habit_history', 'Timestamped sleep, water, meditation, outdoor, walking, and calm logs', false),
     ('wellness_analytics', 'BMI classification, wellness scores, components, and goal proximity', false),
-    ('notes', 'Free-text notes from health metrics, activities, and habits; opt-in only', true)
+    ('notes', 'Free-text notes; never shared with AI', true)
 ON CONFLICT (field_name) DO UPDATE SET description = EXCLUDED.description, is_pii = EXCLUDED.is_pii;
 
 DELETE FROM ai_field_catalog WHERE field_name IN ('preferences', 'restrictions', 'fitness_profile');
@@ -440,10 +460,53 @@ UPDATE goals SET metric = 'activity_sessions' WHERE metric = 'activity_days';
     """
 
 
-# Create the schema first, then seed the demo account through live handlers
+# Remove old AI links and note payloads without changing database columns
+def clean_ai_value(value, remove_notes=False, remove_links=False):
+    if isinstance(value, dict):
+        return {
+            key: clean_ai_value(item, remove_notes, remove_links)
+            for key, item in value.items()
+            if key not in {"reference_label", "reference_url"}
+            and key != "raw_response"
+            and not (remove_notes and key.lower() in {"note", "notes"})
+        }
+    if isinstance(value, list):
+        return [clean_ai_value(item, remove_notes, remove_links) for item in value]
+    if isinstance(value, str) and remove_links:
+        value = re.sub(r"\[([^\]]+)\]\(https?://[^)]+\)", r"\1", value, flags=re.IGNORECASE)
+        return re.sub(r"(?:https?://|www\.)\S+", "", value, flags=re.IGNORECASE).strip()
+    return value
+
+
+# Create the schema first, clean old AI rows, then seed the demo account
 def bootstrap():
     with get_conn() as conn:
         conn.execute(SCHEMA_SQL)
+        for achievement in ACHIEVEMENT_DEFINITIONS:
+            conn.execute(
+                "INSERT INTO achievements (code, title, description, icon, topic, threshold) VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (code) DO UPDATE SET title = EXCLUDED.title, description = EXCLUDED.description, icon = EXCLUDED.icon, topic = EXCLUDED.topic, threshold = EXCLUDED.threshold",
+                achievement,
+            )
+        conn.execute("UPDATE ai_field_catalog SET description = 'Free-text notes; never shared with AI', is_pii = true WHERE field_name = 'notes'")
+        conn.execute("UPDATE privacy_settings SET allow_notes_in_ai = false, ai_allowed_fields = array_remove(ai_allowed_fields, 'notes') WHERE allow_notes_in_ai OR 'notes' = ANY(ai_allowed_fields)")
+        for row in conn.execute("SELECT id, request_payload, response_payload, observation, recommendation, impact FROM ai_insights").fetchall():
+            request_payload = clean_ai_value(row["request_payload"], remove_notes=True)
+            response_payload = clean_ai_value(row["response_payload"], remove_notes=True, remove_links=True)
+            observation = clean_ai_value(row["observation"], remove_links=True)
+            recommendation = clean_ai_value(row["recommendation"], remove_links=True)
+            impact = clean_ai_value(row["impact"], remove_links=True)
+            if (request_payload, response_payload, observation, recommendation, impact) != (
+                row["request_payload"], row["response_payload"], row["observation"], row["recommendation"], row["impact"]
+            ):
+                conn.execute(
+                    "UPDATE ai_insights SET request_payload = %s, response_payload = %s, observation = %s, recommendation = %s, impact = %s WHERE id = %s",
+                    (Jsonb(request_payload), Jsonb(response_payload), observation, recommendation, impact, row["id"]),
+                )
+        for row in conn.execute("SELECT id, title, body FROM ai_recommendations").fetchall():
+            title = clean_ai_value(row["title"], remove_links=True)
+            body = clean_ai_value(row["body"], remove_links=True)
+            if title != row["title"] or body != row["body"]:
+                conn.execute("UPDATE ai_recommendations SET title = %s, body = %s WHERE id = %s", (title, body, row["id"]))
         conn.execute(
             "UPDATE users SET totp_secret_enc = pgp_sym_encrypt(pgp_sym_decrypt(totp_secret_enc, %s), %s), totp_encryption_version = 2 WHERE totp_secret_enc IS NOT NULL AND totp_encryption_version = 1",
             (AUTH_SECRET, DATA_ENCRYPTION_KEY),

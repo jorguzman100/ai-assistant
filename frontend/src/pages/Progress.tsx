@@ -12,6 +12,12 @@ function weightValue(value, unit) { return unit === 'imperial' ? Number(value) *
 function weightUnit(unit) { return unit === 'imperial' ? 'lbs' : 'kg' }
 function number(value, digits = 1) { return Number(Number(value || 0).toFixed(digits)) }
 function chartLibrary() { return Function('return window.Chart')() }
+function habitGoalTarget(data, metric) {
+  const profileFields = { sleep_hours: 'avg_sleep_hours', water_glasses: 'water_goal_glasses', meditation_minutes: 'meditation_minutes', outdoor_minutes: 'outdoor_minutes' }
+  const defaults = { sleep_hours: 8, water_glasses: 8, meditation_minutes: 15, outdoor_minutes: 30 }
+  const goal = (data?.goals || []).find((item) => item.status === 'active' && item.topic === 'habits' && (item.component_key || item.metric) === metric)
+  return Number(goal?.target_value ?? data?.profile?.[profileFields[metric]] ?? defaults[metric])
+}
 
 // Render grouped goal progress with the existing Dashboard calculation values
 function GoalProgressGroup({ goal, unit }) {
@@ -20,8 +26,8 @@ function GoalProgressGroup({ goal, unit }) {
   const summary = goal.parts.map((part) => part.metric === 'weight_kg' ? `${number(weightValue(part.start, unit))} → ${number(weightValue(part.target, unit))} ${weightUnit(unit)}` : `${Number(part.start).toFixed(1)} → ${Number(part.target).toFixed(1)}`).join(' · ')
   return <div className="goal-progress-item" data-topic={goal.key}>
     <div className="goal-progress-header"><span className="goal-progress-label">{label}</span><span className="goal-progress-pct" style={{ color }}>{goal.progress}%</span></div>
-    <div className="goal-segmented-bar">{[0, 1, 2, 3].map((segment) => <div className="goal-segment" key={segment}><div className="goal-segment-fill" style={{ width: `${Math.max(0, Math.min(100, (goal.progress - segment * 25) / 25 * 100))}%`, background: color }} /></div>)}</div>
-    <div className="goal-progress-meta"><span>{summary}</span><span>{Math.min(4, Math.floor(goal.progress / 25))}/4</span></div>
+    <div className="goal-segmented-bar">{goal.segments.map((segment, index) => <div className="goal-segment" key={index}><div className="goal-segment-fill" style={{ width: `${segment}%`, background: color }} /></div>)}</div>
+    <div className="goal-progress-meta"><span>{summary}</span><span>Milestones {goal.milestones_reached}/{goal.milestones_total}</span></div>
     {goal.parts.length > 1 && <div className="flex gap-8 mt-8 wrap">{goal.parts.map((part) => <span className="badge badge-muted" key={part.metric}>{goalPartLabels[part.metric]} <strong>{Number(part.current).toFixed(part.metric.includes('minutes') ? 0 : 1)}{part.metric.includes('minutes') ? ' min' : part.metric === 'sleep_hours' ? ' h' : ''}</strong></span>)}</div>}
   </div>
 }
@@ -50,9 +56,9 @@ function Progress({ dataVersion }) {
     try {
       const result = await api('/api/ai/refresh', { method: 'POST', timeout: 65000 })
       setData((current) => current ? { ...current, insights: result.insights || [], recommendations: result.recommendations || [] } : current)
-      setToast(result.available ? 'AI insights refreshed' : 'AI is temporarily unavailable. Showing cached insights.')
+      setToast(result.reused ? 'Showing saved insights for unchanged data' : result.available ? 'AI insights refreshed' : 'AI is temporarily unavailable. Showing cached insights.')
     } catch (requestError) {
-      setToast(requestError.status === 403 ? requestError.message : 'AI is temporarily unavailable. Showing cached insights.')
+      setToast(requestError.status === 403 || requestError.status === 429 ? requestError.message : 'AI is temporarily unavailable. Showing cached insights.')
     } finally {
       setAiLoading(false)
       window.setTimeout(() => setToast(''), 4000)
@@ -120,7 +126,7 @@ function Progress({ dataVersion }) {
   const previousStats = periodStats(previousActivities, previousHabits)
   const activityDays = (items) => new Set(items.map((item) => asDate(item.performed_at).toISOString().slice(0, 10))).size
   const habitScore = (items) => {
-    const targets = { sleep_hours: 8, water_glasses: 8, meditation_minutes: 15, outdoor_minutes: 60 }
+    const targets = Object.fromEntries(['sleep_hours', 'water_glasses', 'meditation_minutes', 'outdoor_minutes'].map((key) => [key, habitGoalTarget(data, key)]))
     const recognized = items.filter((item) => targets[item.habit_type])
     return recognized.length ? Math.round(recognized.reduce((sum, item) => sum + Math.min(100, Number(item.value) / targets[item.habit_type] * 100), 0) / recognized.length) : 0
   }
@@ -150,22 +156,8 @@ function Progress({ dataVersion }) {
   const wellnessStatus = latestScore == null ? null : Number(latestScore) > wellnessTarget ? { label: 'ahead', className: 'is-up' } : Number(latestScore) < wellnessTarget ? { label: 'behind', className: 'is-down' } : { label: 'on track', className: 'is-neutral' }
   const latestBmi = [...filteredMetrics].reverse().find((item) => item.bmi != null)?.bmi
   const bmiStatus = latestBmi == null ? null : Number(latestBmi) >= 18.5 && Number(latestBmi) < 25 ? { label: 'on track', className: 'is-neutral' } : { label: 'behind', className: 'is-down' }
-  const milestoneStatus = (keys) => {
-    const groups = keys.map((key) => goalProgress.find((goal) => goal.key === key))
-    if (groups.some((group) => !group)) return null
-    const milestones = groups.map((group) => Math.min(4, Math.floor(Number(group.progress) / 25)))
-    const average = milestones.reduce((sum, count) => sum + count, 0) / milestones.length
-    if (average < 2) return { label: 'behind', className: 'is-down' }
-    if (average < 4) return { label: 'on track', className: 'is-neutral' }
-    const allTargetsExceeded = groups.every((group) => group.parts.length && group.parts.every((part) => {
-      const goal = goals.find((item) => (item.component_key || item.metric) === part.metric)
-      if (!goal || part.current == null || part.target == null) return false
-      return goal.direction === 'decrease' ? Number(part.current) < Number(part.target) : Number(part.current) > Number(part.target)
-    }))
-    return allTargetsExceeded ? { label: 'ahead', className: 'is-up' } : { label: 'on track', className: 'is-neutral' }
-  }
-  const activityStatus = milestoneStatus(['muscle_gain', 'endurance', 'activity_level'])
-  const lifestyleStatus = milestoneStatus(['habits'])
+  const activityStatus = data?.goal_milestone_statuses?.activity
+  const lifestyleStatus = data?.goal_milestone_statuses?.lifestyle
   const statusCapsule = (status) => status && <span className={`ci-capsule ${status.className}`}>{status.label === 'behind' ? '↘' : status.label === 'ahead' ? '↗' : '→'} {status.label}</span>
 
   const heatmapDays = useMemo(() => {
@@ -196,11 +188,11 @@ function Progress({ dataVersion }) {
     })
     return weeks.map((week, index) => ({ ...week, monthStart: index === 0 || week.start.getMonth() !== weeks[index - 1].start.getMonth() }))
   }, [heatmapDays])
-  const radar = useMemo(() => ['sleep_hours', 'water_glasses', 'meditation_minutes', 'outdoor_minutes'].map((key, index) => {
+  const radar = useMemo(() => ['sleep_hours', 'water_glasses', 'meditation_minutes', 'outdoor_minutes'].map((key) => {
     const values = selectedRangeHabits.filter((item) => item.habit_type === key).map((item) => Number(item.value))
-    const goal = [8, 8, 15, 60][index]
-    return values.length ? Math.min(100, values.reduce((sum, value) => sum + value, 0) / values.length / goal * 100) : null
-  }).concat([selectedRangeActivities.length ? Math.min(100, selectedRangeActivityDays / selectedRange.days * 100) : null]), [selectedRangeHabits, selectedRangeActivities, selectedRangeActivityDays, selectedRange])
+    const goal = habitGoalTarget(data, key)
+    return values.length && goal > 0 ? Math.min(100, values.reduce((sum, value) => sum + value, 0) / values.length / goal * 100) : null
+  }).concat([selectedRangeActivities.length ? Math.min(100, selectedRangeActivityDays / selectedRange.days * 100) : null]), [data, goals, selectedRangeHabits, selectedRangeActivities, selectedRangeActivityDays, selectedRange])
 
   function insightFor(topic) {
     const insightTopic = topic.goal === 'habits' ? 'lifestyle' : topic.key
@@ -208,7 +200,7 @@ function Progress({ dataVersion }) {
     const recommendation = recommendations.find((item) => item.goal_category === topic.goal) || recommendations.find((item) => item.topic === insightTopic)
     if (aiLoading) return <div className="ai-summary-skeleton" aria-label="Generating AI insights"><div className="ai-skeleton-line" /><div className="ai-skeleton-line medium" /></div>
     if (recommendation) {
-      const hasDetails = Boolean(recommendation.observation || recommendation.impact || recommendation.reference_label || recommendation.reference_url)
+      const hasDetails = Boolean(recommendation.observation || recommendation.impact)
       const expanded = expandedAiId === recommendation.id
       const goalClass = topic.goal === 'activity_level' ? 'activity' : topic.goal
       return <div className={`ai-rec${expanded ? ' expanded' : ''}`}>
@@ -224,7 +216,6 @@ function Progress({ dataVersion }) {
           {hasDetails && <div className="ai-rec-details" id={`progress-ai-rec-details-${recommendation.id}`} aria-hidden={!expanded}>
             {recommendation.observation && <p><strong>Finding:</strong> {recommendation.observation}</p>}
             {recommendation.impact && <p><strong>Impact:</strong> {recommendation.impact}</p>}
-            {recommendation.reference_label && recommendation.reference_url && <p><strong>Useful reference:</strong> <a href={recommendation.reference_url} target="_blank" rel="noopener noreferrer" onClick={(event) => event.stopPropagation()}>{recommendation.reference_label}</a></p>}
           </div>}
         </div>
       </div>

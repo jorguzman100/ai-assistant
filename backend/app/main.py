@@ -30,7 +30,7 @@ from pydantic import BaseModel, Field
 from starlette.responses import JSONResponse, PlainTextResponse, RedirectResponse, Response
 
 from app.database.bootstrap import bootstrap
-from app.config import APP_ENV, AUTH_SECRET, DATA_ENCRYPTION_KEY, EMAIL_PREVIEW, FRONTEND_URL, BACKEND_URL, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET, SMTP_FROM, SMTP_HOST, SMTP_PASSWORD, SMTP_PORT, SMTP_USERNAME
+from app.config import APP_ENV, AUTH_SECRET, DATA_ENCRYPTION_KEY, EMAIL_PREVIEW, FRONTEND_URL, BACKEND_URL, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET, SMTP_FROM, SMTP_HOST, SMTP_PASSWORD, SMTP_PORT, SMTP_USERNAME, AI_REFRESH_LIMIT_COUNT, AI_REFRESH_WINDOW_SECONDS
 from app.database.db import decrypt_value, encrypt_value, get_conn
 
 password_hasher = PasswordHasher()
@@ -38,6 +38,7 @@ access_seconds = 15 * 60
 refresh_days = 7
 verification_hours = 24
 reset_minutes = 30
+ai_refresh_attempts = {}
 
 PROFILE_ENCRYPTED_FIELDS = ("age", "gender", "initial_age", "initial_gender", "initial_height_cm", "initial_weight_kg", "initial_activity_level", "initial_weekly_activity_sessions", "initial_endurance_run_minutes", "initial_endurance_walk_minutes", "initial_strength_pushups", "initial_strength_squats", "height_cm", "weight_kg", "target_weight_kg", "occupation_type", "activity_level", "weekly_activity_sessions", "avg_session_length", "fitness_level", "endurance_run_minutes", "endurance_walk_minutes", "strength_pushups", "strength_squats", "preferred_environment", "preferred_time_of_day", "exercise_types", "avg_sleep_hours", "stress_baseline", "water_goal_glasses", "calm_minutes", "meditation_minutes", "outdoor_minutes", "walking_minutes", "dietary_preferences", "dietary_restrictions", "health_limitations", "meals_per_day", "extra")
 PROFILE_NUMBER_FIELDS = set(PROFILE_ENCRYPTED_FIELDS) - {"gender", "initial_gender", "initial_activity_level", "occupation_type", "activity_level", "avg_session_length", "fitness_level", "preferred_environment", "preferred_time_of_day", "exercise_types", "dietary_preferences", "dietary_restrictions", "health_limitations", "extra"}
@@ -49,7 +50,27 @@ AI_FIELD_ALIASES = {
     "restrictions": ("dietary_restrictions", "health_limitations"),
     "fitness_profile": ("fitness_assessment",),
 }
-AI_BLOCKED_FIELDS = {"age", "gender"}
+AI_BLOCKED_FIELDS = {"age", "gender", "notes"}
+
+
+# Limit one user's AI refresh attempts within the configured time window
+def check_ai_refresh_limit(user_id):
+    now = time.monotonic()
+    limit = max(1, AI_REFRESH_LIMIT_COUNT)
+    window_seconds = max(1, AI_REFRESH_WINDOW_SECONDS)
+    recent_attempts = [
+        attempted_at for attempted_at in ai_refresh_attempts.get(user_id, [])
+        if now - attempted_at < window_seconds
+    ]
+    if len(recent_attempts) >= limit:
+        retry_seconds = max(1, int(window_seconds - (now - recent_attempts[0])) + 1)
+        ai_refresh_attempts[user_id] = recent_attempts
+        raise HTTPException(
+            status_code=429,
+            detail=f"AI refresh is limited to {limit} requests per {window_seconds} seconds. Try again in {retry_seconds} seconds.",
+        )
+    recent_attempts.append(now)
+    ai_refresh_attempts[user_id] = recent_attempts
 
 
 # Decrypt encrypted row fields and restore the Python types expected by calculations
@@ -96,8 +117,8 @@ def valid_email(value):
 async def lifespan(app):
     bootstrap()
     print("\033[96mWellnessAI services\033[0m", flush=True)
-    print(f"\033[92mFrontend  {FRONTEND_URL or 'http://localhost:5173'}\033[0m", flush=True)
-    print(f"\033[94mBackend   {BACKEND_URL or 'http://localhost:8000'}\033[0m", flush=True)
+    print(f"\033[92mFrontend  {FRONTEND_URL or 'https://localhost:5173'}\033[0m", flush=True)
+    print(f"\033[94mBackend   {BACKEND_URL or 'https://localhost:8000'}\033[0m", flush=True)
     print("\033[95mMailpit   http://localhost:8025\033[0m", flush=True)
     print("\033[90mPostgreSQL localhost:5432\033[0m", flush=True)
     yield
@@ -233,7 +254,7 @@ class SettingsInput(BaseModel):
     allow_ai_processing: bool
     allow_public_profile: bool
     email_notifications: bool
-    allow_notes_in_ai: bool
+    allow_notes_in_ai: bool = False
     ai_allowed_fields: list[str]
 
 
@@ -671,7 +692,7 @@ def start_oauth(provider: str):
         parameters = {"client_id": client_id, "redirect_uri": callback_url, "scope": "read:user user:email", "state": state, "code_challenge": challenge, "code_challenge_method": "S256"}
 
     response = RedirectResponse(f"{authorize_url}?{urllib.parse.urlencode(parameters)}")
-    response.set_cookie("oauth_flow", sign_oauth_state({"provider": provider, "state": state, "verifier": verifier, "nonce": nonce, "expires": int(time.time()) + 300}), httponly=True, secure=APP_ENV == "production", samesite="lax", max_age=300, path="/api/auth/oauth")
+    response.set_cookie("oauth_flow", sign_oauth_state({"provider": provider, "state": state, "verifier": verifier, "nonce": nonce, "expires": int(time.time()) + 300}), httponly=True, secure=BACKEND_URL.startswith("https://"), samesite="lax", max_age=300, path="/api/auth/oauth")
     return response
 
 
@@ -795,6 +816,22 @@ def decrypt_snapshot(value):
     return json.loads(decrypt_value(value)) if value is not None else None
 
 
+# Remove legacy AI reference links from values returned in user exports
+def strip_ai_references(value):
+    if isinstance(value, dict):
+        return {
+            key: strip_ai_references(item)
+            for key, item in value.items()
+            if key not in {"reference_label", "reference_url"}
+        }
+    if isinstance(value, list):
+        return [strip_ai_references(item) for item in value]
+    if isinstance(value, str):
+        value = re.sub(r"\[([^\]]+)\]\(https?://[^)]+\)", r"\1", value, flags=re.IGNORECASE)
+        return re.sub(r"(?:https?://|www\.)\S+", "", value, flags=re.IGNORECASE).strip()
+    return value
+
+
 # Read every account-owned record while leaving authentication secrets out of the export
 def get_export_data(user):
     with get_conn() as conn:
@@ -837,6 +874,8 @@ def get_export_data(user):
     activities = [decrypt_row(row, ("activity_type", "intensity", "duration_minutes", "note", "metric_snapshot"), ("duration_minutes",), ("metric_snapshot",)) for row in activities]
     habits = [decrypt_row(row, ("habit_type", "value", "unit", "note", "metric_snapshot"), ("value",), ("metric_snapshot",)) for row in habits]
     goals = [decrypt_row(row, GOAL_ENCRYPTED_FIELDS, ("start_value", "target_value")) for row in goals]
+    insights = [strip_ai_references(dict(row)) for row in insights]
+    recommendations = [strip_ai_references(dict(row)) for row in recommendations]
     goal_history = [
         {**dict(row), "goal_snapshot": decrypt_snapshot(row["goal_snapshot"]), "change_snapshot": decrypt_snapshot(row["change_snapshot"])}
         for row in goal_history
@@ -990,7 +1029,7 @@ def get_ai_payload(authorization: str | None = Header(default=None)):
 @app.post("/api/ai/refresh")
 def refresh_ai(authorization: str | None = Header(default=None)):
     user = get_authenticated_user(authorization)
-    from app.ai import build_ai_payload, generate_ai_response, load_latest_ai_metadata, load_latest_ai_results, save_ai_raw_fallback, save_ai_response
+    from app.ai import build_ai_payload, generate_ai_response, get_ai_restrictions, load_cached_ai_results, load_latest_ai_metadata, load_latest_ai_results, save_ai_response
 
     with get_conn() as conn:
         privacy = conn.execute(
@@ -1000,16 +1039,32 @@ def refresh_ai(authorization: str | None = Header(default=None)):
     if not privacy or not privacy["allow_ai_processing"]:
         raise HTTPException(status_code=403, detail="Enable AI recommendations in Privacy & Settings first.")
 
+    check_ai_refresh_limit(user["id"])
     payload = build_ai_payload(user["id"])
-    result, metadata, error = generate_ai_response(payload)
+    with get_conn() as conn:
+        cached = load_cached_ai_results(conn, user["id"], payload)
+    if cached:
+        insights, recommendations, cached_metadata = cached
+        return {
+            "available": True,
+            "cached": True,
+            "reused": True,
+            "error": None,
+            "insights": [dict(row) for row in insights],
+            "recommendations": [dict(row) for row in recommendations],
+            "metadata": cached_metadata,
+        }
+
+    restrictions = get_ai_restrictions(user["id"])
+    result, metadata, error = generate_ai_response(payload, restrictions)
     if result is None:
-        if metadata and metadata.get("raw_fallback") is not None:
-            save_ai_raw_fallback(user["id"], payload, metadata["raw_fallback"], metadata["provider"], metadata["model"])
         with get_conn() as conn:
             insights, recommendations = load_latest_ai_results(conn, user["id"])
             cached_metadata = load_latest_ai_metadata(conn, user["id"])
         return {
             "available": False,
+            "cached": bool(insights),
+            "reused": False,
             "error": error,
             "insights": [dict(row) for row in insights],
             "recommendations": [dict(row) for row in recommendations],
@@ -1021,6 +1076,8 @@ def refresh_ai(authorization: str | None = Header(default=None)):
         insights, recommendations = load_latest_ai_results(conn, user["id"])
     return {
         "available": True,
+        "cached": False,
+        "reused": False,
         "error": None,
         "insights": [dict(row) for row in insights],
         "recommendations": [dict(row) for row in recommendations],
@@ -1054,8 +1111,6 @@ def get_settings(authorization: str | None = Header(default=None)):
     for old_name, new_names in AI_FIELD_ALIASES.items():
         if old_name in settings["ai_allowed_fields"]:
             allowed_fields.update(new_names)
-    if not settings["allow_notes_in_ai"]:
-        allowed_fields.discard("notes")
     return {
         "email": account["email"],
         "display_name": account["display_name"],
@@ -1065,7 +1120,7 @@ def get_settings(authorization: str | None = Header(default=None)):
         "allow_ai_processing": settings["allow_ai_processing"],
         "allow_public_profile": settings["allow_public_profile"],
         "email_notifications": settings["email_notifications"],
-        "allow_notes_in_ai": settings["allow_notes_in_ai"],
+        "allow_notes_in_ai": False,
         "ai_allowed_fields": sorted(allowed_fields),
         "ai_field_catalog": [dict(item) for item in catalog],
         "consent_records": [dict(item) for item in consents],
@@ -1080,16 +1135,13 @@ def update_settings(data: SettingsInput, authorization: str | None = Header(defa
         raise HTTPException(status_code=422, detail="Enter a display name.")
     fields = set(data.ai_allowed_fields)
     if fields & AI_BLOCKED_FIELDS:
-        raise HTTPException(status_code=422, detail="Age and gender cannot be shared with AI.")
+        raise HTTPException(status_code=422, detail="Age, gender, and notes can never be shared with AI.")
     with get_conn() as conn:
         catalog = conn.execute("SELECT field_name, is_pii FROM ai_field_catalog").fetchall()
         catalog_by_name = {item["field_name"]: item["is_pii"] for item in catalog}
         unknown = fields - catalog_by_name.keys()
         if unknown:
             raise HTTPException(status_code=422, detail="Choose AI fields from the available catalog.")
-        if "notes" in fields and not data.allow_notes_in_ai:
-            raise HTTPException(status_code=422, detail="Enable notes opt-in before sharing notes with AI.")
-
         previous = conn.execute(
             "SELECT allow_ai_processing, allow_public_profile, email_notifications, allow_notes_in_ai, ai_allowed_fields FROM privacy_settings WHERE user_id = %s",
             (user["id"],),
@@ -1110,13 +1162,10 @@ def update_settings(data: SettingsInput, authorization: str | None = Header(defa
             "allow_ai_processing": data.allow_ai_processing,
             "allow_public_profile": data.allow_public_profile,
             "email_notifications": data.email_notifications,
-            "allow_notes_in_ai": data.allow_notes_in_ai,
+            "allow_notes_in_ai": False,
             "ai_allowed_fields": sorted(fields),
         }
-        setting_labels = {
-            "display_name": "Display name",
-            "allow_notes_in_ai": "Include notes in AI",
-        }
+        setting_labels = {"display_name": "Display name", "allow_notes_in_ai": "Include notes in AI"}
         for key in setting_labels:
             old_value, new_value = current_values[key], new_values[key]
             if key == "ai_allowed_fields":
@@ -1137,7 +1186,7 @@ def update_settings(data: SettingsInput, authorization: str | None = Header(defa
         conn.execute("UPDATE users SET display_name = %s, updated_at = now() WHERE id = %s", (encrypt_value(data.display_name.strip()), user["id"]))
         conn.execute(
             "INSERT INTO privacy_settings (user_id, allow_ai_processing, allow_public_profile, email_notifications, allow_notes_in_ai, ai_allowed_fields) VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (user_id) DO UPDATE SET allow_ai_processing = EXCLUDED.allow_ai_processing, allow_public_profile = EXCLUDED.allow_public_profile, email_notifications = EXCLUDED.email_notifications, allow_notes_in_ai = EXCLUDED.allow_notes_in_ai, ai_allowed_fields = EXCLUDED.ai_allowed_fields, updated_at = now()",
-            (user["id"], data.allow_ai_processing, data.allow_public_profile, data.email_notifications, data.allow_notes_in_ai, data.ai_allowed_fields),
+            (user["id"], data.allow_ai_processing, data.allow_public_profile, data.email_notifications, False, sorted(fields)),
         )
 
         now = datetime.now(timezone.utc)
@@ -1718,7 +1767,6 @@ def dashboard(authorization: str | None = Header(default=None), as_of: datetime 
         habits = [{"habit_type": key, "average": sum(float(row["value"]) for row in rows) / len(rows), "entries": len(rows), "last_logged_at": max(row["logged_at"] for row in rows)} for key, rows in habit_groups.items()]
         goals = [decrypt_row(row, GOAL_ENCRYPTED_FIELDS, ("start_value", "target_value")) for row in conn.execute("SELECT * FROM goals WHERE user_id = %s ORDER BY created_at", (user_id,)).fetchall()]
         recent_metrics = metrics[:8]
-        achievement_rows = conn.execute("SELECT id, code, threshold FROM achievements").fetchall()
         hydration_days = len({row["logged_at"].date() for row in all_habits if row["habit_type"] == "water_glasses" and float(row["value"]) >= 8})
         sleep_days = len({row["logged_at"].date() for row in all_habits if row["habit_type"] == "sleep_hours" and float(row["value"]) >= 8})
         meditation_entries = sum(1 for row in all_habits if row["habit_type"] == "meditation_minutes")
@@ -1730,10 +1778,9 @@ def dashboard(authorization: str | None = Header(default=None), as_of: datetime 
             activity_weeks.setdefault(monday, set()).add(date)
         active_week = any(len(days) >= 5 for days in activity_weeks.values())
         log_days = sorted({row["performed_at"].date() for row in all_activities} | {row["logged_at"].date() for row in all_habits} | {row["recorded_at"].date() for row in metrics})
-        goal_milestone = conn.execute("SELECT EXISTS (SELECT 1 FROM goal_milestones milestones JOIN goals ON goals.id = milestones.goal_id WHERE goals.user_id = %s AND milestones.achieved_at IS NOT NULL) AS reached", (user_id,)).fetchone()["reached"]
         current_bmi = float((calculated_metric or {}).get("bmi") or 0)
         current_score = int((calculated_metric or {}).get("wellness_score") or 0)
-        achievement_checks = {"wellness_70": current_score >= 70, "healthy_bmi": 18.5 <= current_bmi < 25, "active_5": active_week, "first_goal": goal_milestone, "hydrated": int(hydration_days) >= 3, "run_25": run_achieved, "zen_10": int(meditation_entries) >= 10, "sleep_well": int(sleep_days) >= 5}
+        achievement_checks = {"wellness_70": current_score >= 70, "healthy_bmi": 18.5 <= current_bmi < 25, "active_5": active_week, "hydrated": int(hydration_days) >= 3, "run_25": run_achieved, "zen_10": int(meditation_entries) >= 10, "sleep_well": int(sleep_days) >= 5}
         longest_log_streak = 0
         streak = 0
         previous_day = None
@@ -1744,12 +1791,6 @@ def dashboard(authorization: str | None = Header(default=None), as_of: datetime 
         achievement_checks["streak_3"] = longest_log_streak >= 3
         achievement_checks["streak_7"] = longest_log_streak >= 7
         achievement_checks["consistent_2w"] = longest_log_streak >= 14
-        for achievement in achievement_rows:
-            if achievement_checks.get(achievement["code"], False):
-                conn.execute("INSERT INTO user_achievements (user_id, achievement_id) VALUES (%s, %s) ON CONFLICT (user_id, achievement_id) DO NOTHING", (user_id, achievement["id"]))
-            else:
-                conn.execute("DELETE FROM user_achievements WHERE user_id = %s AND achievement_id = %s", (user_id, achievement["id"]))
-        achievements = conn.execute("SELECT a.id, a.code, a.title, a.description, a.icon, a.topic, ua.achieved_at, (ua.id IS NOT NULL) AS reached FROM achievements a LEFT JOIN user_achievements ua ON ua.achievement_id = a.id AND ua.user_id = %s ORDER BY a.created_at", (user_id,)).fetchall()
         privacy = conn.execute("SELECT allow_ai_processing FROM privacy_settings WHERE user_id = %s", (user_id,)).fetchone()
         if privacy and privacy["allow_ai_processing"]:
             from app.ai import load_latest_ai_metadata, load_latest_ai_results
@@ -1814,10 +1855,45 @@ def dashboard(authorization: str | None = Header(default=None), as_of: datetime 
                 progress = current / target * 100 if target else 100
                 start = 0
             parts.append({"metric": name, "current": current, "start": start, "target": target, "progress": max(0, min(100, progress)), "weight": weights[metric_names.index(name)]})
-        score = sum(part["progress"] * part["weight"] for part in parts)
-        goal_progress.append({"key": category, "label": label, "progress": round(score), "parts": parts})
+        score = max(0, min(100, round(sum(part["progress"] * part["weight"] for part in parts))))
+        segment_progress = [max(0, min(100, (score - segment * 25) / 25 * 100)) for segment in range(4)]
+        goal_progress.append({"key": category, "label": label, "progress": score, "milestones_reached": min(4, int(score // 25)), "milestones_total": 4, "segments": segment_progress, "parts": parts})
+    def target_exceeded(part):
+        for goal in goals:
+            if goal["status"] != "active" or (goal["component_key"] or goal["metric"]) != part["metric"]:
+                continue
+            if part["current"] is None or part["target"] is None:
+                return False
+            if goal["direction"] == "decrease":
+                return part["current"] < part["target"]
+            return part["current"] > part["target"]
+        return False
+
+    def milestone_status(keys):
+        groups = [next((goal for goal in goal_progress if goal["key"] == key), None) for key in keys]
+        if any(group is None for group in groups):
+            return None
+        average = sum(group["milestones_reached"] for group in groups) / len(groups)
+        if average < 2:
+            return {"label": "behind", "className": "is-down"}
+        if average < 4:
+            return {"label": "on track", "className": "is-neutral"}
+        all_targets_exceeded = all(group["parts"] and all(target_exceeded(part) for part in group["parts"]) for group in groups)
+        return {"label": "ahead" if all_targets_exceeded else "on track", "className": "is-up" if all_targets_exceeded else "is-neutral"}
+
+    goal_milestone_statuses = {
+        "activity": milestone_status(["muscle_gain", "endurance", "activity_level"]),
+        "lifestyle": milestone_status(["habits"]),
+    }
+    achievement_checks["first_goal"] = any(goal["milestones_reached"] > 0 for goal in goal_progress)
+    with get_conn() as conn:
+        achievement_rows = conn.execute("SELECT id, code FROM achievements").fetchall()
+        for achievement in achievement_rows:
+            if achievement_checks.get(achievement["code"], False):
+                conn.execute("INSERT INTO user_achievements (user_id, achievement_id) VALUES (%s, %s) ON CONFLICT (user_id, achievement_id) DO NOTHING", (user_id, achievement["id"]))
+        achievements = conn.execute("SELECT a.id, a.code, a.title, a.description, a.icon, a.topic, ua.achieved_at, (ua.id IS NOT NULL) AS reached FROM achievements a LEFT JOIN user_achievements ua ON ua.achievement_id = a.id AND ua.user_id = %s ORDER BY a.created_at", (user_id,)).fetchall()
     habit_targets = {name: float(next((goal["target_value"] for goal in goals_by_metric.get(name, []) if goal["topic"] == "habits"), target)) for name, target in habit_target_map.items()}
-    return {"user": account, "profile": profile, "unit_preference": account["unit_preference"] if account else "metric", "latest_metric": latest, "previous_metric": previous, "recent_metrics": [dict(row) for row in reversed(recent_metrics)], "activity_logs": [dict(row) for row in activities], "habit_averages": {row["habit_type"]: float(row["average"]) for row in habits}, "habit_targets": habit_targets, "goals": [dict(row) for row in goals], "goal_progress": goal_progress, "achievements": [dict(row) for row in achievements], "insights": [dict(row) for row in insights], "recommendations": [dict(row) for row in recommendations], "ai_metadata": ai_metadata}
+    return {"user": account, "profile": profile, "unit_preference": account["unit_preference"] if account else "metric", "latest_metric": latest, "previous_metric": previous, "recent_metrics": [dict(row) for row in reversed(recent_metrics)], "activity_logs": [dict(row) for row in activities], "habit_averages": {row["habit_type"]: float(row["average"]) for row in habits}, "habit_targets": habit_targets, "goals": [dict(row) for row in goals], "goal_progress": goal_progress, "goal_milestone_statuses": goal_milestone_statuses, "achievements": [dict(row) for row in achievements], "insights": [dict(row) for row in insights], "recommendations": [dict(row) for row in recommendations], "ai_metadata": ai_metadata}
 
 
 # Return the authenticated user's real progress history and current targets
@@ -1885,6 +1961,12 @@ def create_activity_log(data: ActivityLogInput, authorization: str | None = Head
     with get_conn() as conn:
         if data.activity_type == "other" and data.custom_activity:
             raise HTTPException(status_code=422, detail="Use the existing 'other' activity type and add the activity name in the note.")
+        duplicate = conn.execute(
+            "SELECT id FROM activity_logs WHERE user_id = %s AND performed_at = %s LIMIT 1",
+            (user["id"], event_time),
+        ).fetchone()
+        if duplicate:
+            raise HTTPException(status_code=409, detail="An activity entry already exists at this timestamp.")
         if data.strength_pushups is not None or data.strength_squats is not None:
             if data.activity_type != "strength":
                 raise HTTPException(status_code=422, detail="Strength measurements require a strength entry.")

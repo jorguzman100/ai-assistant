@@ -49,7 +49,6 @@ function readDraft(data) {
     allow_ai_processing: data.allow_ai_processing,
     allow_public_profile: data.allow_public_profile,
     email_notifications: data.email_notifications,
-    allow_notes_in_ai: data.allow_notes_in_ai,
     ai_allowed_fields: data.ai_allowed_fields || [],
   }
 }
@@ -121,9 +120,7 @@ export default function PrivacyAndSettings({ user, onDataChanged, onUserUpdated,
 
   function updateField(field, value) {
     setDraft((current) => {
-      const next = { ...current, [field]: value }
-      if (field === 'allow_notes_in_ai' && !value) next.ai_allowed_fields = next.ai_allowed_fields.filter((name) => name !== 'notes')
-      return next
+      return { ...current, [field]: value }
     })
     setNotice('')
   }
@@ -250,7 +247,6 @@ export default function PrivacyAndSettings({ user, onDataChanged, onUserUpdated,
     settings.allow_ai_processing !== draft.allow_ai_processing ||
     settings.allow_public_profile !== draft.allow_public_profile ||
     settings.email_notifications !== draft.email_notifications ||
-    settings.allow_notes_in_ai !== draft.allow_notes_in_ai ||
     JSON.stringify([...(settings.ai_allowed_fields || [])].sort()) !== JSON.stringify([...draft.ai_allowed_fields].sort())
   )
   function consentStatus(record, index) {
@@ -314,12 +310,11 @@ export default function PrivacyAndSettings({ user, onDataChanged, onUserUpdated,
             {preferenceRow('Allow AI recommendations', 'When off, AI recommendations are paused. Your metrics, logs, and goals keep working.', 'allow_ai_processing')}
             {preferenceRow('Allow profile sharing', 'Share your display name and goals; health metrics are never shared.', 'allow_public_profile')}
             {preferenceRow('Email updates', 'Choose whether to receive weekly summaries and goal reminders by email.', 'email_notifications')}
-            {preferenceRow('Include notes in AI', 'Off by default. Turn this on only if you are comfortable sharing notes that may contain personal details.', 'allow_notes_in_ai')}
           </div>
         </div>
 
         <div className="settings-form-card" data-topic="activity">
-          <div className="settings-form-head"><div><div className="settings-form-title"><span className="topic-dot" />Fields shared with AI</div><div className="settings-form-desc">Only checked fields are allowed for AI recommendations. Age and gender are never shared; notes need separate opt-in.</div></div></div>
+          <div className="settings-form-head"><div><div className="settings-form-title"><span className="topic-dot" />Fields shared with AI</div><div className="settings-form-desc">Only checked fields are allowed for AI recommendations. Age, gender, and free-text notes are never shared.</div></div></div>
           {aiFieldSections.map((section) => {
             const fields = section.fields.filter((name) => settings.ai_field_catalog.some((field) => field.field_name === name))
             if (!fields.length) return null
@@ -327,20 +322,21 @@ export default function PrivacyAndSettings({ user, onDataChanged, onUserUpdated,
               <div className="section-title">{section.title}</div>
               {fields.map((name) => {
                 const field = settings.ai_field_catalog.find((item) => item.field_name === name)
-                const neverShare = field.field_name === 'age' || field.field_name === 'gender'
+                const neverShare = ['age', 'gender', 'notes'].includes(field.field_name)
                 const checked = !neverShare && draft.ai_allowed_fields.includes(field.field_name)
-                const badgeClass = neverShare || !checked ? 'badge-muted' : field.is_pii ? 'badge-warning' : 'badge-success'
-                const mutedNonPiiStyle = !field.is_pii && !checked ? { background: 'var(--surface)', border: '1px solid var(--border-strong)' } : undefined
+                const badgeMuted = neverShare || !checked
+                const badgeClass = badgeMuted ? 'badge-muted' : field.is_pii ? 'badge-warning' : 'badge-success'
+                const mutedBadgeStyle = badgeMuted ? { background: 'var(--surface)', border: '1px solid var(--border-strong)' } : undefined
                 return <label className={`ai-field-row ${field.is_pii ? 'pii' : ''}`} key={field.field_name}>
-                  <input type="checkbox" checked={checked} disabled={neverShare || field.field_name === 'notes' && !draft.allow_notes_in_ai} onChange={(event) => toggleAiField(field.field_name, event.target.checked)} />
-                  <div className="ai-field-body"><div className="ai-field-name">{aiFieldLabels[field.field_name] || field.field_name}</div><div className="ai-field-desc">{field.description}</div><div className="ai-field-badges"><span className={`badge ${badgeClass}`} style={mutedNonPiiStyle}>{field.is_pii ? neverShare ? 'PII — never shared' : 'PII — opt-in' : 'non-PII'}</span></div>{field.field_name === 'notes' && !draft.allow_notes_in_ai && <div className="hint">Enable “Include notes in AI” above to opt in.</div>}</div>
+                  <input type="checkbox" checked={checked} disabled={neverShare} onChange={(event) => toggleAiField(field.field_name, event.target.checked)} />
+                  <div className="ai-field-body"><div className="ai-field-name">{aiFieldLabels[field.field_name] || field.field_name}</div><div className="ai-field-desc">{field.description}</div><div className="ai-field-badges"><span className={`badge ${badgeClass}`} style={mutedBadgeStyle}>{field.is_pii ? neverShare ? 'PII — never shared' : 'PII — opt-in' : 'non-PII'}</span></div></div>
                 </label>
               })}
             </div>
           })}
           <details style={{ marginTop: 16, paddingTop: 14, borderTop: '1px solid var(--border)' }}>
             <summary style={{ cursor: 'pointer', color: 'var(--text-muted)', fontWeight: 600 }}>What AI actually receives <span className="badge badge-success" style={{ marginLeft: 8 }}>PII stripped</span></summary>
-            <p className="muted mt-8">This preview shows the payload built from your saved sharing choices. Save changes to update it. Your name, email, age, and gender are excluded. Notes appear only when selected and opted in.{!draft.allow_ai_processing && ' AI recommendations are paused, so no AI request will be sent.'}</p>
+            <p className="muted mt-8">This preview shows the payload built from your saved sharing choices. Save changes to update it. Your name, email, age, gender, and free-text notes are excluded.{!draft.allow_ai_processing && ' AI recommendations are paused, so no AI request will be sent.'}</p>
             {aiPayload ? <pre className="json" style={{ maxHeight: 340, overflow: 'auto' }}>{JSON.stringify(aiPayload, null, 2)}</pre> : aiPayloadError ? <div className="form-error" role="alert">{aiPayloadError}</div> : <div className="hint">Preparing your preview…</div>}
           </details>
         </div>

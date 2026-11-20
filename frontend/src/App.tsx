@@ -8,7 +8,7 @@ import History from './pages/History'
 import Progress from './pages/Progress'
 import PrivacyAndSettings from './pages/PrivacyAndSettings'
 import Export from './pages/Export'
-import { api, clearSession, refreshSession } from './lib/api'
+import { api, clearSession, getAccessTokenExpiry, refreshSession } from './lib/api'
 
 // Restore a session once, then show the page that belongs to the signed-in user
 export default function App() {
@@ -30,11 +30,25 @@ export default function App() {
       setSessionReady(true)
       return
     }
+    const accessTokenIsValid = accessToken && getAccessTokenExpiry() > Math.floor(Date.now() / 1000)
 
     let active = true
     let retryTimer
     async function restoreSession() {
       try {
+        if (!accessTokenIsValid) {
+          if (!refreshToken) {
+            clearSession()
+            setSessionReady(true)
+            return
+          }
+          const refreshed = await refreshSession()
+          if (!active) return
+          if (refreshed) setSession(refreshed.user)
+          else clearSession()
+          setSessionReady(true)
+          return
+        }
         const user = await api('/api/auth/me')
         if (!active) return
         setSession(user)
@@ -49,6 +63,7 @@ export default function App() {
         }
         const savedRefreshToken = localStorage.getItem('wellnessai_refresh') || sessionStorage.getItem('wellnessai_refresh')
         if (!savedRefreshToken) {
+          clearSession()
           setSessionReady(true)
           return
         }

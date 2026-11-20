@@ -4,7 +4,29 @@ services:
     image: alpine/openssl:latest
     entrypoint: ["/bin/sh", "-c"]
     command:
-      - 'set -e; if [ ! -s /certs/localhost.crt ] || [ ! -s /certs/localhost.key ] || ! openssl x509 -in /certs/localhost.crt -noout -ext subjectAltName | grep -q DNS:backend; then openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 365 -keyout /certs/localhost.key -out /certs/localhost.crt -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost,DNS:db,DNS:backend,IP:127.0.0.1"; fi; chmod 600 /certs/localhost.key && chown 999:999 /certs/localhost.key && chmod 644 /certs/localhost.crt; if [ ! -s /secrets/data.key ]; then openssl rand -hex 32 > /secrets/data.key && chmod 600 /secrets/data.key; fi'
+      - |
+        set -eu
+        mkdir -p /certs /secrets
+        if [ ! -s /certs/localhost.crt ] || [ ! -s /certs/localhost.key ] || \
+          ! openssl x509 -in /certs/localhost.crt -checkend 86400 -noout >/dev/null 2>&1 || \
+          ! openssl verify -CAfile /certs/localhost.crt /certs/localhost.crt >/dev/null 2>&1 || \
+          ! openssl x509 -in /certs/localhost.crt -noout -ext subjectAltName | grep -q DNS:backend; then
+          openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 365 \
+            -keyout /certs/localhost.key \
+            -out /certs/localhost.crt \
+            -subj "/CN=localhost" \
+            -addext "basicConstraints=critical,CA:TRUE" \
+            -addext "keyUsage=critical,digitalSignature,keyEncipherment,keyCertSign,cRLSign" \
+            -addext "extendedKeyUsage=serverAuth" \
+            -addext "subjectAltName=DNS:localhost,DNS:db,DNS:backend,IP:127.0.0.1"
+        fi
+        chmod 600 /certs/localhost.key
+        chown 999:999 /certs/localhost.key
+        chmod 644 /certs/localhost.crt
+        if [ ! -s /secrets/data.key ]; then
+          openssl rand -hex 32 > /secrets/data.key
+          chmod 600 /secrets/data.key
+        fi
     volumes:
       - local_certs:/certs
       - data_secrets:/secrets
@@ -12,7 +34,7 @@ services:
   mailpit:
     image: axllent/mailpit:latest
     ports:
-      - "8025:8025"
+      - "127.0.0.1:8025:8025"
 
   db:
     image: postgres:18
@@ -20,9 +42,9 @@ services:
     environment:
       POSTGRES_DB: wellnessai
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql
       - local_certs:/certs:ro
@@ -41,7 +63,7 @@ services:
     env_file:
       - .env
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     volumes:
       - ./backend/app:/app/app
       - local_certs:/certs:ro
@@ -58,7 +80,7 @@ services:
   frontend:
     build: ./frontend
     ports:
-      - "5173:5173"
+      - "127.0.0.1:5173:5173"
     volumes:
       - ./frontend/src:/app/src
       - ./frontend/index.html:/app/index.html

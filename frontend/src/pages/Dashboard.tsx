@@ -28,6 +28,7 @@ function Dashboard({ user, dataVersion, onDataChanged, onNavigate }) {
   const [toast, setToast] = useState('')
   const [aiLoading, setAiLoading] = useState(false)
   const [expandedAiId, setExpandedAiId] = useState(null)
+  const [summaryPeriod, setSummaryPeriod] = useState('weekly')
   const loadVersion = useRef(0)
   const unit = data?.unit_preference || 'metric'
 
@@ -42,9 +43,9 @@ function Dashboard({ user, dataVersion, onDataChanged, onNavigate }) {
     try {
       const result = await api('/api/ai/refresh', { method: 'POST', timeout: 65000 })
       setData((current) => current ? { ...current, insights: result.insights || [], recommendations: result.recommendations || [], ai_metadata: result.metadata || null } : current)
-      setToast(result.available ? 'AI insights refreshed' : 'AI is temporarily unavailable. Showing cached insights.')
+      setToast(result.reused ? 'Showing saved insights for unchanged data' : result.available ? 'AI insights refreshed' : 'AI is temporarily unavailable. Showing cached insights.')
     } catch (error) {
-      setToast(error.status === 403 ? error.message : 'AI is temporarily unavailable. Showing cached insights.')
+      setToast(error.status === 403 || error.status === 429 ? error.message : 'AI is temporarily unavailable. Showing cached insights.')
     } finally {
       setAiLoading(false)
       window.setTimeout(() => setToast(''), 4000)
@@ -102,9 +103,9 @@ function Dashboard({ user, dataVersion, onDataChanged, onNavigate }) {
   const totalMinutes = thisWeek.reduce((sum, activity) => sum + activity.duration_minutes, 0)
   const habitSpecs = [
     ['sleep_hours', '😴', 'Sleep', 'h', data.habit_targets?.sleep_hours ?? 8, 'lifestyle'],
-    ['water_glasses', '💧', 'Water', 'glasses', data.habit_targets?.water_glasses ?? 8, 'bmi'],
-    ['outdoor_minutes', '🌳', 'Outdoors / Walking', 'min', data.habit_targets?.outdoor_minutes ?? 30, 'activity'],
-    ['meditation_minutes', '🧘', 'Meditation', 'min', data.habit_targets?.meditation_minutes ?? 15, 'general'],
+    ['water_glasses', '💧', 'Water', 'glasses', data.habit_targets?.water_glasses ?? 8, 'lifestyle'],
+    ['outdoor_minutes', '🌳', 'Outdoors / Walking', 'min', data.habit_targets?.outdoor_minutes ?? 30, 'lifestyle'],
+    ['meditation_minutes', '🧘', 'Meditation', 'min', data.habit_targets?.meditation_minutes ?? 15, 'lifestyle'],
   ]
   const goals = data.goal_progress || []
   const achievements = data.achievements || []
@@ -114,7 +115,9 @@ function Dashboard({ user, dataVersion, onDataChanged, onNavigate }) {
   const aiInsights = data.insights || []
   const aiRecommendations = data.recommendations || []
   const statusAnalysis = aiInsights.find((insight) => insight.kind === 'status_analysis')
+  const monthlySummary = aiInsights.find((insight) => insight.kind === 'monthly_summary')
   const progressEval = aiInsights.find((insight) => insight.kind === 'progress_eval')
+  const selectedSummary = summaryPeriod === 'monthly' ? monthlySummary : statusAnalysis
   const aiMetadata = data.ai_metadata || {}
   const aiLatency = aiMetadata.latency_ms == null ? '—' : `${(aiMetadata.latency_ms / 1000).toFixed(2)}s`
 
@@ -146,9 +149,29 @@ function Dashboard({ user, dataVersion, onDataChanged, onNavigate }) {
       <div className="dashboard-row-3">
         <div className="card bmi-card-compact" data-topic="bmi"><div className="card-header"><div className="card-title"><span className="topic-dot" />BMI · Weight</div><span className={`badge ${bmiMeta[1]}`}>{bmiMeta[0]}</span></div><div className="bmi-card-charts"><div className="bmi-card-info"><div className="stat-value">{bmi.toFixed(1)}</div><div className="bmi-gauge" style={{ background: 'linear-gradient(90deg, var(--info) 0%, var(--info) 14%, var(--success) 14%, var(--success) 40%, var(--warning) 40%, var(--warning) 60%, var(--danger) 60%, var(--danger) 100%)' }}><div className="bmi-marker" style={{ left: `${bmiPct}%` }} /></div><div className="bmi-scale" style={{ position: 'relative', height: 16 }}>{[[15, 0], [18.5, 14], [25, 40], [30, 60], [40, 100]].map(([label, position]) => <span key={label} style={{ position: 'absolute', left: `${position}%`, transform: position === 0 ? 'none' : position === 100 ? 'translateX(-100%)' : 'translateX(-50%)' }}>{label}</span>)}</div><div className="hint">Healthy: 18.5–24.9</div><div className="mt-16"><strong>{displayWeight(metric.weight_kg, unit)} {unit === 'metric' ? 'kg' : 'lbs'}</strong><span className="muted"> · {data.latest_metric ? dateValue(data.latest_metric.recorded_at) : 'No measurement yet'}</span></div></div></div></div>
         <div className="card" data-topic="activity"><div className="card-header"><div className="card-title"><span className="topic-dot" />This week's activity</div><span className="badge badge-success">{thisWeek.length} · {totalMinutes} min</span></div>{activityRows.length ? activityRows.map(([type, stats]) => <div className="activity-type-row" key={type}><span className="activity-type-icon">{activityIcons[type] || '➕'}</span><span className="activity-type-label">{type[0].toUpperCase() + type.slice(1)}</span><div className="activity-type-stats"><span><span className="activity-type-count">{stats.count}</span> session{stats.count > 1 ? 's' : ''}</span><span><span className="activity-type-count">{stats.minutes}</span> min</span></div></div>) : <div className="empty" style={{ padding: 16 }}><div className="empty-icon">🏃</div>No activity this week</div>}</div>
-        <div className="card" data-topic="lifestyle"><div className="card-header"><div className="card-title"><span className="topic-dot" />Health habits</div></div><div className="habits-grid">{habitSpecs.map(([key, icon, label, unitName, target, topic]) => { const habit = data.habit_averages?.[key]; const percent = habit == null || !target ? 0 : Math.min(100, habit / target * 100); const color = key === 'sleep_hours' ? 'var(--t-lifestyle)' : key === 'water_glasses' ? 'var(--t-bmi)' : key === 'outdoor_minutes' ? 'var(--t-activity)' : 'var(--t-general)'; return <div className="habit-stat" data-topic={topic} key={key}><div className="habit-stat-header"><span className="habit-stat-icon">{icon}</span><span className="habit-stat-label">{label}</span></div><div><span className="habit-stat-value">{habit == null ? '—' : habit.toFixed(1)}</span><span className="habit-stat-unit">{habit == null ? 'No logs yet' : `${unitName}/day`}</span></div><div className="habit-stat-target">Target: {target} {unitName}</div><div className="habit-progress-bar"><div className="habit-progress-fill" style={{ width: `${percent}%`, background: color }} /></div></div> })}</div></div>
+        <div className="card" data-topic="lifestyle"><div className="card-header"><div className="card-title"><span className="topic-dot" />Health habits</div></div><div className="habits-grid">{habitSpecs.map(([key, icon, label, unitName, target, topic]) => { const habit = data.habit_averages?.[key]; const percent = habit == null || !target ? 0 : Math.min(100, habit / target * 100); return <div className="habit-stat" data-topic={topic} key={key}><div className="habit-stat-header"><span className="habit-stat-icon">{icon}</span><span className="habit-stat-label">{label}</span></div><div><span className="habit-stat-value">{habit == null ? '—' : habit.toFixed(1)}</span><span className="habit-stat-unit">{habit == null ? 'No logs yet' : `${unitName}/day`}</span></div><div className="habit-stat-target">Target: {target} {unitName}</div><div className="habit-progress-bar"><div className="habit-progress-fill" style={{ width: `${percent}%`, background: 'var(--t-lifestyle)' }} /></div></div> })}</div></div>
       </div>
-      <div className="card mb-24" data-topic="goals"><div className="card-header"><div className="card-title"><span className="topic-dot" />Goals progress</div>{goals.length > 0 && <a className="card-sub" style={{ cursor: 'pointer', color: 'var(--primary)' }} onClick={() => onNavigate?.('health_profile', 'fitness-goals')}>Details →</a>}</div><div className="goals-progress-grid">{goals.length ? goals.map((goal) => { const color = goal.key === 'weight_loss' || goal.key === 'muscle_gain' ? '#3b82f6' : goal.key === 'habits' ? '#a855f7' : '#10b981'; const summary = goal.parts.map((part) => part.metric === 'weight_kg' ? `${displayWeight(part.start, unit)} → ${displayWeight(part.target, unit)} ${unit === 'metric' ? 'kg' : 'lbs'}` : `${Number(part.start).toFixed(1)} → ${Number(part.target).toFixed(1)}`).join(' · '); return <div className="goal-progress-item" data-topic={goal.key} key={goal.key}><div className="goal-progress-header"><span className="goal-progress-label">{goal.label}</span><span className="goal-progress-pct" style={{ color }}>{goal.progress}%</span></div><div className="goal-segmented-bar">{[0, 1, 2, 3].map((segment) => <div className="goal-segment" key={segment}><div className="goal-segment-fill" style={{ width: `${Math.max(0, Math.min(100, (goal.progress - segment * 25) / 25 * 100))}%`, background: color }} /></div>)}</div><div className="goal-progress-meta"><span>{summary}</span><span>{Math.min(4, Math.floor(goal.progress / 25))}/4</span></div>{goal.parts.length > 1 && <div className="flex gap-8 mt-8 wrap">{goal.parts.map((part) => <span className="badge badge-muted" key={part.metric}>{goalPartLabel(part.metric)} <strong>{Number(part.current).toFixed(part.metric.includes('minutes') ? 0 : 1)}{part.metric.includes('minutes') ? ' min' : part.metric === 'sleep_hours' ? ' h' : ''}</strong></span>)}</div>}</div> }) : <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 24, width: '100%', gridColumn: '1 / -1', padding: 24, borderRadius: 'var(--radius)', background: 'var(--surface-2)' }}><div style={{ display: 'flex', alignItems: 'center', gap: 18, minWidth: 220, flex: '1 1 320px' }}><span style={{ fontSize: 40 }} aria-hidden="true">🎯</span><div><strong style={{ display: 'block', fontSize: 17 }}>Choose your first focus</strong><p className="muted" style={{ margin: '6px 0 0' }}>Set a goal in your Health Profile and your progress will appear here.</p></div></div><button className="btn btn-primary" onClick={() => onNavigate?.('health_profile', 'fitness-goals')}>Explore fitness goals <span aria-hidden="true">→</span></button></div>}</div></div>
+      <div className="card mb-24" data-topic="goals">
+        <div className="card-header">
+          <div className="card-title"><span className="topic-dot" />Goals progress</div>
+          {goals.length > 0 && <a className="card-sub" style={{ cursor: 'pointer', color: 'var(--primary)' }} onClick={() => onNavigate?.('health_profile', 'fitness-goals')}>Details →</a>}
+        </div>
+        <div className="goals-progress-grid">
+          {goals.length ? goals.map((goal) => {
+            const color = goal.key === 'weight_loss' || goal.key === 'muscle_gain' ? '#3b82f6' : goal.key === 'habits' ? '#a855f7' : '#10b981'
+            const summary = goal.parts.map((part) => part.metric === 'weight_kg' ? `${displayWeight(part.start, unit)} → ${displayWeight(part.target, unit)} ${unit === 'metric' ? 'kg' : 'lbs'}` : `${Number(part.start).toFixed(1)} → ${Number(part.target).toFixed(1)}`).join(' · ')
+            return <div className="goal-progress-item" data-topic={goal.key} key={goal.key}>
+              <div className="goal-progress-header"><span className="goal-progress-label">{goal.label}</span><span className="goal-progress-pct" style={{ color }}>{goal.progress}%</span></div>
+              <div className="goal-segmented-bar">{goal.segments.map((segment, index) => <div className="goal-segment" key={index}><div className="goal-segment-fill" style={{ width: `${segment}%`, background: color }} /></div>)}</div>
+              <div className="goal-progress-meta"><span>{summary}</span><span>Milestones {goal.milestones_reached}/{goal.milestones_total}</span></div>
+              {goal.parts.length > 1 && <div className="flex gap-8 mt-8 wrap">{goal.parts.map((part) => <span className="badge badge-muted" key={part.metric}>{goalPartLabel(part.metric)} <strong>{Number(part.current).toFixed(part.metric.includes('minutes') ? 0 : 1)}{part.metric.includes('minutes') ? ' min' : part.metric === 'sleep_hours' ? ' h' : ''}</strong></span>)}</div>}
+            </div>
+          }) : <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 24, width: '100%', gridColumn: '1 / -1', padding: 24, borderRadius: 'var(--radius)', background: 'var(--surface-2)' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 18, minWidth: 220, flex: '1 1 320px' }}><span style={{ fontSize: 40 }} aria-hidden="true">🎯</span><div><strong style={{ display: 'block', fontSize: 17 }}>Choose your first focus</strong><p className="muted" style={{ margin: '6px 0 0' }}>Set a goal in your Health Profile and your progress will appear here.</p></div></div>
+            <button className="btn btn-primary" onClick={() => onNavigate?.('health_profile', 'fitness-goals')}>Explore fitness goals <span aria-hidden="true">→</span></button>
+          </div>}
+        </div>
+      </div>
       <div className="card mb-24"><div className="card-header"><div className="card-title">🏆 Achievements</div><span className="badge badge-success">{unlocked}/{achievements.length} unlocked</span></div><div className="ach-bar">{achievements.map((achievement) => <span className={`ach-pill ${achievement.reached ? 'reached' : ''}`} data-topic={achievement.topic} data-tip={achievement.description} title={achievement.reached && achievement.achieved_at ? `Unlocked ${new Date(achievement.achieved_at).toLocaleDateString()}` : achievement.description} aria-label={`${achievement.title}: ${achievement.reached ? 'unlocked' : 'locked'}. ${achievement.description}`} key={achievement.id}>{achievement.reached ? '' : <span className="ap-lock">🔒</span>}<span className="ap-ico">{achievement.icon}</span>{achievement.title}</span>)}</div></div>
       <div className="ai-section">
         <div className="ai-head">
@@ -164,15 +187,15 @@ function Dashboard({ user, dataVersion, onDataChanged, onNavigate }) {
           AI Provider: {aiMetadata.provider || '—'} · AI model: {aiMetadata.model || '—'} · Tokens used: {aiMetadata.tokens_used ?? '—'} · Time: {aiLatency}
         </div>
         <div id="ai-summary-container">
-          {aiLoading ? <div className="ai-summary-skeleton" aria-label="Generating AI insights"><div className="ai-skeleton-line tall" /><div className="ai-skeleton-line" /><div className="ai-skeleton-line medium" /></div> : statusAnalysis || progressEval ? <div className="ai-summary">
-            <strong>Weekly health summary</strong>
-            {statusAnalysis && <p><strong>Status analysis:</strong> {statusAnalysis.observation}</p>}
+          {aiLoading ? <div className="ai-summary-skeleton" aria-label="Generating AI insights"><div className="ai-skeleton-line tall" /><div className="ai-skeleton-line" /><div className="ai-skeleton-line medium" /></div> : selectedSummary || progressEval ? <div className="ai-summary">
+            <div className="flex gap-8 center wrap" style={{ justifyContent: 'space-between' }}><strong>{summaryPeriod === 'monthly' ? 'Monthly health summary' : 'Weekly health summary'}</strong><div className="compare-toggle"><button className={summaryPeriod === 'weekly' ? 'active' : ''} aria-pressed={summaryPeriod === 'weekly'} onClick={() => setSummaryPeriod('weekly')}>Weekly</button><button className={summaryPeriod === 'monthly' ? 'active' : ''} aria-pressed={summaryPeriod === 'monthly'} onClick={() => setSummaryPeriod('monthly')}>Monthly</button></div></div>
+            {selectedSummary ? <p><strong>{summaryPeriod === 'monthly' ? 'Monthly summary:' : 'Status analysis:'}</strong> {selectedSummary.observation}</p> : <p>Refresh AI to generate this summary.</p>}
             {progressEval && <p><strong>Progress evaluation:</strong> {progressEval.observation}</p>}
-          </div> : aiRecommendations.length ? <div className="ai-summary"><strong>Weekly health summary</strong><br />AI recommendations are available below.</div> : <div className="ai-summary"><strong>No insights yet</strong><br />Keep logging to generate personalized insights.</div>}
+          </div> : aiRecommendations.length ? <div className="ai-summary"><strong>{summaryPeriod === 'monthly' ? 'Monthly health summary' : 'Weekly health summary'}</strong><div className="compare-toggle"><button className={summaryPeriod === 'weekly' ? 'active' : ''} onClick={() => setSummaryPeriod('weekly')}>Weekly</button><button className={summaryPeriod === 'monthly' ? 'active' : ''} onClick={() => setSummaryPeriod('monthly')}>Monthly</button></div><br />AI recommendations are available below.</div> : <div className="ai-summary"><strong>No insights yet</strong><br />Keep logging to generate personalized insights.</div>}
         </div>
         <div className="ai-insights-grid" id="ai-recs-container">
           {aiLoading ? <div className="ai-rec"><div className="ai-priority-dot low" /><div className="ai-rec-body"><div className="ai-skeleton-line" /><div className="ai-skeleton-line medium" /></div></div> : aiRecommendations.length ? aiRecommendations.map((recommendation) => {
-            const hasDetails = Boolean(recommendation.observation || recommendation.impact || recommendation.reference_label || recommendation.reference_url)
+            const hasDetails = Boolean(recommendation.observation || recommendation.impact)
             const expanded = expandedAiId === recommendation.id
             const goalClass = recommendation.goal_category === 'activity_level' ? 'activity' : recommendation.goal_category
             return <div className={`ai-rec${expanded ? ' expanded' : ''}`} data-topic={recommendation.topic} key={recommendation.id}>
@@ -188,7 +211,6 @@ function Dashboard({ user, dataVersion, onDataChanged, onNavigate }) {
                 {hasDetails && <div className="ai-rec-details" id={`ai-rec-details-${recommendation.id}`} aria-hidden={!expanded}>
                   {recommendation.observation && <p><strong>Finding:</strong> {recommendation.observation}</p>}
                   {recommendation.impact && <p><strong>Impact:</strong> {recommendation.impact}</p>}
-                  {recommendation.reference_label && recommendation.reference_url && <p><strong>Useful reference:</strong> <a href={recommendation.reference_url} target="_blank" rel="noopener noreferrer" onClick={(event) => event.stopPropagation()}>{recommendation.reference_label}</a></p>}
                 </div>}
               </div>
             </div>

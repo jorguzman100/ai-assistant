@@ -1,6 +1,5 @@
 # Build the privacy-aware prompt and call each configured AI provider in order
 import json
-import random
 import re
 import time
 import uuid
@@ -19,8 +18,9 @@ from app.config import (
     OPENROUTER_API_KEY,
     OPENROUTER_MODEL,
     PAID_AI_FALLBACK_ENABLED,
+    AI_PAYLOAD_CACHE_HOURS,
 )
-from app.database.db import get_conn
+from app.database.db import decrypt_value, get_conn
 
 
 AI_GOAL_ORDER = ["weight_loss", "muscle_gain", "endurance", "activity_level", "habits"]
@@ -36,67 +36,60 @@ AI_GOAL_TOPIC_ALIASES = {
     "activity": "activity_level",
     "lifestyle": "habits",
 }
-AI_REFERENCE_POOLS = {
-    "weight_loss": [
-        ("CDC: Steps for Losing Weight", "https://www.cdc.gov/healthy-weight-growth/losing-weight/index.html"),
-        ("NIDDK: Choosing a Safe Weight-loss Program", "https://www.niddk.nih.gov/health-information/weight-management/choosing-a-safe-successful-weight-loss-program"),
-        ("NIDDK: Eating and Activity for Weight Management", "https://www.niddk.nih.gov/health-information/weight-management/adult-overweight-obesity/eating-physical-activity"),
-        ("Mayo Clinic: Obesity Diagnosis and Treatment", "https://www.mayoclinic.org/diseases-conditions/obesity/diagnosis-treatment/drc-20375749"),
-        ("NHS: How to Lose Weight", "https://www.nhs.uk/better-health/lose-weight/"),
-        ("Mayo Clinic: The Mayo Clinic Diet", "https://www.mayoclinic.org/healthy-lifestyle/weight-loss/in-depth/mayo-clinic-diet/art-20045460"),
-    ],
-    "muscle_gain": [
-        ("CDC: Adult Activity Guidelines", "https://www.cdc.gov/physical-activity-basics/guidelines/adults.html"),
-        ("NHS: Strength and Flexibility", "https://www.nhs.uk/live-well/exercise/how-to-improve-strength-flexibility/"),
-        ("Mayo Clinic: Strength Training", "https://www.mayoclinic.org/healthy-lifestyle/fitness/in-depth/strength-training/art-20046670"),
-        ("American Heart Association: Strength Training", "https://www.heart.org/en/healthy-living/exercise-and-physical-activity/fitness-basics/strength-and-resistance-training-exercise"),
-        ("Harvard Health: Strength Training Builds More Than Muscles", "https://www.harvardhealth.org/staying-healthy/strength-training-builds-more-than-muscles"),
-        ("ACSM: Physical Activity Guidelines", "https://acsm.org/education-resources/trending-topics-resources/physical-activity-guidelines/"),
-    ],
-    "endurance": [
-        ("CDC: What Counts as Physical Activity", "https://www.cdc.gov/physical-activity-basics/adding-adults/what-counts.html"),
-        ("American Heart Association: Endurance Exercise", "https://www.heart.org/en/healthy-living/exercise-and-physical-activity/fitness-basics/endurance-exercise-aerobic"),
-        ("NHS: Couch to 5K", "https://www.nhs.uk/better-health/get-active/get-running-with-couch-to-5k/"),
-        ("Mayo Clinic: Aerobic Exercise", "https://www.mayoclinic.org/healthy-lifestyle/fitness/in-depth/aerobic-exercise/art-20045541"),
-        ("Cleveland Clinic: Benefits of Cardio", "https://health.clevelandclinic.org/the-many-benefits-of-a-cardio-workout"),
-        ("WHO: Physical Activity", "https://www.who.int/news-room/fact-sheets/detail/physical-activity"),
-    ],
-    "activity_level": [
-        ("CDC: Adult Activity Guidelines", "https://www.cdc.gov/physical-activity-basics/guidelines/adults.html"),
-        ("WHO: Physical Activity", "https://www.who.int/news-room/fact-sheets/detail/physical-activity"),
-        ("NHS: Physical Activity Guidelines for Adults", "https://www.nhs.uk/live-well/exercise/physical-activity-guidelines-for-adults-aged-19-to-64/"),
-        ("U.S. HHS: Physical Activity Guidelines", "https://odphp.health.gov/our-work/nutrition-physical-activity/physical-activity-guidelines/current-guidelines"),
-        ("MedlinePlus: Exercise and Physical Fitness", "https://medlineplus.gov/exerciseandphysicalfitness.html"),
-        ("Cleveland Clinic: How Often Should You Work Out?", "https://health.clevelandclinic.org/how-often-you-should-work-out"),
-    ],
-    "habits": [
-        ("CDC: About Sleep", "https://www.cdc.gov/sleep/about/index.html"),
-        ("NHLBI: Sleep Deprivation and Deficiency", "https://www.nhlbi.nih.gov/health/sleep-deprivation"),
-        ("Mayo Clinic: Sleep Tips", "https://www.mayoclinic.org/healthy-lifestyle/adult-health/in-depth/sleep/art-20048379"),
-        ("NHS: How to Sleep Better", "https://www.nhs.uk/every-mind-matters/mental-wellbeing-tips/how-to-fall-asleep-faster-and-sleep-better/"),
-        ("NHS: Water, Drinks and Hydration", "https://www.nhs.uk/live-well/eat-well/food-guidelines-and-food-labels/water-drinks-nutrition/"),
-        ("NCCIH: Meditation and Mindfulness", "https://www.nccih.nih.gov/health/meditation-and-mindfulness-effectiveness-and-safety"),
-    ],
-}
-
 SYSTEM_PROMPT = """You are a friendly, encouraging health coach.
 You will receive privacy-filtered current metrics, goals, profile preferences, and recent history.
 
-Return only a valid JSON object with exactly these keys:
-- status_analysis: a warm, natural 2-3 sentence weekly health summary grounded in the current metrics and recent history. Mention specific supplied numbers when useful.
+Return a JSON object that matches the response schema exactly, with these keys:
+- status_analysis: a warm, natural 2-3 sentence weekly health summary grounded in the supplied weekly summary. Mention specific supplied numbers when useful.
+- monthly_summary: a warm, natural 2-3 sentence summary grounded in the supplied monthly summary. Mention activity and wellness score changes only when they are present.
 - progress_eval: a warm, natural 2-3 sentence evaluation of goal progress and broader wellness trends. Compare with history only when the payload contains it.
-- recommendations: return exactly 5 objects, one for each topic: weight_loss, muscle_gain, endurance, activity_level, and habits. They may appear in any order. Each object must contain exactly title, body, priority, topic, observation, and impact. Use the goal category as topic. Write a useful health or wellness insight first, then add goal guidance only when it helps. Tie each observation to supplied profile, goal, or history data, and explain a practical health impact. Keep advice specific, sustainable, and encouraging.
+- recommendations: return one object for each of these goal category keys: weight_loss, muscle_gain, endurance, activity_level, and habits. Each category object must contain exactly title, body, priority, observation, and impact. Use only high, medium, or low for priority. Address priority_goal first and mention the supplied current value and target when available. Tie each observation to supplied profile, goal, or history data, and explain a practical health impact. Keep advice specific, sustainable, and encouraging.
 
-Treat each target_met flag as authoritative. If a target is met, never recommend increasing that number, adding volume, or doing more solely to chase the target. Celebrate it and focus on maintaining a sustainable routine, recovery, variety, or another health benefit supported by the payload. Consider progress trends, exercise preferences, preferred environment and time, dietary preferences, restrictions, and health limitations whenever provided. Never recommend an activity or food that conflicts with a restriction or limitation. Do not invent symptoms, benefits, measurements, or missing history. Do not give diagnoses, treatment instructions, or arbitrary sets, reps, or extra targets. Avoid generic filler such as 'Insufficient data'; name the specific missing record only when that information is truly absent. Do not include reference labels or URLs; the application adds a verified reference.
+Treat each target_met flag as authoritative. If a target is met, never recommend increasing that number, adding volume, or doing more solely to chase the target. Celebrate it and focus on maintaining a sustainable routine, recovery, variety, or another health benefit supported by the payload. Consider progress trends, exercise preferences, preferred environment and time, dietary preferences, restrictions, and health limitations whenever provided. Never recommend an activity or food that conflicts with a restriction or limitation. Do not invent symptoms, benefits, measurements, or missing history. Do not give diagnoses, treatment instructions, or arbitrary sets, reps, or extra targets. Avoid generic filler such as 'Insufficient data'; name the specific missing record only when that information is truly absent. Never include links, URLs, or reference names.
 
 Speak directly to the user in a supportive, human way. Avoid robotic or meta-analysis phrases such as 'the data indicates' or 'based on the provided metrics'. Do not do math or infer missing values. Do not include any text outside the JSON."""
-PROMPT_VERSION = "slice7-v5"
+PROMPT_VERSION = "slice8-v2"
+
+# Give providers one shared schema so JSON fields and goal categories stay consistent
+AI_RECOMMENDATION_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "title": {"type": "string"},
+        "body": {"type": "string"},
+        "priority": {"type": "string", "enum": ["high", "medium", "low"]},
+        "observation": {"type": "string"},
+        "impact": {"type": "string"},
+    },
+    "required": ["title", "body", "priority", "observation", "impact"],
+    "additionalProperties": False,
+}
+AI_RESPONSE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "status_analysis": {"type": "string"},
+        "monthly_summary": {"type": "string"},
+        "progress_eval": {"type": "string"},
+        "recommendations": {
+            "type": "object",
+            "properties": {
+                topic: AI_RECOMMENDATION_SCHEMA for topic in AI_GOAL_ORDER
+            },
+            "required": AI_GOAL_ORDER,
+            "additionalProperties": False,
+        },
+    },
+    "required": ["status_analysis", "monthly_summary", "progress_eval", "recommendations"],
+    "additionalProperties": False,
+}
 
 
 class InvalidAIJSONError(ValueError):
-    def __init__(self, raw_response):
+    def __init__(self):
         super().__init__("Provider response was not valid JSON.")
-        self.raw_response = raw_response
+
+
+class AIRestrictionConflictError(ValueError):
+    pass
 
 
 # Keep missing AI fields visible as null while retaining the required payload shape
@@ -106,7 +99,7 @@ def build_ai_payload(user_id):
     with get_conn() as conn:
         account = conn.execute("SELECT email FROM users WHERE id = %s", (user_id,)).fetchone()
         privacy = conn.execute(
-            "SELECT allow_notes_in_ai, ai_allowed_fields FROM privacy_settings WHERE user_id = %s",
+            "SELECT ai_allowed_fields FROM privacy_settings WHERE user_id = %s",
             (user_id,),
         ).fetchone()
 
@@ -121,10 +114,18 @@ def build_ai_payload(user_id):
     profile = dashboard.get("profile") or {}
     latest = dashboard.get("latest_metric") or {}
     selected_fields = set((privacy or {}).get("ai_allowed_fields") or [])
-    notes_allowed = bool((privacy or {}).get("allow_notes_in_ai")) and "notes" in selected_fields
+    selected_fields.difference_update({"age", "gender", "notes"})
 
     def selected(field_name):
         return field_name in selected_fields
+
+    goal_sharing = {
+        "weight_loss": selected("goals") and selected("weight_kg"),
+        "muscle_gain": selected("goals") and selected("fitness_assessment"),
+        "endurance": selected("goals") and selected("fitness_assessment"),
+        "activity_level": selected("goals") and selected("activity_history"),
+        "habits": selected("goals") and selected("habit_history"),
+    }
 
     def value_if(field_name, value):
         return value if selected(field_name) else None
@@ -136,11 +137,11 @@ def build_ai_payload(user_id):
     goal_progress = {
         key: round(value, 1) if value is not None else None
         for key, value in {
-            "weight_loss": goal_progress.get("weight_loss"),
-            "muscle_gain": goal_progress.get("muscle_gain"),
-            "endurance": goal_progress.get("endurance"),
-            "activity_level": goal_progress.get("activity_level"),
-            "habits": goal_progress.get("habits"),
+            "weight_loss": goal_progress.get("weight_loss") if goal_sharing["weight_loss"] else None,
+            "muscle_gain": goal_progress.get("muscle_gain") if goal_sharing["muscle_gain"] else None,
+            "endurance": goal_progress.get("endurance") if goal_sharing["endurance"] else None,
+            "activity_level": goal_progress.get("activity_level") if goal_sharing["activity_level"] else None,
+            "habits": goal_progress.get("habits") if goal_sharing["habits"] else None,
         }.items()
     }
 
@@ -189,8 +190,6 @@ def build_ai_payload(user_id):
             "duration_minutes": row.get("duration_minutes"),
             "performed_at": row["performed_at"].isoformat() if row.get("performed_at") else None,
         }
-        if notes_allowed:
-            log["note"] = row.get("note")
         recent_activity.append(log)
 
     recent_habits = []
@@ -201,8 +200,6 @@ def build_ai_payload(user_id):
             "unit": row.get("unit"),
             "logged_at": row["logged_at"].isoformat() if row.get("logged_at") else None,
         }
-        if notes_allowed:
-            log["note"] = row.get("note")
         recent_habits.append(log)
 
     earlier_metrics = [
@@ -239,18 +236,106 @@ def build_ai_payload(user_id):
                 metric["bmi_class"] = row.get("bmi_class")
                 metric["wellness_score"] = row.get("wellness_score")
                 metric["components"] = row.get("score_components") or {}
-            if notes_allowed:
-                metric["note"] = row.get("note")
             metric_history.append(metric)
     activity_minutes = sum(float(row.get("duration_minutes") or 0) for row in dashboard.get("activity_logs", []))
     activity_sessions = len(dashboard.get("activity_logs", []))
     habit_averages = dashboard.get("habit_averages") or {}
+    habit_targets = dashboard.get("habit_targets") or {}
     preferences = profile.get("dietary_preferences") or []
     restrictions = []
     if selected("dietary_restrictions"):
         restrictions.extend(profile.get("dietary_restrictions") or [])
     if selected("health_limitations"):
         restrictions.extend(profile.get("health_limitations") or [])
+
+    now = datetime.now(timezone.utc)
+    week_start = now - timedelta(days=now.weekday(), hours=now.hour, minutes=now.minute, seconds=now.second, microseconds=now.microsecond)
+    month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    metric_rows = progress.get("metrics") or []
+
+    def summary_window(period_start):
+        window_activities = [
+            row for row in activities
+            if row.get("performed_at") and period_start <= row["performed_at"] <= now
+        ]
+        score_start = None
+        score_end = None
+        score_change = None
+        if selected("metric_history") and wellness_allowed:
+            score_rows = [
+                row for row in metric_rows
+                if row.get("recorded_at") and row.get("wellness_score") is not None and row["recorded_at"] <= now
+            ]
+            before_period = [row for row in score_rows if row["recorded_at"] < period_start]
+            in_period = [row for row in score_rows if row["recorded_at"] >= period_start]
+            if in_period:
+                start_row = before_period[-1] if before_period else in_period[0]
+                end_row = in_period[-1]
+                score_start = number_value(start_row.get("wellness_score"))
+                score_end = number_value(end_row.get("wellness_score"))
+                score_change = number_value(float(end_row["wellness_score"]) - float(start_row["wellness_score"]))
+        return {
+            "period_start": period_start.date().isoformat(),
+            "activity_sessions": len(window_activities) if selected("activity_history") else None,
+            "activity_minutes": round(sum(float(row.get("duration_minutes") or 0) for row in window_activities), 1) if selected("activity_history") else None,
+            "activity_days": len({row["performed_at"].date() for row in window_activities}) if selected("activity_history") else None,
+            "has_activity_logs": bool(window_activities) if selected("activity_history") else None,
+            "wellness_score_start": score_start,
+            "wellness_score_end": score_end,
+            "wellness_score_change": score_change,
+            "goal_progress": goal_progress if selected("goals") else None,
+        }
+
+    habit_details = {}
+    habit_goal_metrics = {
+        "sleep_hours": ("sleep_hours", 8),
+        "water_glasses": ("water_glasses", 8),
+        "outdoor_minutes": ("outdoor_minutes", 30),
+        "meditation_minutes": ("meditation_minutes", 15),
+    }
+    active_goals = [goal for goal in dashboard.get("goals", []) if goal.get("status") == "active"]
+    for metric, (label, default_target) in habit_goal_metrics.items():
+        goal = next(
+            (item for item in active_goals if (item.get("component_key") or item.get("metric")) == metric),
+            None,
+        )
+        current = habit_averages.get(metric) if selected("habit_history") else None
+        target = goal.get("target_value") if goal else habit_targets.get(metric, default_target)
+        target_allowed = selected("goals") if goal else selected("habit_targets")
+        target = number_value(target) if target_allowed else None
+        if current is None or target is None:
+            target_is_met = None
+        elif goal and goal.get("direction") == "decrease":
+            target_is_met = float(current) <= float(target)
+        else:
+            target_is_met = float(current) >= float(target)
+        habit_details[metric] = {
+            "current": number_value(current),
+            "target": target,
+            "target_met": target_is_met,
+            "has_logs": metric in habit_averages if selected("habit_history") else None,
+        }
+
+    priority_goal = None
+    available_goals = [row for row in dashboard.get("goal_progress", []) if row.get("progress") is not None]
+    available_goals = [row for row in available_goals if goal_sharing.get(row.get("key"), False)]
+    if available_goals:
+        lowest_goal = min(available_goals, key=lambda row: float(row["progress"]))
+        priority_goal = {
+            "category": lowest_goal.get("key"),
+            "progress_percent": number_value(lowest_goal.get("progress")),
+            "unmet_percent": number_value(max(0, 100 - float(lowest_goal["progress"]))),
+            "parts": [
+                {
+                    "metric": part.get("metric"),
+                    "current": number_value(part.get("current")),
+                    "target": number_value(part.get("target")),
+                    "progress_percent": number_value(part.get("progress")),
+                    "target_met": target_met(lowest_goal.get("key"), part.get("metric")),
+                }
+                for part in lowest_goal.get("parts", [])
+            ],
+        }
 
     weight_goal_allowed = selected("goals") and selected("weight_kg")
     fitness_goal_allowed = selected("goals") and selected("fitness_assessment")
@@ -291,10 +376,7 @@ def build_ai_payload(user_id):
             "progress_percent": goal_progress["activity_level"] if activity_goal_allowed else None,
         },
         "habits": {
-            "sleep_avg_hours": number_value(habit_averages.get("sleep_hours")) if selected("habit_history") else None,
-            "water_avg_glasses": number_value(habit_averages.get("water_glasses")) if selected("habit_history") else None,
-            "sleep_target_met": target_met("habits", "sleep_hours") if habit_goal_allowed else None,
-            "water_target_met": target_met("habits", "water_glasses") if habit_goal_allowed else None,
+            **habit_details,
             "progress_percent": goal_progress["habits"] if habit_goal_allowed else None,
         },
     }
@@ -344,6 +426,20 @@ def build_ai_payload(user_id):
                 "habits": None,
             },
             "detailed_goals": detailed_goals,
+            "priority_goal": priority_goal,
+            "weekly_summary": summary_window(week_start),
+            "monthly_summary": summary_window(month_start),
+            "data_availability": {
+                "weight_kg": latest.get("weight_kg") is not None if selected("weight_kg") else None,
+                "height_cm": (profile.get("height_cm") or latest.get("height_cm")) is not None if selected("height_cm") else None,
+                "metric_history_count": len(metric_history) if selected("metric_history") else None,
+                "activity_history_count": len(recent_activity) if selected("activity_history") else None,
+                "habit_history_count": len(recent_habits) if selected("habit_history") else None,
+                "habit_logs": {
+                    metric: details["has_logs"]
+                    for metric, details in habit_details.items()
+                },
+            },
             "wellness_score": {
                 "total": latest.get("wellness_score") if wellness_allowed else None,
                 "components": {
@@ -364,31 +460,44 @@ def build_ai_payload(user_id):
     }
 
 
-# Keep each stored batch query limited to the latest database timestamp
-def load_latest_ai_results(conn, user_id):
-    latest = conn.execute(
-        "SELECT max(created_at) AS created_at FROM ai_insights WHERE user_id = %s AND status = 'ok'",
+# Read saved restrictions without adding unselected values to the provider payload
+def read_ai_restrictions(conn, user_id):
+    profile = conn.execute(
+        "SELECT dietary_restrictions, health_limitations FROM health_profiles WHERE user_id = %s",
         (user_id,),
     ).fetchone()
-    if not latest or not latest["created_at"]:
-        return [], []
+    if not profile:
+        return []
+    restrictions = []
+    for field in ("dietary_restrictions", "health_limitations"):
+        value = decrypt_value(profile.get(field))
+        if not value:
+            continue
+        try:
+            entries = json.loads(value)
+        except json.JSONDecodeError:
+            entries = [value]
+        if isinstance(entries, list):
+            restrictions.extend(item for item in entries if isinstance(item, str))
+        elif isinstance(entries, str):
+            restrictions.append(entries)
+    return restrictions
 
+
+# Read the rows saved for one successful batch
+def load_ai_results_at(conn, user_id, created_at):
     insights = conn.execute(
         "SELECT id, kind, topic, observation, recommendation, impact, created_at FROM ai_insights WHERE user_id = %s AND created_at = %s AND status = 'ok' ORDER BY ref_number",
-        (user_id, latest["created_at"]),
+        (user_id, created_at),
     ).fetchall()
     recommendations = conn.execute(
-        "SELECT r.id, r.title, r.body, r.priority, r.created_at, i.topic, i.observation, i.impact, i.response_payload->'_recommendation_detail'->>'goal_category' AS goal_category, i.response_payload->'_recommendation_detail'->>'reference_label' AS reference_label, i.response_payload->'_recommendation_detail'->>'reference_url' AS reference_url FROM ai_recommendations r JOIN ai_insights i ON i.id = r.insight_id WHERE r.user_id = %s AND i.created_at = %s AND i.status = 'ok' AND r.dismissed_at IS NULL ORDER BY i.ref_number",
-        (user_id, latest["created_at"]),
+        "SELECT r.id, r.title, r.body, r.priority, r.created_at, i.topic, i.observation, i.impact, i.response_payload->'_recommendation_detail'->>'goal_category' AS goal_category FROM ai_recommendations r JOIN ai_insights i ON i.id = r.insight_id WHERE r.user_id = %s AND i.created_at = %s AND i.status = 'ok' AND r.dismissed_at IS NULL ORDER BY i.ref_number",
+        (user_id, created_at),
     ).fetchall()
+    restrictions = read_ai_restrictions(conn, user_id)
+    if any(recommendation_conflicts(row, restrictions) for row in recommendations):
+        return [], []
     for recommendation in recommendations:
-        goal_category = recommendation.get("goal_category")
-        if goal_category not in AI_GOAL_ORDER:
-            goal_category = AI_GOAL_TOPIC_ALIASES.get(recommendation.get("topic"))
-        if goal_category in AI_GOAL_ORDER:
-            reference = (recommendation.get("reference_label"), recommendation.get("reference_url"))
-            if reference not in AI_REFERENCE_POOLS[goal_category]:
-                recommendation["reference_label"], recommendation["reference_url"] = random.choice(AI_REFERENCE_POOLS[goal_category])
         if recommendation.get("observation") == "Insufficient data for a specific finding.":
             recommendation["title"] = "Personalized insight unavailable"
             recommendation["body"] = "The AI did not return guidance for this goal. Refresh AI to try again."
@@ -396,6 +505,36 @@ def load_latest_ai_results(conn, user_id):
             recommendation["observation"] = "The AI response omitted this goal category."
             recommendation["impact"] = "This does not mean your profile or logs are missing."
     return insights, recommendations
+
+
+# Keep the current successful batch available when generation is skipped or fails
+def load_latest_ai_results(conn, user_id):
+    latest = conn.execute(
+        "SELECT max(created_at) AS created_at FROM ai_insights WHERE user_id = %s AND status = 'ok'",
+        (user_id,),
+    ).fetchone()
+    if not latest or not latest["created_at"]:
+        return [], []
+    return load_ai_results_at(conn, user_id, latest["created_at"])
+
+
+# Reuse a successful response only when the exact allowed payload is unchanged
+def load_cached_ai_results(conn, user_id, payload):
+    latest = conn.execute(
+        "SELECT max(created_at) AS created_at FROM ai_insights WHERE user_id = %s AND status = 'ok' AND prompt_version = %s AND request_payload = %s AND created_at >= now() - (%s * interval '1 hour')",
+        (user_id, PROMPT_VERSION, Jsonb(payload), AI_PAYLOAD_CACHE_HOURS),
+    ).fetchone()
+    if not latest or not latest["created_at"]:
+        return None
+    insights, recommendations = load_ai_results_at(conn, user_id, latest["created_at"])
+    if not insights:
+        return None
+    metadata = conn.execute(
+        "SELECT response_payload FROM ai_insights WHERE user_id = %s AND created_at = %s AND status = 'ok' ORDER BY ref_number LIMIT 1",
+        (user_id, latest["created_at"]),
+    ).fetchone()
+    response_payload = (metadata or {}).get("response_payload") or {}
+    return insights, recommendations, response_payload.get("_ai_metadata")
 
 
 # Read generation details from the response JSON without adding database columns
@@ -410,63 +549,134 @@ def load_latest_ai_metadata(conn, user_id):
     return response_payload.get("_ai_metadata")
 
 
-# Assign a backend-approved reference and keep categories in a stable order
+# Validate the required recommendation fields and keep categories in a stable order
 def normalize_ai_recommendations(recommendations):
     by_topic = {}
-    if not isinstance(recommendations, list):
-        recommendations = []
+    required_fields = {"title", "body", "priority", "topic", "observation", "impact"}
+    if not isinstance(recommendations, list) or len(recommendations) != len(AI_GOAL_ORDER):
+        raise ValueError("The AI response must include one recommendation for each goal category.")
 
     for item in recommendations:
-        if not isinstance(item, dict):
-            continue
+        if not isinstance(item, dict) or set(item) != required_fields:
+            raise ValueError("An AI recommendation did not match the required fields.")
         topic = item.get("topic")
         if not isinstance(topic, str):
-            continue
+            raise ValueError("An AI recommendation topic must be a string.")
         topic = AI_GOAL_TOPIC_ALIASES.get(topic, topic)
         if topic not in AI_GOAL_ORDER or topic in by_topic:
-            continue
-        reference_label, reference_url = random.choice(AI_REFERENCE_POOLS[topic])
+            raise ValueError("The AI response must include each goal category once.")
 
-        def text_value(field, fallback):
+        for field in ("title", "body", "observation", "impact"):
             value = item.get(field)
-            return value.strip() if isinstance(value, str) and value.strip() else fallback
+            if not isinstance(value, str) or not value.strip() or len(value) > 1200:
+                raise ValueError("AI recommendation text fields must be non-empty strings under 1200 characters.")
 
         priority = item.get("priority")
         if not isinstance(priority, str) or priority not in {"high", "medium", "low"}:
-            priority = "low"
+            raise ValueError("AI recommendation priority must be high, medium, or low.")
 
         by_topic[topic] = {
-            "title": text_value(field="title", fallback="Personalized insight unavailable"),
-            "body": text_value(field="body", fallback="The AI did not provide guidance for this goal. Refresh AI to try again."),
+            "title": item["title"].strip(),
+            "body": item["body"].strip(),
             "priority": priority,
             "topic": topic,
-            "observation": text_value(field="observation", fallback="The AI response did not include a specific finding for this goal."),
-            "impact": text_value(field="impact", fallback="This is a generation issue, not a statement that your profile or logs are missing."),
-            "reference_label": reference_label,
-            "reference_url": reference_url,
+            "observation": item["observation"].strip(),
+            "impact": item["impact"].strip(),
         }
 
-    for topic in AI_GOAL_ORDER:
-        if topic not in by_topic:
-            by_topic[topic] = {
-                "title": "Personalized insight unavailable",
-                "body": "The AI did not return guidance for this goal. Refresh AI to try again.",
-                "priority": "low",
-                "topic": topic,
-                "observation": "The AI response omitted this goal category.",
-                "impact": "This does not mean your profile or logs are missing.",
-            }
+    if set(by_topic) != set(AI_GOAL_ORDER):
+        raise ValueError("The AI response did not include all goal categories.")
     return [by_topic[topic] for topic in AI_GOAL_ORDER]
 
 
-# Validate summary fields and normalize recommendations by their goal category
-def validate_ai_response(value):
-    expected = {"status_analysis", "progress_eval", "recommendations"}
+# Check recommendations for common direct conflicts with the user's restrictions
+def recommendation_conflicts(recommendation, restrictions):
+    text = " ".join(
+        value for value in (recommendation.get(field) for field in ("title", "body", "observation", "impact"))
+        if isinstance(value, str)
+    ).lower()
+    text = re.sub(r"[^a-z0-9]+", " ", text)
+    conflict_terms = {
+        ("dairy", "lactose", "milk"): ("dairy", "milk", "cheese", "yogurt", "butter", "whey"),
+        ("gluten", "celiac", "wheat"): ("gluten", "wheat", "barley", "rye", "bread", "pasta"),
+        ("vegan",): ("meat", "chicken", "beef", "pork", "fish", "seafood", "dairy", "egg", "honey"),
+        ("vegetarian",): ("meat", "chicken", "beef", "pork", "fish", "seafood"),
+        ("peanut", "nut allergy", "tree nut"): ("peanut", "almond", "cashew", "walnut", "pistachio", "nut"),
+        ("shellfish",): ("shellfish", "shrimp", "prawn", "crab", "lobster", "oyster", "mussel"),
+        ("sodium", "salt", "high blood pressure", "hypertension"): ("salt", "sodium", "salty", "high sodium"),
+        ("sugar", "diabetes"): ("sugar", "sugary", "sweetened", "candy", "soda"),
+        ("caffeine",): ("caffeine", "coffee", "energy drink"),
+        ("knee", "joint injury", "joint pain"): ("running", "jogging", "sprinting", "jumping", "lunges", "squat"),
+        ("back injury", "back pain"): ("deadlift", "heavy lifting", "bending", "twisting"),
+        ("asthma",): ("sprinting", "high intensity", "vigorous interval"),
+        ("pregnancy",): ("contact sport", "high intensity", "overheating", "hot yoga"),
+    }
+    for restriction in restrictions:
+        if not isinstance(restriction, str):
+            continue
+        normalized = re.sub(r"[^a-z0-9]+", " ", restriction.lower()).strip()
+        if not normalized:
+            continue
+        matched_groups = [terms for keys, terms in conflict_terms.items() if any(key in normalized for key in keys)]
+        if matched_groups:
+            if any(term in text for terms in matched_groups for term in terms):
+                return True
+        else:
+            words = [word for word in normalized.split() if len(word) > 3 and word not in {"avoid", "limit", "cannot", "should", "with", "without"}]
+            if any(word in text.split() for word in words):
+                return True
+    return False
+
+
+# Require the lead recommendation to mention a current value and target for the largest gap
+def mentions_goal_values(recommendation, priority_goal):
+    text = " ".join(recommendation[field] for field in ("title", "body", "observation", "impact")).lower()
+
+    def mentions(value):
+        number = round(float(value), 1)
+        variants = {f"{number:g}", f"{number:.1f}"}
+        return any(re.search(rf"(?<![\d.]){re.escape(item)}(?![\d.])", text) for item in variants)
+
+    goal_parts = priority_goal.get("parts") or []
+    unmet_parts = [part for part in goal_parts if part.get("target_met") is False]
+    if not unmet_parts:
+        unmet_parts = goal_parts
+    checkable_parts = [part for part in unmet_parts if part.get("current") is not None and part.get("target") is not None]
+    if not checkable_parts:
+        return True
+    return any(mentions(part["current"]) and mentions(part["target"]) for part in checkable_parts)
+
+
+# Validate output shape, links, email addresses, and restriction conflicts before saving
+def validate_ai_response(value, restrictions=None, payload=None):
+    expected = {"status_analysis", "monthly_summary", "progress_eval", "recommendations"}
     if not isinstance(value, dict) or set(value) != expected:
         raise ValueError("The AI response did not match the required JSON keys.")
-    if not isinstance(value["status_analysis"], str) or not isinstance(value["progress_eval"], str):
-        raise ValueError("The AI response summaries must be strings.")
+    for field in ("status_analysis", "monthly_summary", "progress_eval"):
+        summary = value[field]
+        if not isinstance(summary, str) or not summary.strip() or len(summary) > 2000:
+            raise ValueError("AI summaries must be non-empty strings under 2000 characters.")
+        if re.search(r"(?:https?://|www\.)\S+|[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", summary, re.IGNORECASE):
+            raise ValueError("AI summaries cannot include links or email addresses.")
     value["recommendations"] = normalize_ai_recommendations(value["recommendations"])
+    for recommendation in value["recommendations"]:
+        recommendation_text = " ".join(recommendation[field] for field in ("title", "body", "observation", "impact"))
+        if re.search(r"(?:https?://|www\.)\S+|[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", recommendation_text, re.IGNORECASE):
+            raise ValueError("AI recommendations cannot include links or email addresses.")
+        if recommendation_conflicts(recommendation, restrictions or []):
+            raise AIRestrictionConflictError("The AI response conflicted with a saved health restriction.")
+    priority_goal = ((payload or {}).get("user_metrics") or {}).get("priority_goal") or {}
+    priority_category = priority_goal.get("category")
+    if priority_category in AI_GOAL_ORDER:
+        primary_recommendation = next(
+            item for item in value["recommendations"] if item["topic"] == priority_category
+        )
+        if not mentions_goal_values(primary_recommendation, priority_goal):
+            raise ValueError("The lead recommendation did not mention the priority goal's current value and target.")
+        value["recommendations"] = [
+            primary_recommendation,
+            *[item for item in value["recommendations"] if item["topic"] != priority_category],
+        ]
     return value
 
 
@@ -476,7 +686,7 @@ def parse_ai_response(raw_response):
     first_brace = cleaned_response.find("{")
     last_brace = cleaned_response.rfind("}")
     if first_brace < 0 or last_brace <= first_brace:
-        raise InvalidAIJSONError(raw_response)
+        raise InvalidAIJSONError()
 
     cleaned_response = cleaned_response[first_brace:last_brace + 1]
     try:
@@ -486,20 +696,31 @@ def parse_ai_response(raw_response):
         try:
             return json.loads(cleaned_trailing_commas)
         except json.JSONDecodeError as error:
-            raise InvalidAIJSONError(raw_response) from error
+            raise InvalidAIJSONError() from error
+
+
+# Read restrictions for server-side validation without sending unselected fields to AI
+def get_ai_restrictions(user_id):
+    with get_conn() as conn:
+        return read_ai_restrictions(conn, user_id)
 
 
 # Send provider-specific JSON requests and return a shared result shape
-def request_provider(name, api_key, url, model, payload):
+def request_provider(name, api_key, url, model, payload, restrictions):
     if name == "Gemini":
         request_body = {
-            "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
-            "contents": [{"role": "user", "parts": [{"text": json.dumps(payload, ensure_ascii=False)}]}],
-            "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2},
+            "model": model,
+            "store": False,
+            "input": f"{SYSTEM_PROMPT}\n\nUser-approved health data (JSON):\n{json.dumps(payload, ensure_ascii=False)}",
+            "response_format": {
+                "type": "text",
+                "mime_type": "application/json",
+                "schema": AI_RESPONSE_SCHEMA,
+            },
         }
         response = httpx.post(
-            f"{url}?key={api_key}",
-            headers={"Content-Type": "application/json"},
+            url,
+            headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
             json=request_body,
             timeout=15,
         )
@@ -510,9 +731,18 @@ def request_provider(name, api_key, url, model, payload):
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
             ],
-            "response_format": {"type": "json_object"},
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "wellnessai_insights",
+                    "strict": True,
+                    "schema": AI_RESPONSE_SCHEMA,
+                },
+            },
             "temperature": 0.2,
         }
+        if name == "OpenRouter":
+            request_body["provider"] = {"require_parameters": True}
         response = httpx.post(
             url,
             headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
@@ -522,10 +752,20 @@ def request_provider(name, api_key, url, model, payload):
     response.raise_for_status()
     response_data = response.json()
     if name == "Gemini":
-        content = response_data["candidates"][0]["content"]["parts"][0]["text"]
-        usage = response_data.get("usageMetadata") or {}
-        tokens_used = usage.get("totalTokenCount")
-        actual_model = model
+        interaction = response_data.get("interaction") or response_data
+        content = interaction.get("output_text")
+        if not isinstance(content, str):
+            for step in reversed(interaction.get("steps") or []):
+                if step.get("type") == "model_output":
+                    content = "".join(
+                        part.get("text", "")
+                        for part in step.get("content", [])
+                        if isinstance(part, dict) and isinstance(part.get("text"), str)
+                    )
+                    break
+        usage = interaction.get("usage") or {}
+        tokens_used = usage.get("total_tokens")
+        actual_model = interaction.get("model") or model
     else:
         content = response_data["choices"][0]["message"]["content"]
         usage = response_data.get("usage") or {}
@@ -535,18 +775,94 @@ def request_provider(name, api_key, url, model, payload):
         actual_model = response_data.get("model") or model
     if not isinstance(content, str):
         raise ValueError("The provider returned no JSON text.")
-    return validate_ai_response(parse_ai_response(content)), actual_model, tokens_used
+    parsed_response = parse_ai_response(content)
+    if isinstance(parsed_response, dict) and isinstance(parsed_response.get("recommendations"), dict):
+        recommendations_by_topic = parsed_response["recommendations"]
+        if set(recommendations_by_topic) != set(AI_GOAL_ORDER):
+            raise ValueError("The AI response must include each goal category once.")
+        parsed_response["recommendations"] = [
+            {**recommendations_by_topic[topic], "topic": topic}
+            for topic in AI_GOAL_ORDER
+        ]
+    return validate_ai_response(parsed_response, restrictions, payload), actual_model, tokens_used
+
+
+# Keep provider diagnostics useful without logging keys, request data, or raw responses
+def safe_provider_error(error):
+    try:
+        error_data = error.response.json()
+    except (ValueError, json.JSONDecodeError):
+        return "Provider returned an error response."
+    provider_error = error_data.get("error") if isinstance(error_data, dict) else None
+    if isinstance(provider_error, dict):
+        message = provider_error.get("message") or provider_error.get("status")
+    elif isinstance(provider_error, str):
+        message = provider_error
+    else:
+        message = error_data.get("detail") if isinstance(error_data, dict) else None
+    if not isinstance(message, str) or not message.strip():
+        return "Provider returned an error response."
+    lower_message = message.lower()
+    provider_status = provider_error.get("status") if isinstance(provider_error, dict) else None
+    if any(term in lower_message for term in ("json_schema", "schema", "response_format", "structured output", "response format")):
+        return "Provider rejected the requested JSON schema."
+    if provider_status == "RESOURCE_EXHAUSTED" or any(term in lower_message for term in ("rate limit", "quota", "too many requests")):
+        return "Provider rate limited the request or reached its quota."
+    if provider_status in {"UNAUTHENTICATED", "PERMISSION_DENIED"} or any(term in lower_message for term in ("invalid api key", "authentication", "unauthorized")):
+        return "Provider authentication failed."
+    if any(term in lower_message for term in ("model not found", "unknown model", "unsupported model")):
+        return "Provider rejected the configured model."
+    if re.search(r"(?i)(?:weight|height|bmi|sleep|water|habit|activity|wellness|payload|prompt|contents|[{}\[\]])", message):
+        return "Provider returned a request validation error."
+    for api_key in (GROQ_API_KEY, OPENROUTER_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY):
+        if api_key:
+            message = message.replace(api_key, "[redacted]")
+    message = re.sub(r"(?i)(api[_-]?key|authorization|bearer|token)\s*[:=]\s*\S+", r"\1=[redacted]", message)
+    message = re.sub(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", "[redacted email]", message)
+    message = " ".join(message.split())
+    return message[:240]
+
+
+# Show safe validation reasons without logging provider text or health data
+def safe_provider_failure(error):
+    safe_messages = {
+        "The AI response must include one recommendation for each goal category.",
+        "An AI recommendation did not match the required fields.",
+        "An AI recommendation topic must be a string.",
+        "The AI response must include each goal category once.",
+        "AI recommendation text fields must be non-empty strings under 1200 characters.",
+        "AI recommendation priority must be high, medium, or low.",
+        "The AI response did not include all goal categories.",
+        "The AI response did not match the required JSON keys.",
+        "AI summaries must be non-empty strings under 2000 characters.",
+        "AI summaries cannot include links or email addresses.",
+        "AI recommendations cannot include links or email addresses.",
+        "The lead recommendation did not mention the priority goal's current value and target.",
+        "The provider returned no JSON text.",
+        "Provider rejected the requested JSON schema.",
+        "Provider rate limited the request or reached its quota.",
+        "Provider authentication failed.",
+        "Provider rejected the configured model.",
+        "Provider request timed out.",
+        "Provider connection failed.",
+    }
+    message = str(error)
+    if message in safe_messages:
+        return message
+    if isinstance(error, json.JSONDecodeError):
+        return "The provider response was not valid JSON."
+    return f"The provider returned an unexpected response ({error.__class__.__name__})."
 
 
 # Continue to the next provider when a request or its response fails
-def generate_ai_response(payload):
+def generate_ai_response(payload, restrictions=None):
     providers = [
         ("Groq", GROQ_API_KEY, "https://api.groq.com/openai/v1/chat/completions", GROQ_MODEL),
         ("OpenRouter", OPENROUTER_API_KEY, "https://openrouter.ai/api/v1/chat/completions", OPENROUTER_MODEL),
         (
             "Gemini",
             GEMINI_API_KEY,
-            f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
+            "https://generativelanguage.googleapis.com/v1beta/interactions",
             GEMINI_MODEL,
         ),
     ]
@@ -554,15 +870,12 @@ def generate_ai_response(payload):
         providers.append(("OpenAI", OPENAI_API_KEY, "https://api.openai.com/v1/chat/completions", OPENAI_MODEL))
 
     errors = []
-    raw_fallback = None
-    raw_fallback_provider = None
-    raw_fallback_model = None
     started_at = time.perf_counter()
     for name, api_key, url, model in providers:
         if not api_key:
             continue
         try:
-            result, actual_model, tokens_used = request_provider(name, api_key, url, model, payload)
+            result, actual_model, tokens_used = request_provider(name, api_key, url, model, payload, restrictions or [])
             metadata = {
                 "provider": name,
                 "model": actual_model,
@@ -570,55 +883,36 @@ def generate_ai_response(payload):
                 "latency_ms": round((time.perf_counter() - started_at) * 1000),
             }
             return result, metadata, None
-        except InvalidAIJSONError as error:
-            raw_fallback = error.raw_response
-            raw_fallback_provider = name
-            raw_fallback_model = model
-            errors.append(f"{name}: {error.__class__.__name__}")
-            print(f"AI provider {name} returned invalid JSON. Raw response: {error.raw_response}", flush=True)
+        except InvalidAIJSONError:
+            errors.append(f"{name}: invalid JSON")
+            print(f"AI provider {name} returned invalid JSON.", flush=True)
+        except AIRestrictionConflictError as error:
+            errors.append(f"{name}: restriction conflict")
+            print(f"AI provider {name} returned a recommendation that conflicted with a saved restriction.", flush=True)
         except Exception as error:
-            errors.append(f"{name}: {error.__class__.__name__}")
             if isinstance(error, httpx.HTTPStatusError):
-                print(f"AI provider {name} failed: HTTP {error.response.status_code}", flush=True)
+                provider_message = safe_provider_error(error)
+                errors.append(f"{name}: HTTP {error.response.status_code} ({provider_message})")
+                print(f"AI provider {name} failed: HTTP {error.response.status_code} ({provider_message})", flush=True)
+            elif isinstance(error, httpx.TimeoutException):
+                provider_message = "Provider request timed out."
+                errors.append(f"{name}: {provider_message}")
+                print(f"AI provider {name} failed: {provider_message}", flush=True)
+            elif isinstance(error, httpx.TransportError):
+                provider_message = "Provider connection failed."
+                errors.append(f"{name}: {provider_message}")
+                print(f"AI provider {name} failed: {provider_message}", flush=True)
             else:
-                print(f"AI provider {name} failed: {error.__class__.__name__}: {error}", flush=True)
+                provider_message = safe_provider_failure(error)
+                errors.append(f"{name}: {provider_message}")
+                print(f"AI provider {name} failed: {provider_message}", flush=True)
 
     message = "AI providers are temporarily unavailable."
     if not any(provider[1] for provider in providers):
         message = "No AI provider is configured."
     elif errors:
         message = f"AI providers are temporarily unavailable ({', '.join(errors)})."
-    failure_metadata = None
-    if raw_fallback is not None:
-        failure_metadata = {
-            "raw_fallback": raw_fallback,
-            "provider": raw_fallback_provider,
-            "model": raw_fallback_model,
-        }
-    return None, failure_metadata, message
-
-
-# Store invalid provider text as an error record while cached successful insights remain visible
-def save_ai_raw_fallback(user_id, payload, raw_response, provider, model):
-    with get_conn() as conn:
-        conn.execute("SELECT id FROM users WHERE id = %s FOR UPDATE", (user_id,)).fetchone()
-        next_ref = conn.execute(
-            "SELECT COALESCE(MAX(ref_number), 0) + 1 AS next_ref FROM ai_insights WHERE user_id = %s",
-            (user_id,),
-        ).fetchone()["next_ref"]
-        conn.execute(
-            "INSERT INTO ai_insights (id, user_id, ref_number, kind, topic, insight_type, observation, request_payload, response_payload, model, prompt_version, status) VALUES (%s, %s, %s, 'provider_error', 'general', 'pattern', %s, %s, %s, %s, %s, 'error')",
-            (
-                uuid.uuid4(),
-                user_id,
-                next_ref,
-                "The provider response could not be parsed as JSON.",
-                Jsonb(payload),
-                Jsonb({"raw_response": raw_response}),
-                f"{provider}:{model}",
-                PROMPT_VERSION,
-            ),
-        )
+    return None, None, message
 
 
 # Save one row for each summary and recommendation without changing the schema
@@ -657,6 +951,7 @@ def save_ai_response(user_id, payload, result, metadata):
             return insight_id
 
         insert_insight("status_analysis", "general", "pattern", result["status_analysis"])
+        insert_insight("monthly_summary", "general", "pattern", result["monthly_summary"])
         insert_insight("progress_eval", "goals", "trend", result["progress_eval"])
         for item in result["recommendations"]:
             goal_category = item["topic"]
