@@ -62,6 +62,8 @@ services:
     build: ./backend
     env_file:
       - .env
+    environment:
+      WELLNESSAI_DOCKER: "true"
     ports:
       - "127.0.0.1:8000:8000"
     volumes:
@@ -79,6 +81,9 @@ services:
 
   frontend:
     build: ./frontend
+    environment:
+      WELLNESSAI_DOCKER: "true"
+      BACKEND_URL: https://backend:8000
     ports:
       - "127.0.0.1:5173:5173"
     volumes:

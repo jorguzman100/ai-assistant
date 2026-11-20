@@ -1,12 +1,15 @@
 // Handle sign-in, registration, verification, and password flows
 import { useEffect, useState } from 'react'
+import type { ChangeEvent, FormEvent, InputHTMLAttributes } from 'react'
 import { api, baseUrl, saveSession } from '../lib/api'
+import { errorMessage } from '../types'
+import type { ApiObject, AuthErrors, AuthProps, AuthValues, SessionData } from '../types'
 
 const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 
 
 // Score passwords for the prototype's four-part strength meter
-function passwordScore(value) {
+function passwordScore(value: string) {
   let score = 0
   if (value.length >= 8) score += 1
   if (value.length >= 12) score += 1
@@ -17,14 +20,27 @@ function passwordScore(value) {
 }
 
 // Render the four visible password-meter segments
-function PasswordMeter({ value, id }) {
+function PasswordMeter({ value, id }: { value: string; id: string }) {
   const score = passwordScore(value)
   return <div className="pw-meter" id={id}>{[0, 1, 2, 3].map((index) => <span key={index} className={index < score ? `on-${score}` : ''} />)}</div>
 }
 
 
 // Keep input, error text, and spacing aligned with the original auth card
-function Field({ label, id, type = 'text', value, onChange, placeholder, autoComplete, error, inputMode, maxLength }) {
+interface FieldProps {
+  label: string
+  id: string
+  type?: string
+  value: string
+  onChange: (event: ChangeEvent<HTMLInputElement>) => void
+  placeholder?: string
+  autoComplete?: string
+  error?: string
+  inputMode?: InputHTMLAttributes<HTMLInputElement>['inputMode']
+  maxLength?: number
+}
+
+function Field({ label, id, type = 'text', value, onChange, placeholder, autoComplete, error, inputMode, maxLength }: FieldProps) {
   return <div className="field">
     <label htmlFor={id}>{label}</label>
     <input id={id} type={type} value={value} onChange={onChange} placeholder={placeholder} autoComplete={autoComplete} inputMode={inputMode} maxLength={maxLength} />
@@ -34,19 +50,21 @@ function Field({ label, id, type = 'text', value, onChange, placeholder, autoCom
 
 
 // Keep authentication form values local until a session is issued
-export default function Auth({ onAuthenticated }) {
+type AuthAction = 'login' | 'register' | 'forgot' | 'reset'
+
+export default function Auth({ onAuthenticated }: AuthProps) {
   const params = new URLSearchParams(window.location.search)
   const page = window.location.pathname
   const [mode, setMode] = useState(page === '/verify' ? 'verify' : page === '/reset' ? 'reset' : 'login')
-  const [values, setValues] = useState({ name: '', email: 'ana.rivera@example.com', password: 'demo-password', confirm: '', totp: '', remember: true, enableTotp: false })
-  const [errors, setErrors] = useState({})
+  const [values, setValues] = useState<AuthValues>({ name: '', email: 'ana.rivera@example.com', password: 'demo-password', confirm: '', totp: '', remember: true, enableTotp: false })
+  const [errors, setErrors] = useState<AuthErrors>({})
   const [message, setMessage] = useState(params.get('oauth_error') || '')
   const [messageType, setMessageType] = useState('danger')
   const [busy, setBusy] = useState(false)
   const [totpRequired, setTotpRequired] = useState(false)
   const [emailToVerify, setEmailToVerify] = useState('')
   const [emailDelivery, setEmailDelivery] = useState('')
-  const [totpSetup, setTotpSetup] = useState(null)
+  const [totpSetup, setTotpSetup] = useState<ApiObject | null>(null)
   const [totpChallenge, setTotpChallenge] = useState('')
   const [resetToken, setResetToken] = useState(params.get('token') || '')
   const [verificationLink, setVerificationLink] = useState('')
@@ -65,10 +83,10 @@ export default function Auth({ onAuthenticated }) {
           setMode('totpLogin')
           window.history.replaceState({}, '', '/')
         } else {
-          finishLogin(data)
+          finishLogin(data as SessionData)
         }
       })
-      .catch((error) => { setMessage(error.message); window.history.replaceState({}, '', '/') })
+      .catch((error) => { setMessage(errorMessage(error)); window.history.replaceState({}, '', '/') })
   }, [])
 
   // Complete email verification and continue to optional TOTP enrollment if selected
@@ -81,34 +99,34 @@ export default function Auth({ onAuthenticated }) {
           setTotpSetup(data)
           setMode('totpSetup')
         } else {
-          saveSession(data)
+          saveSession(data as SessionData)
           onAuthenticated(data.user)
           window.history.replaceState({}, '', '/')
         }
       })
-      .catch((error) => setMessage(error.message))
+      .catch((error) => setMessage(errorMessage(error)))
       .finally(() => setBusy(false))
   }, [])
 
   // Keep form state local and clear a field's previous validation error as it changes
-  function update(name, value) {
+  function update(name: keyof AuthValues, value: string | boolean) {
     setValues((current) => ({ ...current, [name]: value }))
     setErrors((current) => ({ ...current, [name]: '' }))
   }
 
   // Save the API session and hand the signed-in user back to the app
-  function finishLogin(data) {
+  function finishLogin(data: SessionData) {
     saveSession(data, values.remember)
     onAuthenticated(data.user)
     window.history.replaceState({}, '', '/')
   }
 
   // Validate fields in the browser and show API errors inside the auth form
-  async function submit(event, action) {
+  async function submit(event: FormEvent<HTMLFormElement>, action: AuthAction) {
     event.preventDefault()
     setMessage('')
     setMessageType('danger')
-    const nextErrors = {}
+    const nextErrors: AuthErrors = {}
     if (action === 'login' || action === 'forgot') {
       if (!emailPattern.test(values.email.trim())) nextErrors.email = 'Enter a valid email address.'
     }
@@ -154,8 +172,9 @@ export default function Auth({ onAuthenticated }) {
         setMode('login')
       }
     } catch (error) {
-      if (action === 'login' && error.message.includes('6-digit code')) setTotpRequired(true)
-      setMessage(error.message)
+      const message = errorMessage(error)
+      if (action === 'login' && message.includes('6-digit code')) setTotpRequired(true)
+      setMessage(message)
       setMessageType('danger')
     } finally {
       setBusy(false)
@@ -171,26 +190,26 @@ export default function Auth({ onAuthenticated }) {
       setVerificationLink(result.verification_link || '')
       setMessage(result.message)
     } catch (error) {
-      setMessage(error.message)
+      setMessage(errorMessage(error))
     } finally {
       setBusy(false)
     }
   }
 
   // Start the real provider redirect and let the backend handle its callback
-  async function startOAuth(provider) {
+  async function startOAuth(provider: 'google' | 'github') {
     window.location.assign(`${baseUrl}/api/auth/oauth/${provider}/start`)
   }
 
   // Confirm the authenticator code before switching TOTP on
-  async function confirmTotp(event) {
+  async function confirmTotp(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     setBusy(true)
     try {
-      const data = await api('/api/auth/totp/confirm', { method: 'POST', body: JSON.stringify({ setup_token: totpSetup.setup_token, code: values.totp }) })
+      const data = await api<SessionData>('/api/auth/totp/confirm', { method: 'POST', body: JSON.stringify({ setup_token: totpSetup?.setup_token, code: values.totp }) })
       finishLogin(data)
     } catch (error) {
-      setMessage(error.message)
+      setMessage(errorMessage(error))
     } finally {
       setBusy(false)
     }
@@ -200,24 +219,24 @@ export default function Auth({ onAuthenticated }) {
   async function skipTotp() {
     setBusy(true)
     try {
-      const data = await api('/api/auth/totp/skip', { method: 'POST', body: JSON.stringify({ token: totpSetup.setup_token }) })
+      const data = await api<SessionData>('/api/auth/totp/skip', { method: 'POST', body: JSON.stringify({ token: totpSetup?.setup_token }) })
       finishLogin(data)
     } catch (error) {
-      setMessage(error.message)
+      setMessage(errorMessage(error))
     } finally {
       setBusy(false)
     }
   }
 
   // Confirm the second factor after Google or GitHub sign-in
-  async function confirmTotpLogin(event) {
+  async function confirmTotpLogin(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     setBusy(true)
     try {
-      const data = await api('/api/auth/totp/login', { method: 'POST', body: JSON.stringify({ challenge_token: totpChallenge, code: values.totp }) })
+      const data = await api<SessionData>('/api/auth/totp/login', { method: 'POST', body: JSON.stringify({ challenge_token: totpChallenge, code: values.totp }) })
       finishLogin(data)
     } catch (error) {
-      setMessage(error.message)
+      setMessage(errorMessage(error))
     } finally {
       setBusy(false)
     }

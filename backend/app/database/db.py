@@ -2,6 +2,7 @@
 import psycopg
 from cryptography.fernet import Fernet
 from psycopg.rows import dict_row
+from urllib.parse import urlsplit
 
 from app.config import DATABASE_URL, DATA_ENCRYPTION_KEY
 
@@ -24,4 +25,6 @@ def decrypt_value(val):
 
 # The caller uses a with block to commit or roll back and close the connection
 def get_conn():
-    return psycopg.connect(DATABASE_URL, row_factory=dict_row, sslmode="verify-full", sslrootcert="/certs/localhost.crt")
+    if urlsplit(DATABASE_URL).hostname == "db":
+        return psycopg.connect(DATABASE_URL, row_factory=dict_row, sslmode="verify-full", sslrootcert="/certs/localhost.crt")
+    return psycopg.connect(DATABASE_URL, row_factory=dict_row, sslmode="prefer")

@@ -27,83 +27,76 @@ The backend calculates values such as BMI, wellness score, and goal progress. AI
 
 | Layer | Tooling |
 | --- | --- |
-| 🎛️ Frontend | React, Vite, JavaScript, and CSS |
+| 🎛️ Frontend | React, TypeScript, Vite, Chart.js, and CSS |
 | ⚙️ Backend | Python, FastAPI, Pydantic, and psycopg |
-| 🗄️ Database | PostgreSQL 18 |
-| 🤖 AI requests | REST APIs with httpx and provider fallback |
+| 🗄️ Database | PostgreSQL |
+| 🤖 AI requests | REST APIs with httpx |
 | 🐳 Local services | Docker Compose and Mailpit for email previews |
 
 ## 🚀 Setup And Run
 
 ### ✅ Prerequisites
 
-- [Docker Desktop](https://www.docker.com/products/docker-desktop/) or Docker Engine with Docker Compose
-- Internet access for the first build and any AI provider requests
-- An API key for at least one AI provider if you want to generate AI insights
+- Docker Desktop or Docker Engine with Compose for Option 1; Python, Node.js, and PostgreSQL for Option 2
+- An AI provider API key only if you want AI insights
 
-### 📥 Set Up The Environment
+### 🐳 Run With Docker
 
-1. Open a terminal in the project folder.
-
-2. Copy the example environment file:
+1. Copy the example environment file:
 
    ```bash
+   # Copy the prefilled local settings
    cp .env.example .env
    ```
 
-3. Keep the existing `POSTGRES_PASSWORD` value in `.env`; Docker Compose uses it for the database and the backend uses the same value when connecting. Add a provider key if you want to use AI. The app tries Groq, OpenRouter, then Gemini. OpenAI is tried only when `PAID_AI_FALLBACK_ENABLED=true`.
+2. Add any AI provider key to `.env` if you want AI insights. The local database, authentication, email preview, and encryption settings are already filled in.
 
-   ```env
-   GROQ_API_KEY=your_groq_api_key
-   OPENROUTER_API_KEY=your_openrouter_api_key
-   GEMINI_API_KEY=your_gemini_api_key
-   GEMINI_MODEL=gemini-3.5-flash-lite
-   ```
-
-   Add only the provider keys you plan to use. Keep `.env` private and never commit it.
-
-4. Start the application from the project root:
+3. Start the app from the project root:
 
    ```bash
+   # Build and start the app and its local services
    docker compose up --build
    ```
 
-5. Open WellnessAI:
+4. Open `https://localhost:5173` and sign in with the demo account:
 
    ```txt
-   https://localhost:5173
+   Email: ana.rivera@example.com
+   Password: demo-password
    ```
 
-   Compose creates a self-signed certificate for localhost and the internal services. Browser, frontend-to-backend, and backend-to-PostgreSQL traffic use HTTPS, and the app ports bind to this machine only. Browsers show a certificate trust warning in local development because the certificate is not issued by a trusted certificate authority. For a network deployment, use a certificate trusted by the people who access the app and set `FRONTEND_URL` and `BACKEND_URL` to its HTTPS addresses.
+Your browser may show a local certificate warning. Email verification and password reset messages appear in Mailpit at `http://localhost:8025`. To stop the app, press `Ctrl + C` or run `docker compose down`.
 
-Email verification and password reset messages are available in the local Mailpit inbox at `http://localhost:8025`.
+Google and GitHub sign-in need their own OAuth client credentials; email and password sign-in works without them.
 
-The seeded demo account is:
+<details>
+<summary><strong>🧑‍💻 Option 2: Run Without Docker</strong></summary>
+<br>
 
-```txt
-Email: ana.rivera@example.com
-Password: demo-password
-```
+Use the same root `.env` as Docker (copy `.env.example` to `.env` once if needed). Install Python, Node.js, and PostgreSQL; create a local `wellnessai` database for the `postgres` user, using the password in `POSTGRES_PASSWORD`.
 
-To use AI with the demo account, enable AI recommendations in **Privacy & Settings**. Review the fields shared with AI there as well. The app limits refresh to 3 requests per user per minute and reuses results for 24 hours when the allowed payload is unchanged.
+Install dependencies once:
 
-Press `Ctrl + C` to stop the foreground services, or run:
+- From `backend/`: `python3 -m venv .venv && ./.venv/bin/pip install -r requirements.txt`
+- From `frontend/`: `npm install`
+
+Then start the app with one command in each terminal, from the project root:
+
+Backend:
 
 ```bash
-docker compose down
+cd backend && ./.venv/bin/uvicorn app.main:app --reload --env-file ../.env
 ```
 
-### 🎚️ AI Provider Settings
+Frontend:
 
-Provider model names are configurable in `.env` with `GROQ_MODEL`, `OPENROUTER_MODEL`, `GEMINI_MODEL`, and `OPENAI_MODEL`. OpenAI is a paid fallback and remains disabled unless `PAID_AI_FALLBACK_ENABLED=true`.
+```bash
+cd frontend && npm run dev
+```
 
-The browser sends requests to the WellnessAI backend. Provider keys stay in the backend environment and are not placed in frontend code.
+Open `http://localhost:5173`. The app uses the same `.env` as Docker and creates its local encryption key automatically. Verification and reset links appear in the app during manual development.
 
-### AI Checks And Saved Results
-
-The backend calculates the numbers and sends only the fields selected in **Privacy & Settings**. Providers receive a strict JSON Schema with one recommendation keyed to each goal category and a priority limited to high, medium, or low. The backend still validates required fields, links, email addresses, priority-goal references, and known direct conflicts with saved restrictions before saving. These checks catch format and obvious safety problems; they cannot confirm every health claim, and the app does not verify every factual health claim. Provider logs show safe validation reasons or failure categories without logging keys or health payloads.
-
-If a refresh has the same allowed payload as a saved result from the last 24 hours, WellnessAI shows that result without calling a provider. Changed or expired payloads trigger a new provider request. Refresh is limited to 3 attempts per user per minute; when providers fail or return invalid output, the last saved insights stay visible.
+</details>
 
 ## 🧭 Usage Guide
 
@@ -119,24 +112,19 @@ If a refresh has the same allowed payload as a saved result from the last 24 hou
 
 | Flow | What WellnessAI provides |
 | --- | --- |
-| 🔐 Account | Email and password sign-in, email verification, password reset, and optional two-factor authentication |
+| 🔐 Account | Email and password sign-in, email verification, password reset, optional two-factor authentication, and sign-out after 15 minutes without user activity |
 | 🧭 Onboarding | Consent choices and a guided health profile setup |
 | 📝 Health tracking | Weight, activity, and lifestyle habit logs |
 | 🧮 Calculations | Backend-calculated BMI, wellness score, and goal progress |
 | 📊 Progress | Historical charts, comparisons, activity heatmap, and goal tracking |
-| 🤖 AI insights | Weekly and monthly health summaries and recommendations based on user-approved fields |
-| 🔒 Privacy | Field-level AI sharing choices; names, emails, age, gender, and free-text notes are never shared |
+| 🤖 AI insights | Weekly and monthly summaries, recommendations, saved results during provider outages, and refresh limits |
+| 🔒 Privacy | Field-level AI sharing choices and a shared-fields preview; names, emails, age, gender, and free-text notes are never shared |
+| 🕘 History | Timestamped profile, goal, and health metric snapshots over time |
 | 📤 Export | JSON and CSV data downloads |
 
 ## 🎁 Extra Functionality
 
-| Flow | Added value | Why it helps |
+| Flow | Extra benefit | Why it helps |
 | --- | --- | --- |
-| AI | Provider fallback | The backend can try another configured provider when one is unavailable |
-| AI | Saved insight history | Previously generated insights remain available when a provider request fails |
-| AI | Payload reuse and refresh limits | Unchanged payloads reuse saved insights for 24 hours; refresh is limited to 3 requests per minute |
-| Privacy | Shared-fields preview | Review the simplified information prepared for AI before refreshing insights |
-| Email | Local inbox preview | Check development emails in Mailpit without sending them to a real inbox |
-| Data | Historical snapshots | Follow profile, goal, and health metric changes over time |
-
-The goal is to make health tracking clear, personal, and easy to keep up with.
+| AI | 4 AI providers enabled | Free providers are tried first—Groq → OpenRouter → Gemini—with optional paid OpenAI fallback when enabled |
+| Email | Safer email testing | Preview verification, password-reset, and export emails locally in Mailpit before enabling real inbox delivery with SMTP |

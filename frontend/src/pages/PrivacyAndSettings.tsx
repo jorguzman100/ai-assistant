@@ -1,8 +1,10 @@
 // Manage account, security, privacy, AI sharing, and consent history
 import { useEffect, useState } from 'react'
 import { api, getAccessTokenExpiry } from '../lib/api'
+import { errorMessage } from '../types'
+import type { ApiObject, AppUser, PrivacySettingsProps } from '../types'
 
-const consentLabels = {
+const consentLabels: Record<string, string> = {
   terms_of_service: 'Terms of service',
   health_data: 'Health data',
   ai_processing: 'AI recommendations',
@@ -18,7 +20,7 @@ const aiFieldSections = [
   { title: 'History and wellness', fields: ['metric_history', 'activity_history', 'habit_history', 'wellness_analytics'] },
 ]
 
-const aiFieldLabels = {
+const aiFieldLabels: Record<string, string> = {
   age: 'Age',
   gender: 'Gender',
   height_cm: 'Height',
@@ -39,11 +41,11 @@ const aiFieldLabels = {
   notes: 'Free-text notes',
 }
 
-function dateLabel(value) {
+function dateLabel(value: string | number | Date) {
   return new Date(value).toLocaleString('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' })
 }
 
-function readDraft(data) {
+function readDraft(data: ApiObject): ApiObject {
   return {
     display_name: data.display_name || '',
     allow_ai_processing: data.allow_ai_processing,
@@ -53,18 +55,18 @@ function readDraft(data) {
   }
 }
 
-function formatRemaining(seconds) {
+function formatRemaining(seconds: number) {
   const remaining = Math.max(0, seconds)
   return `${Math.floor(remaining / 60)}m ${String(remaining % 60).padStart(2, '0')}s`
 }
 
-export default function PrivacyAndSettings({ user, onDataChanged, onUserUpdated, onAccountDeleted }) {
-  const [settings, setSettings] = useState(null)
-  const [draft, setDraft] = useState(null)
-  const [aiPayload, setAiPayload] = useState(null)
+export default function PrivacyAndSettings({ user, onDataChanged, onUserUpdated, onAccountDeleted }: PrivacySettingsProps) {
+  const [settingsState, setSettingsState] = useState<ApiObject | null>(null)
+  const [draftState, setDraftState] = useState<ApiObject | null>(null)
+  const [aiPayload, setAiPayload] = useState<ApiObject | null>(null)
   const [aiPayloadError, setAiPayloadError] = useState('')
   const [secondsLeft, setSecondsLeft] = useState(0)
-  const [totpSetup, setTotpSetup] = useState(null)
+  const [totpSetup, setTotpSetup] = useState<ApiObject | null>(null)
   const [totpCode, setTotpCode] = useState('')
   const [totpLoading, setTotpLoading] = useState(false)
   const [resetLink, setResetLink] = useState('')
@@ -76,17 +78,19 @@ export default function PrivacyAndSettings({ user, onDataChanged, onUserUpdated,
   const [notice, setNotice] = useState('')
   const [saving, setSaving] = useState(false)
   const [sidebarOpen, setSidebarOpen] = useState(false)
+  const settings: ApiObject = settingsState || {}
+  const draft: ApiObject = draftState || {}
 
   useEffect(() => {
     let active = true
     async function loadSettings() {
       try {
-        const data = await api('/api/settings')
+        const data = await api<ApiObject>('/api/settings')
         if (!active) return
-        setSettings(data)
-        setDraft(readDraft(data))
+        setSettingsState(data)
+        setDraftState(readDraft(data))
       } catch (requestError) {
-        if (active) setError(requestError.message)
+        if (active) setError(errorMessage(requestError))
       }
     }
     loadSettings()
@@ -95,38 +99,38 @@ export default function PrivacyAndSettings({ user, onDataChanged, onUserUpdated,
 
   useEffect(() => {
     let active = true
-    api('/api/ai-payload')
+    api<ApiObject>('/api/ai-payload')
       .then((payload) => { if (active) setAiPayload(payload) })
-      .catch((requestError) => { if (active) setAiPayloadError(requestError.message) })
+      .catch((requestError) => { if (active) setAiPayloadError(errorMessage(requestError)) })
     return () => { active = false }
   }, [user])
 
   useEffect(() => {
-    if (!settings) return
+    if (!settingsState) return
     const updateExpiry = () => setSecondsLeft(Math.max(0, getAccessTokenExpiry() - Math.floor(Date.now() / 1000)))
     updateExpiry()
     const timer = window.setInterval(updateExpiry, 1000)
     return () => window.clearInterval(timer)
-  }, [settings?.access_expires_at])
+  }, [settingsState?.access_expires_at])
 
   useEffect(() => {
     if (!deleteConfirmOpen) return
-    const closeOnEscape = (event) => {
+    const closeOnEscape = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && !deleteLoading) setDeleteConfirmOpen(false)
     }
     window.addEventListener('keydown', closeOnEscape)
     return () => window.removeEventListener('keydown', closeOnEscape)
   }, [deleteConfirmOpen, deleteLoading])
 
-  function updateField(field, value) {
-    setDraft((current) => {
-      return { ...current, [field]: value }
+  function updateField(field: string, value: unknown) {
+    setDraftState((current) => {
+      return { ...(current || {}), [field]: value }
     })
     setNotice('')
   }
 
-  function toggleAiField(field, checked) {
-    const allowed = new Set(draft.ai_allowed_fields)
+  function toggleAiField(field: string, checked: boolean) {
+    const allowed = new Set(draft.ai_allowed_fields || [])
     if (checked) allowed.add(field)
     else allowed.delete(field)
     updateField('ai_allowed_fields', [...allowed])
@@ -137,27 +141,27 @@ export default function PrivacyAndSettings({ user, onDataChanged, onUserUpdated,
     setError('')
     setNotice('')
     try {
-      const saved = await api('/api/settings', { method: 'PUT', body: JSON.stringify(draft) })
-      setSettings(saved)
-      setDraft(readDraft(saved))
+      const saved = await api<ApiObject>('/api/settings', { method: 'PUT', body: JSON.stringify(draft) })
+      setSettingsState(saved)
+      setDraftState(readDraft(saved))
       try {
-        setAiPayload(await api('/api/ai-payload'))
+        setAiPayload(await api<ApiObject>('/api/ai-payload'))
         setAiPayloadError('')
       } catch (previewError) {
-        setAiPayloadError(previewError.message)
+        setAiPayloadError(errorMessage(previewError))
       }
-      onUserUpdated({ ...user, display_name: saved.display_name })
+      onUserUpdated({ ...user, display_name: saved.display_name } as AppUser)
       onDataChanged?.()
       setNotice('Your settings are saved.')
     } catch (requestError) {
-      setError(requestError.message)
+      setError(errorMessage(requestError))
     } finally {
       setSaving(false)
     }
   }
 
   function discardChanges() {
-    setDraft(readDraft(settings))
+    setDraftState(readDraft(settings))
     setNotice('')
   }
 
@@ -166,11 +170,11 @@ export default function PrivacyAndSettings({ user, onDataChanged, onUserUpdated,
     setNotice('')
     setTotpLoading(true)
     try {
-      const setup = await api('/api/settings/totp/setup', { method: 'POST' })
+      const setup = await api<ApiObject>('/api/settings/totp/setup', { method: 'POST' })
       setTotpSetup({ ...setup, enabled: true })
       setTotpCode('')
     } catch (requestError) {
-      setError(requestError.message)
+      setError(errorMessage(requestError))
     } finally {
       setTotpLoading(false)
     }
@@ -180,15 +184,15 @@ export default function PrivacyAndSettings({ user, onDataChanged, onUserUpdated,
     setError('')
     setTotpLoading(true)
     try {
-      const updated = await api('/api/settings/totp', { method: 'PUT', body: JSON.stringify({ enabled: totpSetup.enabled, code: totpCode }) })
-      setSettings((current) => ({ ...current, totp_enabled: updated.totp_enabled }))
+      const updated = await api<ApiObject>('/api/settings/totp', { method: 'PUT', body: JSON.stringify({ enabled: totpSetup?.enabled, code: totpCode }) })
+      setSettingsState((current) => ({ ...(current || {}), totp_enabled: updated.totp_enabled }))
       onUserUpdated({ ...user, totp_enabled: updated.totp_enabled })
       onDataChanged?.()
       setTotpSetup(null)
       setTotpCode('')
       setNotice(updated.totp_enabled ? 'Two-factor authentication is on.' : 'Two-factor authentication is off.')
     } catch (requestError) {
-      setError(requestError.message)
+      setError(errorMessage(requestError))
     } finally {
       setTotpLoading(false)
     }
@@ -199,7 +203,7 @@ export default function PrivacyAndSettings({ user, onDataChanged, onUserUpdated,
       try {
         await api('/api/settings/totp/setup', { method: 'DELETE' })
       } catch (requestError) {
-        setError(requestError.message)
+        setError(errorMessage(requestError))
         return
       }
     }
@@ -219,11 +223,11 @@ export default function PrivacyAndSettings({ user, onDataChanged, onUserUpdated,
     setResetLink('')
     setResetSending(true)
     try {
-      const result = await api('/api/auth/forgot-password', { method: 'POST', body: JSON.stringify({ email: settings.email }) })
+      const result = await api<ApiObject>('/api/auth/forgot-password', { method: 'POST', body: JSON.stringify({ email: settings.email }) })
       setResetLink(result.reset_link || '')
       setNotice(result.delivery === 'email' ? `Reset link sent to ${settings.email}.` : 'Reset link created. Open the link below to reset your password.')
     } catch (requestError) {
-      setError(requestError.message)
+      setError(errorMessage(requestError))
     } finally {
       setResetSending(false)
     }
@@ -236,22 +240,22 @@ export default function PrivacyAndSettings({ user, onDataChanged, onUserUpdated,
       await api('/api/account', { method: 'DELETE' })
       onAccountDeleted()
     } catch (requestError) {
-      setDeleteError(requestError.message)
+      setDeleteError(errorMessage(requestError))
     } finally {
       setDeleteLoading(false)
     }
   }
 
-  const hasChanges = settings && draft && (
+  const hasChanges = Boolean(settingsState && draftState && (
     settings.display_name !== draft.display_name ||
     settings.allow_ai_processing !== draft.allow_ai_processing ||
     settings.allow_public_profile !== draft.allow_public_profile ||
     settings.email_notifications !== draft.email_notifications ||
-    JSON.stringify([...(settings.ai_allowed_fields || [])].sort()) !== JSON.stringify([...draft.ai_allowed_fields].sort())
-  )
-  function consentStatus(record, index) {
-    const earlierGrant = settings.consent_records.slice(0, index).some((previous) => previous.consent_type === record.consent_type && previous.granted)
-    const nextChoice = settings.consent_records.slice(index + 1).find((next) => next.consent_type === record.consent_type)
+    JSON.stringify([...(settings.ai_allowed_fields || [])].sort()) !== JSON.stringify([...(draft.ai_allowed_fields || [])].sort())
+  ))
+  function consentStatus(record: ApiObject, index: number) {
+    const earlierGrant = settings.consent_records.slice(0, index).some((previous: ApiObject) => previous.consent_type === record.consent_type && previous.granted)
+    const nextChoice = settings.consent_records.slice(index + 1).find((next: ApiObject) => next.consent_type === record.consent_type)
     if (record.revoked_at && record.granted && nextChoice && !nextChoice.granted) return 'Granted, then turned off'
     if (record.revoked_at && !record.granted && nextChoice?.granted) return 'Declined, then granted'
     if (record.granted) return record.revoked_at ? 'Granted, then updated' : 'Granted'
@@ -259,11 +263,11 @@ export default function PrivacyAndSettings({ user, onDataChanged, onUserUpdated,
     return earlierGrant ? 'Turned off' : 'Declined'
   }
 
-  function consentDescription(record) {
+  function consentDescription(record: ApiObject) {
     return `Policy ${record.policy_version} · Saved ${dateLabel(record.granted_at)}${record.revoked_at ? ` · Choice ended ${dateLabel(record.revoked_at)}` : ''}`
   }
 
-  function preferenceRow(label, description, field) {
+  function preferenceRow(label: string, description: string, field: string) {
     return <div className="list-item" key={field}>
       <div><div className="list-label">{label}</div><div className="list-desc">{description}</div></div>
       <label className="toggle"><input type="checkbox" aria-label={label} checked={draft[field]} onChange={(event) => updateField(field, event.target.checked)} /><span className="track" /></label>
@@ -276,12 +280,12 @@ export default function PrivacyAndSettings({ user, onDataChanged, onUserUpdated,
     <main className="view">
       <p className="muted mt-0">Manage your account, security, and privacy choices.</p>
       {error && <div className="form-error" role="alert">{error}</div>}
-      {!draft ? !error && <div className="ht-empty">Loading your settings…</div> : <>
+      {!draftState ? !error && <div className="ht-empty">Loading your settings…</div> : <>
         <div className="settings-grid">
           <div className="settings-form-card" data-topic="bmi">
             <div className="settings-form-head"><div><div className="settings-form-title"><span className="topic-dot" />Account</div><div className="settings-form-desc">Your account details.</div></div><span className={`badge ${settings.email_verified ? 'badge-success' : 'badge-warning'}`}>{settings.email_verified ? '✓ Email verified' : '! Email unverified'}</span></div>
             <div className="profile-form-grid">
-              <div className="pf-field span-2"><label htmlFor="settings-display-name">Display name</label><input id="settings-display-name" type="text" maxLength="120" value={draft.display_name} onChange={(event) => updateField('display_name', event.target.value)} /></div>
+              <div className="pf-field span-2"><label htmlFor="settings-display-name">Display name</label><input id="settings-display-name" type="text" maxLength={120} value={draft.display_name} onChange={(event) => updateField('display_name', event.target.value)} /></div>
               <div className="pf-field span-2"><label htmlFor="settings-email">Email</label><input id="settings-email" type="email" value={settings.email} disabled /><div className="hint">This address is used to sign in.</div></div>
             </div>
             <div className="session-summary mt-16">
@@ -297,7 +301,7 @@ export default function PrivacyAndSettings({ user, onDataChanged, onUserUpdated,
             </div>
             {totpSetup && <div className="info-box mt-16">
               {totpSetup.enabled ? <><strong>Set up your authenticator</strong><p>Add an account manually in your authenticator app with this setup key, then enter its current six-digit code.</p><code>{totpSetup.secret}</code></> : <><strong>Turn off two-factor authentication</strong><p>Enter your current authenticator code to confirm.</p></>}
-              <div className="pf-field mt-16"><label htmlFor="settings-totp-code">Authenticator code</label><input id="settings-totp-code" inputMode="numeric" autoComplete="one-time-code" maxLength="6" value={totpCode} onChange={(event) => setTotpCode(event.target.value.replace(/\D/g, ''))} /></div>
+              <div className="pf-field mt-16"><label htmlFor="settings-totp-code">Authenticator code</label><input id="settings-totp-code" inputMode="numeric" autoComplete="one-time-code" maxLength={6} value={totpCode} onChange={(event) => setTotpCode(event.target.value.replace(/\D/g, ''))} /></div>
               <div className="flex gap-8 mt-16"><button className="btn btn-primary btn-sm" disabled={totpCode.length !== 6 || totpLoading} onClick={confirmTotpChange}>{totpLoading ? 'Checking…' : 'Confirm'}</button><button className="btn btn-ghost btn-sm" disabled={totpLoading} onClick={cancelTotpChange}>Cancel</button></div>
             </div>}
             {resetLink && <div className="info-box mt-16"><a href={resetLink}>Open password reset link</a></div>}
@@ -316,12 +320,12 @@ export default function PrivacyAndSettings({ user, onDataChanged, onUserUpdated,
         <div className="settings-form-card" data-topic="activity">
           <div className="settings-form-head"><div><div className="settings-form-title"><span className="topic-dot" />Fields shared with AI</div><div className="settings-form-desc">Only checked fields are allowed for AI recommendations. Age, gender, and free-text notes are never shared.</div></div></div>
           {aiFieldSections.map((section) => {
-            const fields = section.fields.filter((name) => settings.ai_field_catalog.some((field) => field.field_name === name))
+            const fields = section.fields.filter((name) => settings.ai_field_catalog.some((field: ApiObject) => field.field_name === name))
             if (!fields.length) return null
             return <div key={section.title}>
               <div className="section-title">{section.title}</div>
               {fields.map((name) => {
-                const field = settings.ai_field_catalog.find((item) => item.field_name === name)
+                const field = settings.ai_field_catalog.find((item: ApiObject) => item.field_name === name)
                 const neverShare = ['age', 'gender', 'notes'].includes(field.field_name)
                 const checked = !neverShare && draft.ai_allowed_fields.includes(field.field_name)
                 const badgeMuted = neverShare || !checked
@@ -343,7 +347,7 @@ export default function PrivacyAndSettings({ user, onDataChanged, onUserUpdated,
 
         <div className="settings-form-card" data-topic="goals">
           <div className="settings-form-head"><div><div className="settings-form-title"><span className="topic-dot" />Consent history</div><div className="settings-form-desc">A record of each choice and when it changed.</div></div></div>
-          {settings.consent_records.length ? settings.consent_records.map((record, index) => <div className="consent-history-item" key={`${record.consent_type}-${record.granted_at}-${index}`}>
+          {settings.consent_records.length ? settings.consent_records.map((record: ApiObject, index: number) => <div className="consent-history-item" key={`${record.consent_type}-${record.granted_at}-${index}`}>
             <div><div className="consent-history-type">{consentLabels[record.consent_type] || record.consent_type}</div><div className="consent-history-meta">{consentDescription(record)}</div></div>
             <span className={`badge ${record.granted && !record.revoked_at ? 'badge-success' : 'badge-muted'}`}>{consentStatus(record, index)}</span>
           </div>) : <div className="muted" style={{ fontSize: 13 }}>There are no consent records yet.</div>}

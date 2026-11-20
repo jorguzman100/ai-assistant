@@ -1029,7 +1029,7 @@ def get_ai_payload(authorization: str | None = Header(default=None)):
 @app.post("/api/ai/refresh")
 def refresh_ai(authorization: str | None = Header(default=None)):
     user = get_authenticated_user(authorization)
-    from app.ai import build_ai_payload, generate_ai_response, get_ai_restrictions, load_cached_ai_results, load_latest_ai_metadata, load_latest_ai_results, save_ai_response
+    from app.ai import build_ai_payload, generate_ai_response, get_ai_restrictions, load_latest_ai_metadata, load_latest_ai_results, save_ai_response
 
     with get_conn() as conn:
         privacy = conn.execute(
@@ -1041,20 +1041,6 @@ def refresh_ai(authorization: str | None = Header(default=None)):
 
     check_ai_refresh_limit(user["id"])
     payload = build_ai_payload(user["id"])
-    with get_conn() as conn:
-        cached = load_cached_ai_results(conn, user["id"], payload)
-    if cached:
-        insights, recommendations, cached_metadata = cached
-        return {
-            "available": True,
-            "cached": True,
-            "reused": True,
-            "error": None,
-            "insights": [dict(row) for row in insights],
-            "recommendations": [dict(row) for row in recommendations],
-            "metadata": cached_metadata,
-        }
-
     restrictions = get_ai_restrictions(user["id"])
     result, metadata, error = generate_ai_response(payload, restrictions)
     if result is None:
@@ -1064,7 +1050,6 @@ def refresh_ai(authorization: str | None = Header(default=None)):
         return {
             "available": False,
             "cached": bool(insights),
-            "reused": False,
             "error": error,
             "insights": [dict(row) for row in insights],
             "recommendations": [dict(row) for row in recommendations],
@@ -1077,7 +1062,6 @@ def refresh_ai(authorization: str | None = Header(default=None)):
     return {
         "available": True,
         "cached": False,
-        "reused": False,
         "error": None,
         "insights": [dict(row) for row in insights],
         "recommendations": [dict(row) for row in recommendations],
@@ -1933,6 +1917,12 @@ def create_health_metric(data: WeightLogInput, authorization: str | None = Heade
     event_time = data.recorded_at or datetime.now(timezone.utc)
     before_snapshot = read_dashboard_history_snapshot(authorization, event_time)
     with get_conn() as conn:
+        duplicate = conn.execute(
+            "SELECT id FROM health_metrics WHERE user_id = %s AND recorded_at = %s AND source_type = 'weight' LIMIT 1",
+            (user["id"], event_time),
+        ).fetchone()
+        if duplicate:
+            raise HTTPException(status_code=409, detail="A weight entry already exists at this timestamp. Choose a different time.")
         profile = decrypt_row(conn.execute("SELECT height_cm FROM health_profiles WHERE user_id = %s", (user["id"],)).fetchone(), ("height_cm",), ("height_cm",)) or {}
         height = float(profile.get("height_cm") or 0)
         if not height:

@@ -18,7 +18,6 @@ from app.config import (
     OPENROUTER_API_KEY,
     OPENROUTER_MODEL,
     PAID_AI_FALLBACK_ENABLED,
-    AI_PAYLOAD_CACHE_HOURS,
 )
 from app.database.db import decrypt_value, get_conn
 
@@ -516,25 +515,6 @@ def load_latest_ai_results(conn, user_id):
     if not latest or not latest["created_at"]:
         return [], []
     return load_ai_results_at(conn, user_id, latest["created_at"])
-
-
-# Reuse a successful response only when the exact allowed payload is unchanged
-def load_cached_ai_results(conn, user_id, payload):
-    latest = conn.execute(
-        "SELECT max(created_at) AS created_at FROM ai_insights WHERE user_id = %s AND status = 'ok' AND prompt_version = %s AND request_payload = %s AND created_at >= now() - (%s * interval '1 hour')",
-        (user_id, PROMPT_VERSION, Jsonb(payload), AI_PAYLOAD_CACHE_HOURS),
-    ).fetchone()
-    if not latest or not latest["created_at"]:
-        return None
-    insights, recommendations = load_ai_results_at(conn, user_id, latest["created_at"])
-    if not insights:
-        return None
-    metadata = conn.execute(
-        "SELECT response_payload FROM ai_insights WHERE user_id = %s AND created_at = %s AND status = 'ok' ORDER BY ref_number LIMIT 1",
-        (user_id, latest["created_at"]),
-    ).fetchone()
-    response_payload = (metadata or {}).get("response_payload") or {}
-    return insights, recommendations, response_payload.get("_ai_metadata")
 
 
 # Read generation details from the response JSON without adding database columns

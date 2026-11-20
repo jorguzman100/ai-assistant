@@ -1,27 +1,29 @@
 // Show the user's current wellness data and keep the log controls close by
 import { useEffect, useRef, useState } from 'react'
 import { api } from '../lib/api'
+import { errorMessage, errorStatus } from '../types'
+import type { ApiObject, DashboardData, DashboardProps, UnitPreference } from '../types'
 import ActivityLogModal from '../components/ActivityLogModal'
 import LifestyleLogModal from '../components/LifestyleLogModal'
 import WeightLogModal from '../components/WeightLogModal'
 
-const activityIcons = { walk: '🚶', run: '🏃', cycle: '🚴', strength: '🏋️', yoga: '🧘', swim: '🏊', sport: '⚽', other: '➕' }
-const aiGoalLabels = { weight_loss: 'Weight loss', muscle_gain: 'Muscle gain', endurance: 'Endurance', activity_level: 'Activity level', habits: 'Habits' }
+const activityIcons: Record<string, string> = { walk: '🚶', run: '🏃', cycle: '🚴', strength: '🏋️', yoga: '🧘', swim: '🏊', sport: '⚽', other: '➕' }
+const aiGoalLabels: Record<string, string> = { weight_loss: 'Weight loss', muscle_gain: 'Muscle gain', endurance: 'Endurance', activity_level: 'Activity level', habits: 'Habits' }
 
-function dateValue(value) {
+function dateValue(value: string) {
   return new Date(value).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
 }
 
-function displayWeight(value, unit) {
+function displayWeight(value: number, unit: UnitPreference) {
   return unit === 'imperial' ? (Number(value) * 2.20462).toFixed(1) : Number(value).toFixed(1)
 }
 
-function goalPartLabel(metric) {
+function goalPartLabel(metric: string) {
   return ({ strength_pushups: 'PUSHUPS', strength_squats: 'SQUATS', endurance_run_minutes: 'RUN', endurance_walk_minutes: 'WALK', weekly_activity_sessions: 'SESSIONS', weekly_activity_minutes: 'MINUTES', sleep_hours: 'SLEEP', water_glasses: 'WATER', outdoor_minutes: 'OUTDOORS', meditation_minutes: 'MEDITATION' })[metric] || ''
 }
 
-function Dashboard({ user, dataVersion, onDataChanged, onNavigate }) {
-  const [data, setData] = useState(null)
+function Dashboard({ user, dataVersion, onDataChanged, onNavigate }: DashboardProps) {
+  const [data, setData] = useState<DashboardData | null>(null)
   const [modal, setModal] = useState('')
   const [menuOpen, setMenuOpen] = useState(false)
   const [sidebarOpen, setSidebarOpen] = useState(false)
@@ -34,18 +36,18 @@ function Dashboard({ user, dataVersion, onDataChanged, onNavigate }) {
 
   async function refresh() {
     const version = ++loadVersion.current
-    const result = await api('/api/dashboard')
+      const result = await api<DashboardData>('/api/dashboard')
     if (version === loadVersion.current) setData(result)
   }
 
   async function refreshAi() {
     setAiLoading(true)
     try {
-      const result = await api('/api/ai/refresh', { method: 'POST', timeout: 65000 })
+      const result = await api<ApiObject>('/api/ai/refresh', { method: 'POST', timeout: 65000 })
       setData((current) => current ? { ...current, insights: result.insights || [], recommendations: result.recommendations || [], ai_metadata: result.metadata || null } : current)
-      setToast(result.reused ? 'Showing saved insights for unchanged data' : result.available ? 'AI insights refreshed' : 'AI is temporarily unavailable. Showing cached insights.')
+      setToast(result.available ? 'AI insights refreshed' : 'AI is temporarily unavailable. Showing cached insights.')
     } catch (error) {
-      setToast(error.status === 403 || error.status === 429 ? error.message : 'AI is temporarily unavailable. Showing cached insights.')
+      setToast(errorStatus(error) === 403 || errorStatus(error) === 429 ? errorMessage(error) : 'AI is temporarily unavailable. Showing cached insights.')
     } finally {
       setAiLoading(false)
       window.setTimeout(() => setToast(''), 4000)
@@ -54,18 +56,18 @@ function Dashboard({ user, dataVersion, onDataChanged, onNavigate }) {
 
   useEffect(() => {
     setData(null)
-    refresh().catch((error) => setToast(error.message))
+    refresh().catch((error) => setToast(errorMessage(error)))
   }, [dataVersion])
 
   useEffect(() => {
-    function closeWithEscape(event) {
+    function closeWithEscape(event: KeyboardEvent) {
       if (event.key === 'Escape') setModal('')
     }
     window.addEventListener('keydown', closeWithEscape)
     return () => window.removeEventListener('keydown', closeWithEscape)
   }, [])
 
-  async function saveEntry(path, body) {
+  async function saveEntry(path: string, body: ApiObject) {
     try {
       await api(path, { method: 'POST', body: JSON.stringify(body) })
       setModal('')
@@ -73,8 +75,9 @@ function Dashboard({ user, dataVersion, onDataChanged, onNavigate }) {
       setToast('Entry saved')
       window.setTimeout(() => setToast(''), 2400)
     } catch (error) {
-      setToast(error.message)
+      setToast(errorMessage(error))
       window.setTimeout(() => setToast(''), 4000)
+      throw error
     }
   }
 

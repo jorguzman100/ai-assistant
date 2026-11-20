@@ -8,12 +8,14 @@ import History from './pages/History'
 import Progress from './pages/Progress'
 import PrivacyAndSettings from './pages/PrivacyAndSettings'
 import Export from './pages/Export'
-import { api, clearSession, getAccessTokenExpiry, refreshSession } from './lib/api'
+import { api, clearSession, expireInactiveSession, getAccessTokenExpiry, getSessionLastActivity, isSessionInactive, recordSessionActivity, revokeRefreshToken, sessionActivityKey, sessionIdleMilliseconds, refreshSession } from './lib/api'
+import { errorStatus } from './types'
+import type { AppUser, PageName } from './types'
 
 // Restore a session once, then show the page that belongs to the signed-in user
 export default function App() {
-  const [session, setSession] = useState(null)
-  const [page, setPage] = useState('onboarding')
+  const [session, setSession] = useState<AppUser | null>(null)
+  const [page, setPage] = useState<PageName>('onboarding')
   const [profileSection, setProfileSection] = useState('')
   const [sessionReady, setSessionReady] = useState(false)
   const [dataVersion, setDataVersion] = useState(0)
@@ -30,10 +32,16 @@ export default function App() {
       setSessionReady(true)
       return
     }
+    if (isSessionInactive()) {
+      expireInactiveSession()
+      setSessionReady(true)
+      return
+    }
+    if (!getSessionLastActivity()) recordSessionActivity()
     const accessTokenIsValid = accessToken && getAccessTokenExpiry() > Math.floor(Date.now() / 1000)
 
     let active = true
-    let retryTimer
+    let retryTimer: number | undefined
     async function restoreSession() {
       try {
         if (!accessTokenIsValid) {
@@ -49,13 +57,13 @@ export default function App() {
           setSessionReady(true)
           return
         }
-        const user = await api('/api/auth/me')
+        const user = await api<AppUser>('/api/auth/me')
         if (!active) return
         setSession(user)
         setSessionReady(true)
       } catch (error) {
         if (!active) return
-        if (error.status === 403) {
+        if (errorStatus(error) === 403) {
           clearSession()
           setSession(null)
           setSessionReady(true)
@@ -78,7 +86,7 @@ export default function App() {
     }
   }, [])
 
-  // Return to sign-in only when the refresh token itself is rejected
+  // Return to sign-in when refresh or inactivity ends the session
   useEffect(() => {
     const expireSession = () => {
       clearSession()
@@ -89,34 +97,53 @@ export default function App() {
     return () => window.removeEventListener('wellnessai:session-expired', expireSession)
   }, [])
 
-  // Refresh the short-lived access token while a session stays active
+  // End the session after 15 minutes without a user action
   useEffect(() => {
     if (!session) return
-    let timer
-    let active = true
-    const scheduleRefresh = (delay) => {
-      timer = window.setTimeout(async () => {
-        try {
-          const nextSession = await refreshSession()
-          if (!active || !nextSession) return
-          setSession(nextSession.user)
-        } catch {
-          if (active) scheduleRefresh(60 * 1000)
-        }
-      }, delay)
-    }
-    scheduleRefresh(12 * 60 * 1000)
-    return () => {
-      active = false
+    let timer: number | undefined
+    const scheduleExpiration = () => {
       window.clearTimeout(timer)
+      if (!getSessionLastActivity()) recordSessionActivity()
+      const remaining = sessionIdleMilliseconds - (Date.now() - getSessionLastActivity())
+      if (remaining <= 0) {
+        expireInactiveSession()
+        return
+      }
+      timer = window.setTimeout(expireInactiveSession, remaining)
+    }
+
+    const handleActivity = () => {
+      if (isSessionInactive()) {
+        expireInactiveSession()
+        return
+      }
+      recordSessionActivity()
+      scheduleExpiration()
+    }
+    const handleStorage = (event: StorageEvent) => {
+      if (event.key === sessionActivityKey) scheduleExpiration()
+    }
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') scheduleExpiration()
+    }
+
+    const activityEvents = ['pointerdown', 'keydown', 'scroll', 'touchstart']
+    activityEvents.forEach((eventName) => window.addEventListener(eventName, handleActivity, { passive: true }))
+    window.addEventListener('storage', handleStorage)
+    document.addEventListener('visibilitychange', handleVisibility)
+    scheduleExpiration()
+    return () => {
+      window.clearTimeout(timer)
+      activityEvents.forEach((eventName) => window.removeEventListener(eventName, handleActivity))
+      window.removeEventListener('storage', handleStorage)
+      document.removeEventListener('visibilitychange', handleVisibility)
     }
   }, [session])
 
   // Revoke the refresh token before returning to the authentication page
   async function signOut() {
-    const refreshToken = localStorage.getItem('wellnessai_refresh') || sessionStorage.getItem('wellnessai_refresh')
     try {
-      if (refreshToken) await api('/api/auth/logout', { method: 'POST', body: JSON.stringify({ token: refreshToken }) })
+      await revokeRefreshToken()
     } finally {
       clearSession()
       setSession(null)
@@ -148,12 +175,11 @@ export default function App() {
       </aside>
       <div className="main" style={{ overflow: 'clip' }}>
         {page === 'dashboard' ? <Dashboard user={session} dataVersion={dataVersion} onDataChanged={markDataChanged} onNavigate={(nextPage, section) => { setProfileSection(section || ''); setPage(nextPage) }} />
-          : page === 'progress' ? <Progress dataVersion={dataVersion} />
-            : page === 'history' ? <History dataVersion={dataVersion} onNavigate={setPage} />
+          : page === 'progress' ? <Progress dataVersion={dataVersion} onDataChanged={markDataChanged} />
+            : page === 'history' ? <History dataVersion={dataVersion} onNavigate={setPage} onDataChanged={markDataChanged} />
               : page === 'settings' ? <PrivacyAndSettings user={session} onDataChanged={markDataChanged} onUserUpdated={setSession} onAccountDeleted={() => { clearSession(); setSession(null); setPage('onboarding') }} />
                 : page === 'export' ? <Export user={session} />
                   : <HealthProfile user={session} onDataChanged={markDataChanged} profileSection={profileSection} onNavigate={(nextPage) => { setProfileSection(''); setPage(nextPage) }} />}
-        <footer className="footer"><span>WellnessAI · <code>schema.dbml</code></span><span /></footer>
       </div>
       <style>{'@media (max-width: 900px) { #sidebar.open { transform: translateX(0); } }'}</style>
     </div>

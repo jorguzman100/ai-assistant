@@ -1,26 +1,35 @@
 // Show saved health progress with browser-rendered charts and record-based comparisons
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../lib/api'
+import { errorMessage, errorStatus } from '../types'
+import type { ApiObject, GoalProgress, ProgressData, ProgressProps, UnitPreference } from '../types'
+import ActivityLogModal from '../components/ActivityLogModal'
+import LifestyleLogModal from '../components/LifestyleLogModal'
+import WeightLogModal from '../components/WeightLogModal'
 
-const ranges = [{ days: 7, label: '7d' }, { days: 30, label: '30d' }, { days: 60, label: '60d' }, { days: 90, label: '90d' }, { days: 365, label: 'Year' }, { days: 0, label: 'All' }]
+const ranges: Array<{ days: number; label: string }> = [{ days: 7, label: '7d' }, { days: 30, label: '30d' }, { days: 60, label: '60d' }, { days: 90, label: '90d' }, { days: 365, label: 'Year' }, { days: 0, label: 'All' }]
 const topics = [{ key: 'bmi', goal: 'weight_loss', label: 'Weight loss' }, { key: 'activity', goal: 'activity', label: 'Activity' }, { key: 'muscle_gain', goal: 'muscle_gain', label: 'Muscle gain' }, { key: 'endurance', goal: 'endurance', label: 'Endurance' }, { key: 'lifestyle', goal: 'habits', label: 'Habits' }]
-const goalPartLabels = { strength_pushups: 'PUSHUPS', strength_squats: 'SQUATS', endurance_run_minutes: 'RUN', endurance_walk_minutes: 'WALK', weekly_activity_sessions: 'SESSIONS', weekly_activity_minutes: 'MINUTES', sleep_hours: 'SLEEP', water_glasses: 'WATER', outdoor_minutes: 'OUTDOORS', meditation_minutes: 'MEDITATION' }
+const goalPartLabels: Record<string, string> = { strength_pushups: 'PUSHUPS', strength_squats: 'SQUATS', endurance_run_minutes: 'RUN', endurance_walk_minutes: 'WALK', weekly_activity_sessions: 'SESSIONS', weekly_activity_minutes: 'MINUTES', sleep_hours: 'SLEEP', water_glasses: 'WATER', outdoor_minutes: 'OUTDOORS', meditation_minutes: 'MEDITATION' }
 
-function asDate(value) { return new Date(value) }
-function dateLabel(value) { return asDate(value).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) }
-function weightValue(value, unit) { return unit === 'imperial' ? Number(value) * 2.20462 : Number(value) }
-function weightUnit(unit) { return unit === 'imperial' ? 'lbs' : 'kg' }
-function number(value, digits = 1) { return Number(Number(value || 0).toFixed(digits)) }
-function chartLibrary() { return Function('return window.Chart')() }
-function habitGoalTarget(data, metric) {
-  const profileFields = { sleep_hours: 'avg_sleep_hours', water_glasses: 'water_goal_glasses', meditation_minutes: 'meditation_minutes', outdoor_minutes: 'outdoor_minutes' }
-  const defaults = { sleep_hours: 8, water_glasses: 8, meditation_minutes: 15, outdoor_minutes: 30 }
+type HabitKey = 'sleep_hours' | 'water_glasses' | 'meditation_minutes' | 'outdoor_minutes'
+type ChartInstance = { destroy: () => void }
+type ChartConstructor = new (canvas: HTMLCanvasElement, config: ApiObject) => ChartInstance
+
+function asDate(value: string | number | Date) { return new Date(value) }
+function dateLabel(value: string | number | Date) { return asDate(value).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) }
+function weightValue(value: number | string, unit: UnitPreference) { return unit === 'imperial' ? Number(value) * 2.20462 : Number(value) }
+function weightUnit(unit: UnitPreference) { return unit === 'imperial' ? 'lbs' : 'kg' }
+function number(value: number | string | null | undefined, digits = 1) { return Number(Number(value || 0).toFixed(digits)) }
+function chartLibrary(): ChartConstructor | undefined { return (window as Window & { Chart?: ChartConstructor }).Chart }
+function habitGoalTarget(data: ProgressData | null, metric: HabitKey) {
+  const profileFields: Record<HabitKey, string> = { sleep_hours: 'avg_sleep_hours', water_glasses: 'water_goal_glasses', meditation_minutes: 'meditation_minutes', outdoor_minutes: 'outdoor_minutes' }
+  const defaults: Record<HabitKey, number> = { sleep_hours: 8, water_glasses: 8, meditation_minutes: 15, outdoor_minutes: 30 }
   const goal = (data?.goals || []).find((item) => item.status === 'active' && item.topic === 'habits' && (item.component_key || item.metric) === metric)
   return Number(goal?.target_value ?? data?.profile?.[profileFields[metric]] ?? defaults[metric])
 }
 
 // Render grouped goal progress with the existing Dashboard calculation values
-function GoalProgressGroup({ goal, unit }) {
+function GoalProgressGroup({ goal, unit }: { goal: GoalProgress; unit: UnitPreference }) {
   const color = goal.key === 'weight_loss' || goal.key === 'muscle_gain' ? '#3b82f6' : goal.key === 'habits' ? '#a855f7' : '#10b981'
   const label = goal.key === 'activity_level' ? 'Activity level this week' : goal.label
   const summary = goal.parts.map((part) => part.metric === 'weight_kg' ? `${number(weightValue(part.start, unit))} → ${number(weightValue(part.target, unit))} ${weightUnit(unit)}` : `${Number(part.start).toFixed(1)} → ${Number(part.target).toFixed(1)}`).join(' · ')
@@ -34,31 +43,48 @@ function GoalProgressGroup({ goal, unit }) {
 
 // Load the same Chart.js browser build used by the prototype
 
-function Progress({ dataVersion }) {
-  const [data, setData] = useState(null)
-  const [goalProgress, setGoalProgress] = useState([])
+function Progress({ dataVersion, onDataChanged }: ProgressProps) {
+  const [data, setData] = useState<ProgressData | null>(null)
+  const [goalProgress, setGoalProgress] = useState<GoalProgress[]>([])
   const [goalProgressReady, setGoalProgressReady] = useState(false)
   const [goalError, setGoalError] = useState('')
   const [error, setError] = useState('')
   const [range, setRange] = useState(30)
   const [compare, setCompare] = useState('weekly')
   const [sidebarOpen, setSidebarOpen] = useState(false)
+  const [menuOpen, setMenuOpen] = useState(false)
+  const [modal, setModal] = useState('')
   const [aiLoading, setAiLoading] = useState(false)
-  const [expandedAiId, setExpandedAiId] = useState(null)
+  const [expandedAiId, setExpandedAiId] = useState<string | null>(null)
   const [toast, setToast] = useState('')
   const [chartReady, setChartReady] = useState(Boolean(chartLibrary()))
-  const wellnessCanvas = useRef(null)
-  const weightCanvas = useRef(null)
-  const radarCanvas = useRef(null)
+  const wellnessCanvas = useRef<HTMLCanvasElement | null>(null)
+  const weightCanvas = useRef<HTMLCanvasElement | null>(null)
+  const radarCanvas = useRef<HTMLCanvasElement | null>(null)
+  const unit = data?.unit_preference || 'metric'
+
+  async function saveEntry(path: string, body: ApiObject) {
+    try {
+      await api(path, { method: 'POST', body: JSON.stringify(body) })
+      setModal('')
+      onDataChanged?.()
+      setToast('Entry saved')
+      window.setTimeout(() => setToast(''), 2400)
+    } catch (saveError) {
+      setToast(errorMessage(saveError))
+      window.setTimeout(() => setToast(''), 4000)
+      throw saveError
+    }
+  }
 
   async function refreshAi() {
     setAiLoading(true)
     try {
-      const result = await api('/api/ai/refresh', { method: 'POST', timeout: 65000 })
+      const result = await api<ApiObject>('/api/ai/refresh', { method: 'POST', timeout: 65000 })
       setData((current) => current ? { ...current, insights: result.insights || [], recommendations: result.recommendations || [] } : current)
-      setToast(result.reused ? 'Showing saved insights for unchanged data' : result.available ? 'AI insights refreshed' : 'AI is temporarily unavailable. Showing cached insights.')
+      setToast(result.available ? 'AI insights refreshed' : 'AI is temporarily unavailable. Showing cached insights.')
     } catch (requestError) {
-      setToast(requestError.status === 403 || requestError.status === 429 ? requestError.message : 'AI is temporarily unavailable. Showing cached insights.')
+      setToast(errorStatus(requestError) === 403 || errorStatus(requestError) === 429 ? errorMessage(requestError) : 'AI is temporarily unavailable. Showing cached insights.')
     } finally {
       setAiLoading(false)
       window.setTimeout(() => setToast(''), 4000)
@@ -71,8 +97,8 @@ function Progress({ dataVersion }) {
     setGoalProgressReady(false)
     setGoalError('')
     setError('')
-    api('/api/progress').then((result) => { if (active) setData(result) }).catch((requestError) => { if (active) setError(requestError.message) })
-    api('/api/dashboard').then((dashboard) => { if (active) { setGoalProgress(dashboard.goal_progress || []); setGoalProgressReady(true) } }).catch((requestError) => { if (active) { setGoalError(requestError.message); setGoalProgressReady(true) } })
+    api<ProgressData>('/api/progress').then((result) => { if (active) setData(result) }).catch((requestError) => { if (active) setError(errorMessage(requestError)) })
+    api<{ goal_progress: GoalProgress[] }>('/api/dashboard').then((dashboard) => { if (active) { setGoalProgress(dashboard.goal_progress || []); setGoalProgressReady(true) } }).catch((requestError) => { if (active) { setGoalError(errorMessage(requestError)); setGoalProgressReady(true) } })
     return () => { active = false }
   }, [dataVersion])
   useEffect(() => {
@@ -96,7 +122,6 @@ function Progress({ dataVersion }) {
   const weightGoal = goals.find((goal) => goal.status === 'active' && (goal.component_key || goal.metric) === 'weight_kg')
   const wellnessGoal = goals.find((goal) => goal.status === 'active' && (goal.component_key || goal.metric) === 'wellness_score')
   const targetWeightRaw = weightGoal?.target_value ?? data?.profile?.target_weight_kg
-  const unit = data?.unit_preference || 'metric'
   const periodLength = compare === 'weekly' ? 7 : 30
   const currentStart = new Date(progressEnd.getTime() - periodLength * 86400000)
   const previousStart = new Date(progressEnd.getTime() - periodLength * 2 * 86400000)
@@ -114,25 +139,25 @@ function Progress({ dataVersion }) {
   const selectedRangeHabits = useMemo(() => (data?.habits || []).filter((item) => asDate(item.logged_at) >= selectedRange.start && asDate(item.logged_at) <= progressEnd), [data, selectedRange, progressEnd])
   const selectedRangeActivityDays = new Set(selectedRangeActivities.map((item) => asDate(item.performed_at).toISOString().slice(0, 10))).size
 
-  function periodStats(activityRows, habitRows) {
+  function periodStats(activityRows: ApiObject[], habitRows: ApiObject[]) {
     const days = new Set(activityRows.map((item) => asDate(item.performed_at).toISOString().slice(0, 10))).size
     const minutes = activityRows.reduce((sum, item) => sum + Number(item.duration_minutes), 0)
-    const habits = {}
+    const habits: Record<string, number[]> = {}
     habitRows.forEach((item) => { habits[item.habit_type] = habits[item.habit_type] || []; habits[item.habit_type].push(Number(item.value)) })
     return { days, minutes, habits }
   }
 
   const currentStats = periodStats(currentActivities, currentHabits)
   const previousStats = periodStats(previousActivities, previousHabits)
-  const activityDays = (items) => new Set(items.map((item) => asDate(item.performed_at).toISOString().slice(0, 10))).size
-  const habitScore = (items) => {
-    const targets = Object.fromEntries(['sleep_hours', 'water_glasses', 'meditation_minutes', 'outdoor_minutes'].map((key) => [key, habitGoalTarget(data, key)]))
+  const activityDays = (items: ApiObject[]) => new Set(items.map((item) => asDate(item.performed_at).toISOString().slice(0, 10))).size
+  const habitScore = (items: ApiObject[]) => {
+    const targets = Object.fromEntries((['sleep_hours', 'water_glasses', 'meditation_minutes', 'outdoor_minutes'] as HabitKey[]).map((key) => [key, habitGoalTarget(data, key)]))
     const recognized = items.filter((item) => targets[item.habit_type])
     return recognized.length ? Math.round(recognized.reduce((sum, item) => sum + Math.min(100, Number(item.value) / targets[item.habit_type] * 100), 0) / recognized.length) : 0
   }
   const currentHabitScore = habitScore(currentHabits)
   const previousHabitScore = habitScore(previousHabits)
-  const delta = (current, previous, lowerIsBetter = false) => {
+  const delta = (current: number, previous: number | null, lowerIsBetter = false) => {
     if (previous == null) return null
     if (previous == null || previous === 0) return null
     const change = Math.round((current - previous) / Math.abs(previous) * 100)
@@ -158,7 +183,7 @@ function Progress({ dataVersion }) {
   const bmiStatus = latestBmi == null ? null : Number(latestBmi) >= 18.5 && Number(latestBmi) < 25 ? { label: 'on track', className: 'is-neutral' } : { label: 'behind', className: 'is-down' }
   const activityStatus = data?.goal_milestone_statuses?.activity
   const lifestyleStatus = data?.goal_milestone_statuses?.lifestyle
-  const statusCapsule = (status) => status && <span className={`ci-capsule ${status.className}`}>{status.label === 'behind' ? '↘' : status.label === 'ahead' ? '↗' : '→'} {status.label}</span>
+  const statusCapsule = (status: ApiObject | null | undefined) => status && <span className={`ci-capsule ${status.className}`}>{status.label === 'behind' ? '↘' : status.label === 'ahead' ? '↗' : '→'} {status.label}</span>
 
   const heatmapDays = useMemo(() => {
     if (!data) return []
@@ -174,7 +199,7 @@ function Progress({ dataVersion }) {
   const heatCellHeight = range <= 7 ? 42 : range <= 30 ? 32 : range <= 90 ? 24 : 18
   const heatGap = range <= 7 ? 8 : range <= 30 ? 6 : 4
   const heatmapWeeks = useMemo(() => {
-    const weeks = []
+    const weeks: Array<{ key: string; start: Date; days: Array<{ date: Date; minutes: number } | null> }> = []
     heatmapDays.forEach((day) => {
       const monday = new Date(day.date)
       monday.setDate(monday.getDate() - ((monday.getDay() + 6) % 7))
@@ -188,13 +213,13 @@ function Progress({ dataVersion }) {
     })
     return weeks.map((week, index) => ({ ...week, monthStart: index === 0 || week.start.getMonth() !== weeks[index - 1].start.getMonth() }))
   }, [heatmapDays])
-  const radar = useMemo(() => ['sleep_hours', 'water_glasses', 'meditation_minutes', 'outdoor_minutes'].map((key) => {
+  const radar = useMemo(() => (['sleep_hours', 'water_glasses', 'meditation_minutes', 'outdoor_minutes'] as HabitKey[]).map((key) => {
     const values = selectedRangeHabits.filter((item) => item.habit_type === key).map((item) => Number(item.value))
     const goal = habitGoalTarget(data, key)
     return values.length && goal > 0 ? Math.min(100, values.reduce((sum, value) => sum + value, 0) / values.length / goal * 100) : null
   }).concat([selectedRangeActivities.length ? Math.min(100, selectedRangeActivityDays / selectedRange.days * 100) : null]), [data, goals, selectedRangeHabits, selectedRangeActivities, selectedRangeActivityDays, selectedRange])
 
-  function insightFor(topic) {
+  function insightFor(topic: typeof topics[number]) {
     const insightTopic = topic.goal === 'habits' ? 'lifestyle' : topic.key
     const recommendations = data?.recommendations || []
     const recommendation = recommendations.find((item) => item.goal_category === topic.goal) || recommendations.find((item) => item.topic === insightTopic)
@@ -225,8 +250,9 @@ function Progress({ dataVersion }) {
 
   // Keep the prototype's Chart.js chart types, labels, targets, and colors
   useEffect(() => {
-    if (!chartReady || !chartLibrary() || !data) return
-    const charts = []
+    const Chart = chartLibrary()
+    if (!chartReady || !Chart || !data) return
+    const charts: ChartInstance[] = []
     const scoreMetrics = filteredMetrics.filter((item) => item.wellness_score != null && item.score_components)
     const weightMetrics = filteredMetrics.filter((item) => item.weight_kg != null)
     const labels = scoreMetrics.map((item) => dateLabel(item.recorded_at))
@@ -245,12 +271,12 @@ function Progress({ dataVersion }) {
       },
       options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: true, position: 'bottom', labels: { color: '#94a3b8', boxWidth: 12, font: { size: 11 }, usePointStyle: true } } }, scales: { y: { stacked: true, suggestedMin: 0, suggestedMax: 100, grid: { color: 'rgba(45,58,82,.5)' }, ticks: { color: '#94a3b8' } }, x: { grid: { color: 'rgba(45,58,82,.25)' }, ticks: { color: '#94a3b8' } } } },
     }
-    if (wellnessCanvas.current) charts.push(new (chartLibrary())(wellnessCanvas.current, wellnessChart))
+    if (wellnessCanvas.current) charts.push(new Chart(wellnessCanvas.current, wellnessChart))
 
     const weightLabels = weightMetrics.map((item) => dateLabel(item.recorded_at))
     const weights = weightMetrics.map((item) => number(weightValue(item.weight_kg, unit)))
     const bmis = weightMetrics.map((item) => Number(item.bmi || 0))
-    const trend = (values) => values.length < 2 ? values.slice() : values.map((_, index) => values[0] + ((values[values.length - 1] - values[0]) * index / (values.length - 1)))
+    const trend = (values: number[]) => values.length < 2 ? values.slice() : values.map((_, index) => values[0] + ((values[values.length - 1] - values[0]) * index / (values.length - 1)))
     const weightChart = {
       type: 'line',
       data: {
@@ -266,28 +292,64 @@ function Progress({ dataVersion }) {
       },
       options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: true, position: 'bottom', labels: { color: '#94a3b8', boxWidth: 12, font: { size: 10 }, usePointStyle: true } } }, scales: { y: { position: 'left', title: { display: true, text: `Weight (${weightUnit(unit)})`, color: '#3b82f6' }, ticks: { color: '#3b82f6' }, grid: { color: 'rgba(45,58,82,.5)' } }, y1: { position: 'right', grid: { display: false }, title: { display: true, text: 'BMI', color: '#f59e0b' }, ticks: { color: '#f59e0b' } }, x: { ticks: { color: '#94a3b8' } } } },
     }
-    if (weightCanvas.current) charts.push(new (chartLibrary())(weightCanvas.current, weightChart))
+    if (weightCanvas.current) charts.push(new Chart(weightCanvas.current, weightChart))
 
     const radarChart = {
       type: 'radar',
       data: { labels: ['Sleep', 'Water', 'Meditation', 'Outdoors', 'Activity'], datasets: [{ label: 'Selected range', data: radar.map((value) => value == null ? null : Math.round(value)), spanGaps: false, borderColor: '#a855f7', backgroundColor: 'rgba(168,85,247,.25)', pointBackgroundColor: '#a855f7', pointBorderColor: '#fff', pointRadius: 4, pointHoverRadius: 6, borderWidth: 2.5 }] },
-      options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false }, tooltip: { callbacks: { title: () => '', label: (context) => `${context.label} ${ranges.find((item) => item.days === range)?.label || 'All'} score: ${context.raw}` } } }, scales: { r: { min: 0, max: 100, ticks: { display: false, stepSize: 25 }, grid: { color: 'rgba(168,85,247,.25)' }, angleLines: { color: 'rgba(168,85,247,.25)' }, pointLabels: { color: '#a855f7', font: { size: 11, weight: '600' } } } } },
+      options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false }, tooltip: { callbacks: { title: () => '', label: (context: { label: string; raw: unknown }) => `${context.label} ${ranges.find((item) => item.days === range)?.label || 'All'} score: ${context.raw}` } } }, scales: { r: { min: 0, max: 100, ticks: { display: false, stepSize: 25 }, grid: { color: 'rgba(168,85,247,.25)' }, angleLines: { color: 'rgba(168,85,247,.25)' }, pointLabels: { color: '#a855f7', font: { size: 11, weight: '600' } } } } },
     }
-    if (radarCanvas.current) charts.push(new (chartLibrary())(radarCanvas.current, radarChart))
+    if (radarCanvas.current) charts.push(new Chart(radarCanvas.current, radarChart))
     return () => charts.forEach((chart) => chart.destroy())
   }, [chartReady, data, filteredMetrics, radar, targetWeightRaw, unit, wellnessGoal, range])
 
-  if (!data) return <><header className="topbar"><button className="icon-btn" id="menu-toggle" aria-label="Toggle menu" onClick={() => { const open = !sidebarOpen; setSidebarOpen(open); document.getElementById('sidebar')?.classList.toggle('open', open) }}>☰</button><div className="topbar-title">Progress</div><div className="topbar-actions"><button id="progress-ai-refresh" className={`progress-ai-refresh${aiLoading ? ' refreshing' : ''}`} onClick={refreshAi} disabled={!data || aiLoading} aria-busy={aiLoading}><span className="refresh-icon">↺</span> {aiLoading ? 'Refreshing…' : 'Refresh AI'}</button></div></header>{sidebarOpen && <button className="drawer-backdrop" aria-label="Close menu" onClick={() => { setSidebarOpen(false); document.getElementById('sidebar')?.classList.remove('open') }} />}<main className="view"><div className="empty">{error || 'Loading your progress…'}</div></main></>
+  if (!data) return <>
+    <header className="topbar">
+      <button className="icon-btn" id="menu-toggle" aria-label="Toggle menu" onClick={() => { const open = !sidebarOpen; setSidebarOpen(open); document.getElementById('sidebar')?.classList.toggle('open', open) }}>☰</button>
+      <div className="topbar-title">Progress</div>
+      <div className="topbar-actions">
+        <div className="add-menu">
+          <button className="btn btn-primary btn-sm add-menu-trigger" onClick={() => setMenuOpen(!menuOpen)} aria-expanded={menuOpen}><span className="add-plus">+</span><span className="add-label">Add entry</span><span className="add-caret">▾</span></button>
+          {menuOpen && <div className="add-menu-panel">
+            <button className="add-menu-item" onClick={() => { setModal('weight'); setMenuOpen(false) }}><span className="add-ico" data-topic="bmi">⚖️</span><span><span className="add-title">Log weight</span><span className="add-sub">Track a measurement</span></span></button>
+            <button className="add-menu-item" onClick={() => { setModal('activity'); setMenuOpen(false) }}><span className="add-ico" data-topic="activity">🏃</span><span><span className="add-title">Log activity</span><span className="add-sub">Session, strength &amp; endurance</span></span></button>
+            <button className="add-menu-item" onClick={() => { setModal('lifestyle'); setMenuOpen(false) }}><span className="add-ico" data-topic="lifestyle">💧</span><span><span className="add-title">Log lifestyle habit</span><span className="add-sub">Sleep, water, meditation…</span></span></button>
+          </div>}
+        </div>
+        <button id="progress-ai-refresh" className={`progress-ai-refresh${aiLoading ? ' refreshing' : ''}`} onClick={refreshAi} disabled={!data || aiLoading} aria-busy={aiLoading}><span className="refresh-icon">↺</span> {aiLoading ? 'Refreshing…' : 'Refresh AI'}</button>
+      </div>
+    </header>
+    {sidebarOpen && <button className="drawer-backdrop" aria-label="Close menu" onClick={() => { setSidebarOpen(false); document.getElementById('sidebar')?.classList.remove('open') }} />}
+    <main className="view"><div className="empty">{error || 'Loading your progress…'}</div></main>
+    <ActivityLogModal open={modal === 'activity'} onClose={() => setModal('')} onSave={(body) => saveEntry('/api/activity-logs', body)} />
+    <WeightLogModal key={`weight-${modal}`} open={modal === 'weight'} unit={unit} onClose={() => setModal('')} onSave={(body) => saveEntry('/api/health-metrics', body)} />
+    <LifestyleLogModal open={modal === 'lifestyle'} onClose={() => setModal('')} onSave={(body) => saveEntry('/api/habit-logs', body)} />
+    {toast && <div className="toast">{toast}</div>}
+  </>
 
-  return <><header className="topbar"><button className="icon-btn" id="menu-toggle" aria-label="Toggle menu" onClick={() => { const open = !sidebarOpen; setSidebarOpen(open); document.getElementById('sidebar')?.classList.toggle('open', open) }}>☰</button><div className="topbar-title">Progress</div><div className="topbar-actions"><button id="progress-ai-refresh" className={`progress-ai-refresh${aiLoading ? ' refreshing' : ''}`} onClick={refreshAi} disabled={aiLoading} aria-busy={aiLoading}><span className="refresh-icon">↺</span> {aiLoading ? 'Refreshing…' : 'Refresh AI'}</button></div></header>{sidebarOpen && <button className="drawer-backdrop" aria-label="Close menu" onClick={() => { setSidebarOpen(false); document.getElementById('sidebar')?.classList.remove('open') }} />}
+  return <><header className="topbar">
+    <button className="icon-btn" id="menu-toggle" aria-label="Toggle menu" onClick={() => { const open = !sidebarOpen; setSidebarOpen(open); document.getElementById('sidebar')?.classList.toggle('open', open) }}>☰</button>
+    <div className="topbar-title">Progress</div>
+    <div className="topbar-actions">
+      <div className="add-menu">
+        <button className="btn btn-primary btn-sm add-menu-trigger" onClick={() => setMenuOpen(!menuOpen)} aria-expanded={menuOpen}><span className="add-plus">+</span><span className="add-label">Add entry</span><span className="add-caret">▾</span></button>
+        {menuOpen && <div className="add-menu-panel">
+          <button className="add-menu-item" onClick={() => { setModal('weight'); setMenuOpen(false) }}><span className="add-ico" data-topic="bmi">⚖️</span><span><span className="add-title">Log weight</span><span className="add-sub">Track a measurement</span></span></button>
+          <button className="add-menu-item" onClick={() => { setModal('activity'); setMenuOpen(false) }}><span className="add-ico" data-topic="activity">🏃</span><span><span className="add-title">Log activity</span><span className="add-sub">Session, strength &amp; endurance</span></span></button>
+          <button className="add-menu-item" onClick={() => { setModal('lifestyle'); setMenuOpen(false) }}><span className="add-ico" data-topic="lifestyle">💧</span><span><span className="add-title">Log lifestyle habit</span><span className="add-sub">Sleep, water, meditation…</span></span></button>
+        </div>}
+      </div>
+      <button id="progress-ai-refresh" className={`progress-ai-refresh${aiLoading ? ' refreshing' : ''}`} onClick={refreshAi} disabled={aiLoading} aria-busy={aiLoading}><span className="refresh-icon">↺</span> {aiLoading ? 'Refreshing…' : 'Refresh AI'}</button>
+    </div>
+  </header>{sidebarOpen && <button className="drawer-backdrop" aria-label="Close menu" onClick={() => { setSidebarOpen(false); document.getElementById('sidebar')?.classList.remove('open') }} />}
     <main className="view">
       <div className="progress-header-controls" style={{ justifyContent: 'flex-start', marginBottom: 16 }}>
         <p className="muted" style={{ margin: 0 }}>Goals, charts, and AI insights for each topic — side by side.</p>
       </div>
-      <div className="card mb-24"><div className="card-header"><div className="card-title">📊 Goal comparison · this {compare === 'weekly' ? 'week' : 'month'} vs previous <span style={{ color: 'var(--text-muted)', fontSize: 11, fontWeight: 500 }}>· {dateLabel(currentStart)}–{dateLabel(progressEnd)} vs {dateLabel(previousStart)}–{dateLabel(currentStart)} · {filteredMetrics.filter((item) => item.weight_kg != null || item.wellness_score != null).length} entries</span></div><div className="compare-toggle"><button className={compare === 'weekly' ? 'active' : ''} onClick={() => setCompare('weekly')}>Weekly</button><button className={compare === 'monthly' ? 'active' : ''} onClick={() => setCompare('monthly')}>Monthly</button></div></div><div className="compare-cards-grid">{comparisonItems.map((item) => { const known = item.entries.filter((entry) => entry.current != null && entry.previous != null); const change = known.length ? delta(known[0].current, known[0].previous, item.down) : null; return <div className="compare-item-enhanced" data-topic={item.topic} key={item.title}><div className="ci-label">{item.title}</div>{item.entries.length ? <div className="compare-bars-chart">{item.entries.map((entry) => { const max = Math.max(entry.current || 0, entry.previous || 0, 1); return <div className="compare-bar-group" key={entry.label}><div className="compare-bar-pair" style={{ height: '72px' }}>{[{ type: 'previous', value: entry.previous }, { type: 'current', value: entry.current }].map((bar) => <div key={bar.type} style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'flex-end', height: '72px' }}><span className="compare-bar-value">{bar.value == null ? '—' : bar.value}</span><div className={`compare-bar ${bar.type}`} style={{ height: `${bar.value == null ? 0 : Math.max(6, bar.value / max * 52)}px`, width: '18px' }} title={bar.value == null ? `No ${bar.type} record` : `${bar.type === 'previous' ? 'Previous' : 'Current'}: ${bar.value}`} /></div>)}</div><div className="compare-bar-label">{entry.label}</div>{entry.current == null && <span className="hint">No current record</span>}{entry.current != null && entry.previous == null && <span className="hint">No previous record</span>}</div> })}</div> : <div className="empty" style={{ padding: 16 }}>No records yet</div>}{change && <div className="ci-delta"><span className={`ci-capsule ${change.className}`}>{change.value ? '↗' : '●'} {change.value}% · {change.label}</span></div>}</div> })}</div></div>
+      <div className="card mb-24"><div className="card-header"><div className="card-title">📊 Goal comparison · this {compare === 'weekly' ? 'week' : 'month'} vs previous <span style={{ color: 'var(--text-muted)', fontSize: 11, fontWeight: 500 }}>· {dateLabel(currentStart)}–{dateLabel(progressEnd)} vs {dateLabel(previousStart)}–{dateLabel(currentStart)} · {filteredMetrics.filter((item) => item.weight_kg != null || item.wellness_score != null).length} entries</span></div><div className="compare-toggle"><button className={compare === 'weekly' ? 'active' : ''} onClick={() => setCompare('weekly')}>Weekly</button><button className={compare === 'monthly' ? 'active' : ''} onClick={() => setCompare('monthly')}>Monthly</button></div></div><div className="compare-cards-grid">{comparisonItems.map((item) => { const known = item.entries.filter((entry) => entry.current != null && entry.previous != null); const change = known.length ? delta(Number(known[0].current), Number(known[0].previous), item.down) : null; return <div className="compare-item-enhanced" data-topic={item.topic} key={item.title}><div className="ci-label">{item.title}</div>{item.entries.length ? <div className="compare-bars-chart">{item.entries.map((entry) => { const max = Math.max(entry.current || 0, entry.previous || 0, 1); return <div className="compare-bar-group" key={entry.label}><div className="compare-bar-pair" style={{ height: '72px' }}>{[{ type: 'previous', value: entry.previous }, { type: 'current', value: entry.current }].map((bar) => <div key={bar.type} style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'flex-end', height: '72px' }}><span className="compare-bar-value">{bar.value == null ? '—' : bar.value}</span><div className={`compare-bar ${bar.type}`} style={{ height: `${bar.value == null ? 0 : Math.max(6, bar.value / max * 52)}px`, width: '18px' }} title={bar.value == null ? `No ${bar.type} record` : `${bar.type === 'previous' ? 'Previous' : 'Current'}: ${bar.value}`} /></div>)}</div><div className="compare-bar-label">{entry.label}</div>{entry.current == null && <span className="hint">No current record</span>}{entry.current != null && entry.previous == null && <span className="hint">No previous record</span>}</div> })}</div> : <div className="empty" style={{ padding: 16 }}>No records yet</div>}{change && <div className="ci-delta"><span className={`ci-capsule ${change.className}`}>{change.value ? '↗' : '●'} {change.value}% · {change.label}</span></div>}</div> })}</div></div>
       <div className="flex mb-16" style={{ justifyContent: 'flex-end' }}><div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 6 }}><span className="hint">Time range applies to charts and heatmap below</span><div className="segmented">{ranges.map((item) => <button className={`seg ${range === item.days ? 'active' : ''}`} onClick={() => setRange(item.days)} key={item.days}>{item.label}</button>)}</div></div></div>
       <div className="card mb-24" data-topic="general"><div className="card-header"><div className="card-title"><span className="topic-dot" />Wellness score</div>{statusCapsule(wellnessStatus)}</div>{filteredMetrics.some((item) => item.wellness_score != null && item.score_components) ? chartReady ? <div className="chart-wrap tall"><canvas ref={wellnessCanvas} /></div> : <div className="empty">Loading charts…</div> : <div className="empty"><div className="empty-icon">📭</div>No progress records yet.</div>}</div>
-      <div className="card mb-24" data-topic="bmi"><div className="card-header"><div className="card-title"><span className="topic-dot" />BMI · Weight</div>{statusCapsule(bmiStatus)}</div><div className="topic-card"><div className="topic-main">{filteredMetrics.some((item) => item.weight_kg != null) && chartReady ? <div className="chart-wrap tall"><canvas ref={weightCanvas} /></div> : <div className="empty"><div className="empty-icon">📭</div>{filteredMetrics.some((item) => item.weight_kg != null) ? error || 'Loading charts…' : 'No weight records yet.'}</div>}</div><div className="topic-side">{goalError ? <div className="empty">{goalError}</div> : !goalProgressReady ? <div className="muted" style={{ fontSize: 13 }}>Loading goal progress…</div> : goalProgress.find((goal) => goal.key === 'weight_loss') ? <GoalProgressGroup goal={goalProgress.find((goal) => goal.key === 'weight_loss')} unit={unit} /> : <div className="muted" style={{ fontSize: 13 }}>No weight goal set.</div>}<div className="progress-side-section"><div className="progress-side-label"><span className="icon">✨</span> AI insight</div>{insightFor(topics[0])}</div></div></div></div>
+      <div className="card mb-24" data-topic="bmi"><div className="card-header"><div className="card-title"><span className="topic-dot" />BMI · Weight</div>{statusCapsule(bmiStatus)}</div><div className="topic-card"><div className="topic-main">{filteredMetrics.some((item) => item.weight_kg != null) && chartReady ? <div className="chart-wrap tall"><canvas ref={weightCanvas} /></div> : <div className="empty"><div className="empty-icon">📭</div>{filteredMetrics.some((item) => item.weight_kg != null) ? error || 'Loading charts…' : 'No weight records yet.'}</div>}</div><div className="topic-side">{goalError ? <div className="empty">{goalError}</div> : !goalProgressReady ? <div className="muted" style={{ fontSize: 13 }}>Loading goal progress…</div> : goalProgress.find((goal) => goal.key === 'weight_loss') ? <GoalProgressGroup goal={goalProgress.find((goal) => goal.key === 'weight_loss')!} unit={unit} /> : <div className="muted" style={{ fontSize: 13 }}>No weight goal set.</div>}<div className="progress-side-section"><div className="progress-side-label"><span className="icon">✨</span> AI insight</div>{insightFor(topics[0])}</div></div></div></div>
       <div className="card mb-24" data-topic="activity">
         <div className="card-header"><div className="card-title"><span className="topic-dot" />Activity</div>{statusCapsule(activityStatus)}</div>
         {heatmapDays.length ? <>
@@ -309,8 +371,13 @@ function Progress({ dataVersion }) {
           }) : <div className="muted" style={{ fontSize: 13 }}>No activity goals set.</div>}
         </div>
       </div>
-      <div className="card mb-24" data-topic="lifestyle"><div className="card-header"><div className="card-title"><span className="topic-dot" />Lifestyle habits</div>{statusCapsule(lifestyleStatus)}</div><div className="topic-card"><div className="topic-main">{selectedRangeHabits.length || selectedRangeActivities.length ? chartReady ? <div className="chart-wrap tall"><canvas ref={radarCanvas} /></div> : <div className="empty">{error || 'Loading charts…'}</div> : <div className="empty"><div className="empty-icon">📭</div>No lifestyle or activity records in this range.</div>}<div className="hint mt-8">Radar uses average logged habit values and activity days within the selected range.</div></div><div className="topic-side">{goalError ? <div className="empty">{goalError}</div> : !goalProgressReady ? <div className="muted" style={{ fontSize: 13 }}>Loading goal progress…</div> : goalProgress.find((goal) => goal.key === 'habits') ? <GoalProgressGroup goal={goalProgress.find((goal) => goal.key === 'habits')} unit={unit} /> : <div className="muted" style={{ fontSize: 13 }}>No habits goal set.</div>}<div className="progress-side-section"><div className="progress-side-label"><span className="icon">✨</span> AI insight</div>{insightFor(topics[4])}</div></div></div></div>
-    </main>{toast && <div className="toast">{toast}</div>}</>
+      <div className="card mb-24" data-topic="lifestyle"><div className="card-header"><div className="card-title"><span className="topic-dot" />Lifestyle habits</div>{statusCapsule(lifestyleStatus)}</div><div className="topic-card"><div className="topic-main">{selectedRangeHabits.length || selectedRangeActivities.length ? chartReady ? <div className="chart-wrap tall"><canvas ref={radarCanvas} /></div> : <div className="empty">{error || 'Loading charts…'}</div> : <div className="empty"><div className="empty-icon">📭</div>No lifestyle or activity records in this range.</div>}<div className="hint mt-8">Radar uses average logged habit values and activity days within the selected range.</div></div><div className="topic-side">{goalError ? <div className="empty">{goalError}</div> : !goalProgressReady ? <div className="muted" style={{ fontSize: 13 }}>Loading goal progress…</div> : goalProgress.find((goal) => goal.key === 'habits') ? <GoalProgressGroup goal={goalProgress.find((goal) => goal.key === 'habits')!} unit={unit} /> : <div className="muted" style={{ fontSize: 13 }}>No habits goal set.</div>}<div className="progress-side-section"><div className="progress-side-label"><span className="icon">✨</span> AI insight</div>{insightFor(topics[4])}</div></div></div></div>
+    </main>
+    <ActivityLogModal open={modal === 'activity'} onClose={() => setModal('')} onSave={(body) => saveEntry('/api/activity-logs', body)} />
+    <WeightLogModal key={`weight-${modal}`} open={modal === 'weight'} unit={unit} onClose={() => setModal('')} onSave={(body) => saveEntry('/api/health-metrics', body)} />
+    <LifestyleLogModal open={modal === 'lifestyle'} onClose={() => setModal('')} onSave={(body) => saveEntry('/api/habit-logs', body)} />
+    {toast && <div className="toast">{toast}</div>}
+  </>
 }
 
 export default Progress

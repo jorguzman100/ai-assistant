@@ -1,9 +1,11 @@
 // Show the signed-in user their database export and offer the same data as downloads
 import { useEffect, useState } from 'react'
 import { api, apiBlob } from '../lib/api'
+import { errorMessage } from '../types'
+import type { ApiObject, ExportProps } from '../types'
 
-export default function Export({ user }) {
-  const [preview, setPreview] = useState(null)
+export default function Export({ user }: ExportProps) {
+  const [preview, setPreview] = useState<ApiObject | null>(null)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [loading, setLoading] = useState('')
@@ -17,7 +19,7 @@ export default function Export({ user }) {
     return () => { active = false }
   }, [user])
 
-  async function download(format) {
+  async function download(format: 'json' | 'csv') {
     setLoading(format)
     setError('')
     setNotice('')
@@ -33,7 +35,7 @@ export default function Export({ user }) {
       window.setTimeout(() => URL.revokeObjectURL(url), 1000)
       setNotice(`${format.toUpperCase()} export downloaded.`)
     } catch (requestError) {
-      setError(requestError.message)
+      setError(errorMessage(requestError))
     } finally {
       setLoading('')
     }
@@ -47,7 +49,7 @@ export default function Export({ user }) {
       await api('/api/export/email', { method: 'POST' })
       setNotice(`Your JSON and CSV exports were emailed to ${user.email}.`)
     } catch (requestError) {
-      setError(requestError.message)
+      setError(errorMessage(requestError))
     } finally {
       setLoading('')
     }
