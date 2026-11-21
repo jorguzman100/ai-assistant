@@ -4,7 +4,7 @@ from cryptography.fernet import Fernet
 from psycopg.rows import dict_row
 from urllib.parse import urlsplit
 
-from app.config import DATABASE_URL, DATA_ENCRYPTION_KEY
+from app.config import DATABASE_URL, DATA_ENCRYPTION_KEY, TLS_CERT_PATH
 
 fernet = Fernet(DATA_ENCRYPTION_KEY.encode())
 
@@ -27,4 +27,5 @@ def decrypt_value(val):
 def get_conn():
     if urlsplit(DATABASE_URL).hostname == "db":
         return psycopg.connect(DATABASE_URL, row_factory=dict_row, sslmode="verify-full", sslrootcert="/certs/localhost.crt")
-    return psycopg.connect(DATABASE_URL, row_factory=dict_row, sslmode="prefer")
+    # Manual runs also require and verify PostgreSQL TLS
+    return psycopg.connect(DATABASE_URL, row_factory=dict_row, sslmode="verify-full", sslrootcert=str(TLS_CERT_PATH))

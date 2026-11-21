@@ -19,7 +19,7 @@ export default function ConsentScreen({ checks, setChecks, onContinue, onDecline
         <div className="consent-info">
           <p><strong>What we collect:</strong> age, gender, height, weight, occupation type, activity level, sleep and hydration habits, dietary preferences and restrictions, health limitations, fitness assessment, and the goals you set.</p>
           <p><strong>Why:</strong> to calculate your BMI and wellness score, track progress toward your goals, and provide recommendations. You can change your AI and sharing choices later in <em>Privacy &amp; Settings</em>.</p>
-          <p><strong>Connection security:</strong> local Docker development uses TLS between your browser, the app, and the database. Health values, history snapshots, and TOTP authenticator secrets are encrypted at rest. Account email addresses and record timestamps are stored separately.</p>
+          <p><strong>Connection security:</strong> local Docker and manual development use TLS between your browser, the app, and the database when set up as described. Health values, history snapshots, and TOTP authenticator secrets are encrypted at rest. Account email addresses and record timestamps are stored separately.</p>
           <p><strong>Important:</strong> WellnessAI is not a medical device. Insights are informational only — always consult a clinician for medical decisions.</p>
         </div>
         <div className="consent-checkboxes">

@@ -49,7 +49,7 @@ The backend calculates values such as BMI, wellness score, and goal progress. AI
    cp .env.example .env
    ```
 
-2. Add any AI provider key to `.env` if you want AI insights. The local database, authentication, email preview, and encryption settings are already filled in.
+2. Add an AI provider key to `.env` if you want AI insights. For Google or GitHub sign-in, follow the optional setup below. The local database, authentication, email preview, and encryption settings are already filled in.
 
 3. Start the app from the project root:
 
@@ -67,34 +67,181 @@ The backend calculates values such as BMI, wellness score, and goal progress. AI
 
 Your browser may show a local certificate warning. Email verification and password reset messages appear in Mailpit at `http://localhost:8025`. To stop the app, press `Ctrl + C` or run `docker compose down`.
 
-Google and GitHub sign-in need their own OAuth client credentials; email and password sign-in works without them.
+Email and password sign-in works without Google or GitHub OAuth credentials.
 
 <details>
 <summary><strong>🧑‍💻 Option 2: Run Without Docker</strong></summary>
 <br>
 
-Use the same root `.env` as Docker (copy `.env.example` to `.env` once if needed). Install Python, Node.js, and PostgreSQL; create a local `wellnessai` database for the `postgres` user, using the password in `POSTGRES_PASSWORD`.
+Follow these steps from a new computer. This option runs the app on your computer and uses your local PostgreSQL server.
 
-Install dependencies once:
+### 1. Install the required software
 
-- From `backend/`: `python3 -m venv .venv && ./.venv/bin/pip install -r requirements.txt`
-- From `frontend/`: `npm install`
+Install Python 3.13, Node.js LTS, and PostgreSQL 18 using the official downloads for your operating system:
 
-Then start the app with one command in each terminal, from the project root:
+- [Python downloads](https://www.python.org/downloads/)
+- [Node.js downloads](https://nodejs.org/en/download/)
+- [PostgreSQL downloads](https://www.postgresql.org/download/)
 
-Backend:
+Use a current Node.js LTS release. The Vite version used by this project requires Node.js 20.19+ or 22.12+ ([Vite requirements](https://vite.dev/guide/)). PostgreSQL installers may ask you to set a password for the `postgres` user; remember that password.
+
+Open a new terminal after installation. The commands below need `python3` (macOS/Linux) or `python` (Windows), `node`, `npm`, and `psql` available.
+
+### 2. Prepare the local database
+
+From the project root, copy the example settings if you do not already have a `.env` file:
 
 ```bash
-cd backend && ./.venv/bin/uvicorn app.main:app --reload --env-file ../.env
+# macOS or Linux
+cp .env.example .env
 ```
 
-Frontend:
+```powershell
+# Windows PowerShell
+Copy-Item .env.example .env
+```
+
+In `.env`, set `POSTGRES_PASSWORD` to the password for your local PostgreSQL `postgres` user. The example value is `postgres`. If your PostgreSQL installer asks you to set this password, use the same value.
+
+Linux package installs may create the `postgres` user without a password. Set it to match `.env`:
 
 ```bash
-cd frontend && npm run dev
+# Linux: set the local database password to the example value
+sudo -u postgres psql -c "ALTER USER postgres WITH PASSWORD 'postgres';"
 ```
 
-Open `http://localhost:5173`. The app uses the same `.env` as Docker and creates its local encryption key automatically. Verification and reset links appear in the app during manual development.
+If you use a different password, replace `postgres` in this command with that password.
+
+If the `wellnessai` database does not already exist, create it. Use the command for your system:
+
+```bash
+# macOS or Windows
+psql -U postgres -c "CREATE DATABASE wellnessai;"
+```
+
+```bash
+# Linux: create the app database
+sudo -u postgres psql -c "CREATE DATABASE wellnessai;"
+```
+
+### 3. Install the app packages
+
+From the project root, create the backend environment and install its packages:
+
+```bash
+# macOS or Linux
+cd backend
+python3 -m venv .venv
+./.venv/bin/python -m pip install -r requirements.txt
+```
+
+```powershell
+# Windows PowerShell
+cd backend
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+In a second terminal, install the frontend packages:
+
+```bash
+# Install frontend packages
+cd frontend
+npm install
+```
+
+### 4. Enable TLS for local PostgreSQL
+
+From `backend/`, create the local certificate:
+
+```bash
+# macOS or Linux
+./.venv/bin/python -m app.local_tls
+```
+
+```powershell
+# Windows PowerShell
+.\.venv\Scripts\python.exe -m app.local_tls
+```
+
+Open `psql` for the local database. Use the command for your system:
+
+```bash
+# macOS or Windows
+psql -U postgres -d wellnessai
+```
+
+```bash
+# Linux
+sudo -u postgres psql -d wellnessai
+```
+
+At the `psql` prompt, find PostgreSQL's config file and data folder:
+
+```sql
+-- Show the PostgreSQL config file and data folder
+SHOW config_file;
+SHOW data_directory;
+```
+
+Exit `psql` with `\q`. Copy the certificate and key from the project's `.local/certs/` folder into the PostgreSQL data folder as `server.crt` and `server.key`. Allow only the PostgreSQL server account to read `server.key`. Add these lines to the config file:
+
+```conf
+# Enable TLS and use the local certificate
+ssl = on
+ssl_cert_file = 'server.crt'
+ssl_key_file = 'server.key'
+```
+
+Restart PostgreSQL from the app or service you used to install it. You only need to do this once for this local database.
+
+### 5. Start the app
+
+Open two new terminals at the project root. In the first terminal, start the backend:
+
+```bash
+# macOS or Linux
+cd backend
+./.venv/bin/uvicorn app.main:app --reload --env-file ../.env --ssl-keyfile ../.local/certs/localhost.key --ssl-certfile ../.local/certs/localhost.crt
+```
+
+```powershell
+# Windows PowerShell
+cd backend
+.\.venv\Scripts\uvicorn.exe app.main:app --reload --env-file ..\.env --ssl-keyfile ..\.local\certs\localhost.key --ssl-certfile ..\.local\certs\localhost.crt
+```
+
+In the second terminal, start the frontend:
+
+```bash
+# Start the frontend
+cd frontend
+npm run dev
+```
+
+Open `https://localhost:5173`. The app creates its local encryption key automatically. Your browser may show a local certificate warning. Verification and reset links appear in the app during manual development.
+
+To confirm PostgreSQL TLS is active, run `SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid();` in a connection to `localhost`. It should return `t`.
+
+</details>
+
+<details>
+<summary><strong>🔑 Optional Google And GitHub Sign-In</strong></summary>
+<br>
+
+1. Set up the Google OAuth consent screen and create an OAuth client with application type **Web application**. Create a GitHub **OAuth App**.
+2. Use these callback URLs for both local run options:
+
+   - Google authorized redirect URI: `https://localhost:8000/api/auth/oauth/google/callback`
+   - GitHub authorization callback URL: `https://localhost:8000/api/auth/oauth/github/callback`
+
+   For GitHub, set the Homepage URL to `https://localhost:5173`. In production, use your deployed backend and frontend URLs instead.
+3. Copy each provider's client ID and client secret into the matching fields in the root `.env` file:
+
+   - Google: `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`
+   - GitHub: `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET`
+
+The callback URLs use `BACKEND_URL`. Register the exact URL for the way you run the app. Restart the backend after changing `.env`.
 
 </details>
 

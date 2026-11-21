@@ -5,8 +5,14 @@ import os
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
+
 APP_ENV = os.getenv("APP_ENV", "")
 RUNNING_IN_DOCKER = os.getenv("WELLNESSAI_DOCKER", "").lower() == "true"
+# Use the certificate generated for the active run mode
+if RUNNING_IN_DOCKER:
+    TLS_CERT_PATH = Path("/certs/localhost.crt")
+else:
+    TLS_CERT_PATH = Path(__file__).resolve().parents[2] / ".local" / "certs" / "localhost.crt"
 DATABASE_URL = os.getenv("DATABASE_URL", "")
 POSTGRES_PASSWORD = os.getenv("POSTGRES_PASSWORD", "")
 # Use the Docker hostnames inside Compose and local hostnames when running in terminals
@@ -45,9 +51,6 @@ if len(DATA_ENCRYPTION_KEY) != 44:
     DATA_ENCRYPTION_KEY = base64.urlsafe_b64encode(hashlib.sha256(DATA_ENCRYPTION_KEY.encode()).digest()).decode()
 FRONTEND_URL = os.getenv("FRONTEND_URL", "https://localhost:5173")
 BACKEND_URL = os.getenv("BACKEND_URL", "https://localhost:8000")
-if not RUNNING_IN_DOCKER:
-    FRONTEND_URL = FRONTEND_URL.replace("https://localhost", "http://localhost", 1)
-    BACKEND_URL = BACKEND_URL.replace("https://localhost", "http://localhost", 1)
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "")
