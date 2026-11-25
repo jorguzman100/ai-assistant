@@ -78,6 +78,17 @@ services:
         condition: service_healthy
       mailpit:
         condition: service_started
+    # Check FastAPI readiness after its database bootstrap completes
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import ssl, urllib.request; urllib.request.urlopen('https://localhost:8000/openapi.json', context=ssl.create_default_context(cafile='/certs/localhost.crt'), timeout=3)"
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
 
   frontend:
     build: ./frontend
@@ -94,6 +105,8 @@ services:
       certs:
         condition: service_completed_successfully
         restart: true
+      backend:
+        condition: service_healthy
 
 volumes:
   postgres_data:

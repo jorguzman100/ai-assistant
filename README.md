@@ -49,7 +49,7 @@ The backend calculates values such as BMI, wellness score, and goal progress. AI
    cp .env.example .env
    ```
 
-2. Add an AI provider key to `.env` if you want AI insights. For Google or GitHub sign-in, follow the optional setup below. The local database, authentication, email preview, and encryption settings are already filled in.
+2. The local database, email preview, and encryption settings are preconfigured. Add an AI provider key to `.env` only if you want AI insights.
 
 3. Start the app from the project root:
 
@@ -58,16 +58,26 @@ The backend calculates values such as BMI, wellness score, and goal progress. AI
    docker compose up --build
    ```
 
-4. Open `https://localhost:5173` and sign in with the demo account:
+4. Wait for the green terminal message `WellnessAI Frontend ready — open https://localhost:5173/`, then open `https://localhost:5173`. Compose starts the frontend only after the backend has completed startup and passed its readiness check.
+
+   Sign in with the demo account:
 
    ```txt
    Email: ana.rivera@example.com
    Password: demo-password
    ```
 
-Your browser may show a local certificate warning. Email verification and password reset messages appear in Mailpit at `http://localhost:8025`. To stop the app, press `Ctrl + C` or run `docker compose down`.
+**Local setup**
 
-Email and password sign-in works without Google or GitHub OAuth credentials.
+- **Certificate warning:** This app uses a local HTTPS certificate. If your browser warns you, choose `Advanced` → `Proceed to localhost` for `https://localhost:5173` only.
+- **Verification and reset emails:** Open [Mailpit](http://localhost:8025) to find local email links. Messages are not sent to an external inbox.
+- **Stop the app:** Press `Ctrl + C` in the Compose terminal, or run `docker compose down` from the project root.
+
+**Choose how to sign in**
+
+- **Email and password:** Use the demo account above. No API key or provider setup is needed.
+- **Google or GitHub:** Optional. Set up the provider below before using its sign-in button.
+
 
 <details>
 <summary><strong>🧑‍💻 Option 2: Run Without Docker</strong></summary>
@@ -211,7 +221,7 @@ cd backend
 .\.venv\Scripts\uvicorn.exe app.main:app --reload --env-file ..\.env --ssl-keyfile ..\.local\certs\localhost.key --ssl-certfile ..\.local\certs\localhost.crt
 ```
 
-In the second terminal, start the frontend:
+Wait until Uvicorn prints `Application startup complete`; the backend runs its database setup before it is ready. Then, in the second terminal, start the frontend:
 
 ```bash
 # Start the frontend
@@ -219,31 +229,47 @@ cd frontend
 npm run dev
 ```
 
-Open `https://localhost:5173`. The app creates its local encryption key automatically. Your browser may show a local certificate warning. Verification and reset links appear in the app during manual development.
+Wait for the green terminal message `WellnessAI Frontend ready — open https://localhost:5173/`, then open `https://localhost:5173`. The app creates its local encryption key automatically. Your browser may show a local certificate warning. Verification and reset links appear in the app during manual development.
 
 To confirm PostgreSQL TLS is active, run `SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid();` in a connection to `localhost`. It should return `t`.
 
 </details>
 
-<details>
-<summary><strong>🔑 Optional Google And GitHub Sign-In</strong></summary>
-<br>
+## Optional Google and GitHub sign-in
 
-1. Set up the Google OAuth consent screen and create an OAuth client with application type **Web application**. Create a GitHub **OAuth App**.
-2. Use these callback URLs for both local run options:
+Skip this section to use the demo email account. Set up only the provider you want to use. For a deployed app, replace the local callback URLs below with your deployed backend URL.
 
-   - Google authorized redirect URI: `https://localhost:8000/api/auth/oauth/google/callback`
-   - GitHub authorization callback URL: `https://localhost:8000/api/auth/oauth/github/callback`
+### Google
 
-   For GitHub, set the Homepage URL to `https://localhost:5173`. In production, use your deployed backend and frontend URLs instead.
-3. Copy each provider's client ID and client secret into the matching fields in the root `.env` file:
+1. Open [Google Cloud Console: OAuth clients](https://console.cloud.google.com/auth/clients). Select or create a project. Follow [Google's web server OAuth guide](https://developers.google.com/identity/protocols/oauth2/web-server?hl=en) if you need help.
+2. Configure the consent screen in Google Auth Platform using [Google's setup guide](https://developers.google.com/workspace/guides/configure-oauth-consent). For regular Google accounts, choose **External**. If the app is in **Testing**, add each Google account that will sign in under **Test users**; see [Google's audience guide](https://support.google.com/cloud/answer/15549945).
+3. Create an OAuth client with type **Web application**. Under **Authorized redirect URIs**, add this exact URL:
 
-   - Google: `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`
-   - GitHub: `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET`
+   `https://localhost:8000/api/auth/oauth/google/callback`
 
-The callback URLs use `BACKEND_URL`. Register the exact URL for the way you run the app. Restart the backend after changing `.env`.
+4. Replace the placeholders with the generated client ID and client secret in the project-root `.env` file:
 
-</details>
+   ```env
+   GOOGLE_CLIENT_ID=your-client-id
+   GOOGLE_CLIENT_SECRET=your-client-secret
+   ```
+
+### GitHub
+
+1. Open [GitHub Developer settings](https://github.com/settings/developers), choose **OAuth Apps**, then **New OAuth App**. See [GitHub's OAuth app setup guide](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/creating-an-oauth-app).
+2. Enter these URLs in the form:
+
+   - **Homepage URL:** `https://localhost:5173`
+   - **Authorization callback URL:** `https://localhost:8000/api/auth/oauth/github/callback`
+
+3. Register the app, generate a client secret, then replace the placeholders with the client ID and secret in the project-root `.env` file:
+
+   ```env
+   GITHUB_CLIENT_ID=your-client-id
+   GITHUB_CLIENT_SECRET=your-client-secret
+   ```
+
+After changing `.env`, restart the backend. For Docker, run `docker compose up -d --force-recreate backend`. For a manual run, stop and restart Uvicorn.
 
 ## 🧭 Usage Guide
 

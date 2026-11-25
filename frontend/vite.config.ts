@@ -12,7 +12,19 @@ export default defineConfig(({ mode }) => {
   const localBackendUrl = process.env.BACKEND_URL || env.BACKEND_URL || 'https://localhost:8000'
 
   return {
-    plugins: [react()],
+    plugins: [
+      react(),
+      {
+        name: 'wellnessai-ready-message',
+        // Print one clear, colored URL after the frontend starts listening
+        configureServer(server) {
+          server.httpServer?.once('listening', () => {
+            const url = 'https://localhost:' + server.config.server.port + '/'
+            console.log('\x1b[1;32mWellnessAI Frontend ready — open ' + url + '\x1b[0m')
+          })
+        },
+      },
+    ],
     server: {
       host: isDocker ? '0.0.0.0' : '127.0.0.1',
       port: 5173,
