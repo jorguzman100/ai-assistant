@@ -457,6 +457,92 @@ DO $$ BEGIN
 END $$;
 
 UPDATE goals SET metric = 'activity_sessions' WHERE metric = 'activity_days';
+
+CREATE TABLE IF NOT EXISTS nutrition_foods (
+    fdc_id integer PRIMARY KEY,
+    description text NOT NULL,
+    food_category text,
+    data_type text NOT NULL,
+    basis_quantity numeric(8,2) NOT NULL DEFAULT 100,
+    basis_unit text NOT NULL DEFAULT 'g',
+    nutrients jsonb NOT NULL DEFAULT '[]'::jsonb,
+    portions jsonb NOT NULL DEFAULT '[]'::jsonb,
+    publication_date text,
+    source_url text NOT NULL DEFAULT 'https://fdc.nal.usda.gov/',
+    source_license text NOT NULL DEFAULT 'CC0 1.0'
+);
+
+CREATE TABLE IF NOT EXISTS recipes (
+    id text PRIMARY KEY,
+    title text NOT NULL,
+    native_title text,
+    country_code text,
+    cuisine text,
+    category text,
+    meal_type text,
+    servings numeric(6,2) NOT NULL CHECK (servings > 0),
+    summary text,
+    prep_minutes integer,
+    cook_minutes integer,
+    total_minutes integer,
+    difficulty text,
+    dietary_tags text[] NOT NULL DEFAULT '{}',
+    source_url text NOT NULL,
+    source_license text NOT NULL,
+    source_attribution text NOT NULL,
+    source_nutrition_per_serving jsonb,
+    image_url text,
+    image_author text,
+    image_license text,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS recipes_cuisine_idx ON recipes (cuisine);
+CREATE INDEX IF NOT EXISTS recipes_category_idx ON recipes (category);
+
+CREATE TABLE IF NOT EXISTS ingredients (
+    id text PRIMARY KEY,
+    name text NOT NULL,
+    aliases text[] NOT NULL DEFAULT '{}',
+    shopping_category text,
+    allergen_tags text[] NOT NULL DEFAULT '{}',
+    allergen_status text NOT NULL DEFAULT 'unknown' CHECK (allergen_status IN ('known', 'unknown')),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS recipe_ingredients (
+    recipe_id text NOT NULL REFERENCES recipes(id) ON DELETE CASCADE,
+    line_number smallint NOT NULL,
+    ingredient_id text NOT NULL REFERENCES ingredients(id),
+    name text NOT NULL,
+    source_quantity numeric(12,4),
+    source_unit text,
+    quantity_metric numeric(12,4) CHECK (quantity_metric IS NULL OR quantity_metric > 0),
+    unit_metric text CHECK (unit_metric IS NULL OR unit_metric IN ('g', 'ml')),
+    scaling text,
+    note text,
+    fdc_id integer REFERENCES nutrition_foods(fdc_id),
+    quantity_status text NOT NULL DEFAULT 'unresolved',
+    fdc_match_status text NOT NULL DEFAULT 'unreviewed',
+    PRIMARY KEY (recipe_id, line_number)
+);
+
+CREATE INDEX IF NOT EXISTS recipe_ingredients_ingredient_idx ON recipe_ingredients (ingredient_id);
+
+ALTER TABLE recipe_ingredients ADD COLUMN IF NOT EXISTS allergen_tags text[] NOT NULL DEFAULT '{}';
+ALTER TABLE recipe_ingredients ADD COLUMN IF NOT EXISTS allergen_status text NOT NULL DEFAULT 'unknown' CHECK (allergen_status IN ('known', 'unknown'));
+ALTER TABLE recipe_ingredients ADD COLUMN IF NOT EXISTS shopping_category text;
+
+CREATE TABLE IF NOT EXISTS recipe_steps (
+    recipe_id text NOT NULL REFERENCES recipes(id) ON DELETE CASCADE,
+    step_number smallint NOT NULL,
+    instruction text NOT NULL,
+    minutes integer,
+    ingredient_ids text[] NOT NULL DEFAULT '{}',
+    PRIMARY KEY (recipe_id, step_number)
+);
     """
 
 
@@ -512,6 +598,7 @@ def bootstrap():
             (AUTH_SECRET, DATA_ENCRYPTION_KEY),
         )
 
-    from app.database.seed import seed_demo_user
+    from app.database.seed import seed_demo_user, seed_recipe_catalog
 
+    seed_recipe_catalog()
     seed_demo_user()

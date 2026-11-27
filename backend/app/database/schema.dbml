@@ -462,3 +462,91 @@ Table ai_recommendations {
   dismissed_at timestamptz
   created_at timestamptz [not null, default: `now()`]
 }
+
+
+// 10. RECIPE AND NUTRITION CATALOG
+
+Table nutrition_foods {
+  fdc_id int [pk]
+  description text [not null]
+  food_category text
+  data_type text [not null]
+  basis_quantity numeric(8,2) [not null, default: 100]
+  basis_unit text [not null, default: 'g']
+  nutrients jsonb [not null, default: `'[]'::jsonb`, note: 'USDA nutrient values, units, and derivation codes per 100 g']
+  portions jsonb [not null, default: `'[]'::jsonb`, note: 'USDA food-specific measures and gram weights']
+  publication_date text
+  source_url text [not null, default: 'https://fdc.nal.usda.gov/']
+  source_license text [not null, default: 'CC0 1.0']
+}
+
+Table recipes {
+  id text [pk, note: 'UniTools recipe slug']
+  title text [not null]
+  native_title text
+  country_code text
+  cuisine text
+  category text
+  meal_type text
+  servings numeric(6,2) [not null]
+  summary text
+  prep_minutes int
+  cook_minutes int
+  total_minutes int
+  difficulty text
+  dietary_tags text[] [not null, default: `'{}'`]
+  source_url text [not null]
+  source_license text [not null]
+  source_attribution text [not null]
+  source_nutrition_per_serving jsonb
+  image_url text
+  image_author text
+  image_license text
+  created_at timestamptz [not null, default: `now()`]
+  updated_at timestamptz [not null, default: `now()`]
+}
+
+Table ingredients {
+  id text [pk, note: 'UniTools stable ingredient ID']
+  name text [not null]
+  aliases text[] [not null, default: `'{}'`]
+  shopping_category text
+  allergen_tags text[] [not null, default: `'{}'`]
+  allergen_status text [not null, default: 'unknown', note: 'known | unknown']
+  created_at timestamptz [not null, default: `now()`]
+  updated_at timestamptz [not null, default: `now()`]
+}
+
+Table recipe_ingredients {
+  recipe_id text [not null, ref: > recipes.id]
+  line_number smallint [not null]
+  ingredient_id text [not null, ref: > ingredients.id]
+  name text [not null, note: 'Recipe-specific English name']
+  source_quantity numeric(12,4)
+  source_unit text
+  quantity_metric numeric(12,4)
+  unit_metric text [note: 'g | ml; null means unresolved']
+  scaling text
+  note text
+  fdc_id int [ref: > nutrition_foods.fdc_id]
+  quantity_status text [not null, default: 'unresolved']
+  fdc_match_status text [not null, default: 'unreviewed']
+  allergen_tags text[] [not null, default: `'{}'`]
+  allergen_status text [not null, default: 'unknown', note: 'known | unknown, inferred from source ingredient wording']
+  shopping_category text
+  indexes {
+    (recipe_id, line_number) [pk]
+    (ingredient_id)
+  }
+}
+
+Table recipe_steps {
+  recipe_id text [not null, ref: > recipes.id]
+  step_number smallint [not null]
+  instruction text [not null]
+  minutes int
+  ingredient_ids text[] [not null, default: `'{}'`, note: 'Source ingredient IDs named in this step']
+  indexes {
+    (recipe_id, step_number) [pk]
+  }
+}
