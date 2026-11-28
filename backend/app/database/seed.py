@@ -7,6 +7,7 @@ from pathlib import Path
 from psycopg.types.json import Jsonb
 
 from app.database.db import encrypt_value, get_conn
+from app.embeddings import load_catalog_embeddings
 from app.nutrition import save_recipe_nutrition
 
 
@@ -295,6 +296,8 @@ def seed_recipe_catalog():
                 "UPDATE recipes SET dietary_tags = %s, assumptions = %s, updated_at = now() WHERE id = %s",
                 (sorted(diets), Jsonb(recipe_assumptions), recipe["slug"]),
             )
+
+        load_catalog_embeddings(conn, recipe_data, ingredient_metadata)
 
 # Use only these account tables when clearing the previous demo timeline
 def clear_demo_data(conn, user_id):

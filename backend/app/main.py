@@ -30,6 +30,7 @@ from pydantic import BaseModel, Field
 from starlette.responses import JSONResponse, PlainTextResponse, RedirectResponse, Response
 
 from app.database.bootstrap import bootstrap
+from app.embeddings import EmbeddingError
 from app.config import APP_ENV, AUTH_SECRET, DATA_ENCRYPTION_KEY, EMAIL_PREVIEW, FRONTEND_URL, BACKEND_URL, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET, SMTP_FROM, SMTP_HOST, SMTP_PASSWORD, SMTP_PORT, SMTP_USERNAME, AI_REFRESH_LIMIT_COUNT, AI_REFRESH_WINDOW_SECONDS
 from app.database.db import decrypt_value, encrypt_value, get_conn
 
@@ -125,6 +126,17 @@ async def lifespan(app):
 
 
 app = FastAPI(title="WellnessAI", lifespan=lifespan)
+
+
+# Turn embedding provider failures into retryable API responses
+@app.exception_handler(EmbeddingError)
+async def handle_embedding_error(_request: Request, error: EmbeddingError):
+    return JSONResponse(
+        status_code=503,
+        content={"detail": str(error), "retryable": True},
+    )
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[FRONTEND_URL or "https://localhost:5173"],

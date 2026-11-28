@@ -29,6 +29,8 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
 CREATE EXTENSION IF NOT EXISTS citext;
 
+CREATE EXTENSION IF NOT EXISTS vector;
+
 DO $$ BEGIN
     CREATE TYPE gender_t AS ENUM ('male', 'female', 'other', 'prefer_not_to_say');
 EXCEPTION WHEN duplicate_object THEN NULL;
@@ -479,6 +481,9 @@ CREATE TABLE IF NOT EXISTS recipes (
     source_nutrition_per_serving jsonb,
     calculated_nutrition_per_serving jsonb,
     assumptions jsonb NOT NULL DEFAULT '{}'::jsonb,
+    embedding vector(1536),
+    embedding_model text,
+    embedding_source_hash text,
     image_url text,
     image_author text,
     image_license text,
@@ -488,6 +493,9 @@ CREATE TABLE IF NOT EXISTS recipes (
 
 ALTER TABLE recipes ADD COLUMN IF NOT EXISTS calculated_nutrition_per_serving jsonb;
 ALTER TABLE recipes ADD COLUMN IF NOT EXISTS assumptions jsonb NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE recipes ADD COLUMN IF NOT EXISTS embedding vector(1536);
+ALTER TABLE recipes ADD COLUMN IF NOT EXISTS embedding_model text;
+ALTER TABLE recipes ADD COLUMN IF NOT EXISTS embedding_source_hash text;
 
 CREATE INDEX IF NOT EXISTS recipes_cuisine_idx ON recipes (cuisine);
 CREATE INDEX IF NOT EXISTS recipes_category_idx ON recipes (category);
@@ -500,6 +508,9 @@ CREATE TABLE IF NOT EXISTS ingredients (
     allergen_tags text[] NOT NULL DEFAULT '{}',
     allergen_status text NOT NULL DEFAULT 'unknown' CHECK (allergen_status IN ('known', 'unknown')),
     nutrition_profile jsonb NOT NULL DEFAULT '{}'::jsonb,
+    embedding vector(1536),
+    embedding_model text,
+    embedding_source_hash text,
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now()
 );
@@ -523,6 +534,9 @@ CREATE TABLE IF NOT EXISTS recipe_ingredients (
 CREATE INDEX IF NOT EXISTS recipe_ingredients_ingredient_idx ON recipe_ingredients (ingredient_id);
 
 ALTER TABLE ingredients ADD COLUMN IF NOT EXISTS nutrition_profile jsonb NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE ingredients ADD COLUMN IF NOT EXISTS embedding vector(1536);
+ALTER TABLE ingredients ADD COLUMN IF NOT EXISTS embedding_model text;
+ALTER TABLE ingredients ADD COLUMN IF NOT EXISTS embedding_source_hash text;
 
 ALTER TABLE recipe_ingredients ADD COLUMN IF NOT EXISTS included_in_nutrition boolean NOT NULL DEFAULT true;
 ALTER TABLE recipe_ingredients ADD COLUMN IF NOT EXISTS allergen_tags text[] NOT NULL DEFAULT '{}';

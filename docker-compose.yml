@@ -37,7 +37,7 @@ services:
       - "127.0.0.1:8025:8025"
 
   db:
-    image: postgres:18
+    image: pgvector/pgvector:0.8.7-pg18-trixie
     command: ["postgres", "-c", "ssl=on", "-c", "ssl_cert_file=/certs/localhost.crt", "-c", "ssl_key_file=/certs/localhost.key"]
     environment:
       POSTGRES_DB: wellnessai
