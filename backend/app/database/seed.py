@@ -1,59 +1,49 @@
 # Seed the shared recipe catalog, then rebuild the demo account through live handlers
-import gzip
 import json
 import re
-from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from psycopg.types.json import Jsonb
 
 from app.database.db import encrypt_value, get_conn
-from app.nutrition import ingredient_grams
+from app.nutrition import save_recipe_nutrition
 
 
 DATA_FOLDER = Path(__file__).parent
 DEMO_EMAIL = "ana.rivera@example.com"
 DEMO_PASSWORD = "demo-password"
+ALLERGEN_LABELS = {
+    "milk": "milk",
+    "lactose": "lactose",
+    "eggs": "eggs",
+    "peanuts": "peanuts",
+    "tree_nuts": "tree nuts",
+    "wheat": "wheat",
+    "soy": "soy",
+    "fish": "fish",
+    "shellfish": "shellfish",
+    "sesame": "sesame",
+    "mustard": "mustard",
+}
 
 
-# Convert only units that have a direct metric equivalent
-def metric_quantity(quantity, unit):
-    if not isinstance(quantity, (int, float)) or quantity <= 0:
-        return None, None
-    if unit == "g":
-        return quantity, "g"
-    if unit == "kg":
-        return quantity * 1000, "g"
-    if unit == "ml":
-        return quantity, "ml"
-    if unit == "l":
-        return quantity * 1000, "ml"
-    return None, None
-
-
-# Tag allergens named in source ingredient text and group ingredients for shopping
+# Infer the requested allergens from ingredient names and keep product uncertainty visible
 def ingredient_metadata(names):
     cleaned_names = [re.split(r"\s+(?:for|to serve)\b", name.casefold(), maxsplit=1)[0] for name in names]
     text = " | ".join(cleaned_names)
     tags = set()
     patterns = {
-        "milk": r"\b(milk|butter|cheese|cream|yogurt|yoghurt|whey|curd|paneer|ghee|buttermilk|feta|parmesan|mozzarella|ricotta|kefir|labneh|casein|lactose|dairy)\b",
-        "egg": r"\b(egg|eggs|mayonnaise|mayo)\b",
+        "milk": r"\b(milk|butter|cheese|cream|yogurt|yoghurt|whey|curd|paneer|ghee|buttermilk|feta|parmesan|mozzarella|ricotta|kefir|labneh|casein|lactose|dairy|pecorino|gruy[eè]re|halloumi|mascarpone|quark|cheddar|gouda|brie|camembert|suluguni|akkawi|vacherin|kajmak|qurut|jameed|matsoni|matsun)\b",
+        "eggs": r"\b(egg|eggs|mayonnaise|mayo|meringue)\b",
         "fish": r"\b(fish|anchov(?:y|ies)|salmon|tuna|cod|haddock|sardine|mackerel|trout|herring|tilapia|swordfish|sea bass|sea bream)\b",
-        "shellfish": r"\b(shrimp|prawn|crab|lobster|crayfish|langoustine|clam|mussel|oyster|scallop|cockle|squid|cuttlefish|octopus|conch)\b",
-        "crustaceans": r"\b(shrimp|prawn|crab|lobster|crayfish|langoustine)\b",
-        "molluscs": r"\b(clam|mussel|oyster|scallop|cockle|squid|cuttlefish|octopus|conch)\b",
-        "peanut": r"\b(peanut|peanuts|groundnut|groundnuts)\b",
-        "tree_nut": r"\b(almond|hazelnut|walnut|pecan|pistachio|cashew|macadamia|brazil nut|pine nut|candlenut)\b",
+        "shellfish": r"\b(shrimp|prawn|crab|lobster|crayfish|langoustine|clam|mussel|oyster|scallop|cockle|squid|cuttlefish|octopus|conch|shrimp paste|prawn paste|oyster sauce|belacan|terasi|bagoong|prahok)\b",
+        "peanuts": r"\b(peanut|peanuts|groundnut|groundnuts)\b",
+        "tree_nuts": r"\b(almond|hazelnut|walnut|pecan|pistachio|cashew|macadamia|brazil nut|pine nut|candlenut)\b",
         "soy": r"\b(soy|soya|tofu|tempeh|edamame|miso)\b",
         "sesame": r"\b(sesame|tahini)\b",
-        "wheat": r"\b(wheat|semolina|couscous|bulgur|bread|pasta|noodle|pastry|panko|breadcrumb|barley|rye|spelt|farro|seitan|malt)\b",
-        "gluten": r"\b(wheat|semolina|couscous|bulgur|bread|pasta|noodle|pastry|panko|breadcrumb|barley|rye|spelt|farro|seitan|malt)\b",
+        "wheat": r"\b(wheat|semolina|couscous|bulgur|bread|pasta|noodles?|pastry|panko|breadcrumbs?|spelt|farro|seitan)\b",
         "mustard": r"\b(mustard)\b",
-        "celery": r"\b(celery|celeriac)\b",
-        "lupin": r"\b(lupin|lupine)\b",
-        "sulfites": r"\b(sulfite|sulfites|sulphite|sulphites|metabisulfite|metabisulphite)\b",
     }
     for tag, pattern in patterns.items():
         if re.search(pattern, text):
@@ -61,201 +51,207 @@ def ingredient_metadata(names):
 
     alternative_flour = r"\b(corn|maize|chickpea|cassava|rice|buckwheat|almond|coconut) flour\b|\bcornflour\b|\bcornstarch\b"
     if re.search(r"\bflour\b", text) and not re.search(alternative_flour, text):
-        tags.update({"wheat", "gluten"})
+        tags.add("wheat")
 
     if re.search(r"\b(coconut|almond|oat|soy|soya|rice|hemp) milk\b", text):
         tags.discard("milk")
+    if re.search(r"\blactose\b", text) or ("milk" in tags and not re.search(r"\blactose[ -]free\b", text)):
+        tags.add("lactose")
+    if re.search(r"\blactose[ -]free\b", text):
+        tags.discard("lactose")
+
+    # AI-complement likely allergens for generic packaged products named without a label
+    if re.search(r"\bsoy sauce\b", text):
+        tags.update({"soy", "wheat"})
+    if re.search(r"\bworcestershire sauce\b", text):
+        tags.add("fish")
+    if re.search(r"\b(neutral oil|oil for frying|vegetable oil)\b", text):
+        tags.add("soy")
+    if re.search(r"\b(stock cube|stock|broth|bouillon)\b", text):
+        tags.update({"wheat", "soy"})
+    if re.search(r"\b(hoisin sauce|sausage|curry paste|curry sauce)\b", text):
+        tags.update({"soy", "wheat"})
 
     parts = re.split(r"\b(?:or|and)\b", text)
     opaque = r"\b(sauce|paste|mix|stock|broth|seasoning|prepared|stuffing|filling|bread|pastry|noodle|pasta|biscuit|cracker|sausage|cake)\b"
     generic_oil_or_fat = any(re.search(r"\b(oil|fat)\b", part) and not re.search(r"\b(olive|sunflower|sesame|mustard|palm|coconut|vegetable|canola|lard|butter|ghee|duck|goose|mutton)\b", part) for part in parts)
     if any(re.search(opaque, part) for part in parts) or generic_oil_or_fat:
         allergen_status = "unknown"
+        allergen_source = "AI-complemented from the generic ingredient name; exact product formulation is unavailable"
     else:
         allergen_status = "known"
+        allergen_source = "Inferred from the named ingredient; packaged cross-contact is not represented"
 
+    pantry = r"\b(sauce|paste|spice|spices|seasoning|powder|flakes|vinegar|mustard|curry|stock|broth|syrup|extract|chutney|peppercorn|ground pepper|oil|salt|sugar|honey|yeast|baking soda|seed|seeds|beer|wine|vodka|rum|brandy|liqueur|tea|coffee|sake|aquavit|rakija|cocoa|chocolate|mayonnaise|mayo|gelatine|gelatin|rennet|maltose|margarine|shortening|lard)\b"
     categories = {
-        "condiments_spices": r"\b(sauce|paste|spice|spices|seasoning|powder|vinegar|mustard|curry|stock|broth|syrup|extract|chutney|black pepper|white pepper|peppercorn|ground pepper)\b",
-        "produce": r"\b(apple|banana|berry|berries|cabbage|carrot|celery|chili|chilli|cucumber|eggplant|aubergine|garlic|ginger|herb|lettuce|mushroom|onion|orange|pepper|potato|tomato|vegetable|zucchini|courgette|fruit|leaf|leaves)\b",
-        "meat_seafood": r"\b(beef|pork|lamb|mutton|chicken|turkey|duck|goat|veal|bacon|sausage|fish|salmon|tuna|cod|shrimp|prawn|crab|lobster|clam|mussel|oyster|squid)\b",
-        "dairy_eggs": r"\b(milk|butter|cheese|cream|yogurt|yoghurt|egg|eggs|whey|curd|paneer|ghee|feta|parmesan)\b",
-        "grains_bakery": r"\b(rice|wheat|flour|bread|pasta|noodle|oat|barley|rye|cornmeal|cornflour|couscous|bulgur|bun|buns|dough|pastry|tortilla|flatbread)\b",
+        "dairy": r"\b(milk|butter|cheese|cream|cr[eè]me fra[iî]che|yogurt|yoghurt|whey|curd|paneer|ghee|feta|parmesan|mozzarella|ricotta|kefir|labneh|mascarpone|pecorino|gruy[eè]re|suluguni|akkawi|vacherin|kajmak|halloumi|buttermilk|quark|dulce de leche|qurut|jameed|matsoni|matsun)\b",
+        "fruits_berries": r"\b(apple|banana|berry|berries|blueberries|blueberry|raspberries|raspberry|strawberries|strawberry|blackberries|blackberry|cranberries|cranberry|currants|currant|lingonberries|bilberries|barberries|citrus|lemon|lime|orange|grapefruit|mango|melon|watermelon|peach|pear|pineapple|plum|prune|grape|raisin|sultana|date|fig|papaya|guava|kiwi|kiwifruit|apricot|cherry|passionfruit|pomegranate|avocado|plantain|ackee|coconut|olives?|fruit|raisins|tamarind|jujube)\b",
+        "vegetables": r"\b(cabbage|carrots?|celery|chili|chillies|chillis|jalape[nñ]o|scotch bonnet|aji|amarillo|cucumbers?|eggplants?|aubergines?|garlic|ginger|galangal|lemongrass|turmeric|herb|basil|rosemary|chives|dill|parsley|savory|tarragon|cilantro|coriander|lettuce|mushrooms?|shiitake|onions?|peppers?|potato(?:es)?|tomatoes?|vegetable|zucchini|courgette|leaf|leaves|spinach|kale|broccoli|cauliflower|beets?|beetroot|radish|turnips?|pumpkin|squash|asparagus|artichoke|okra|leek|shallot|fennel|parsnip|yam|taro|bamboo|sprouts?|seaweed|kombu|wakame|bok choy|pak choi|collard|watercress|rocket|arugula|tomatillo|cassava|celtuce|water lily|waterleaf|moringa|sorrel|lovage|mitsuba|pandan|banana leaf|br[eè]des|ginseng|plantain|horseradish|celeriac|kimchi|daikon|gherkins?|corn|mustard greens|curry leaves|coleslaw)\b",
+        "grains": r"\b(rice|wheat|flour|bread|baguette|gingerbread|pasta|spaghetti|bucatini|noodles?|vermicelli|oat|barley|rye|cornmeal|corn flour|cornflour|couscous|bulgur|buns?|dough|pastry|tortillas?|flatbreads?|quinoa|millet|teff|spelt|buckwheat|semolina|starch|tapioca|panko|breadcrumbs?|cereal|cornflakes|crackers?|savoiardi|digestives|roti|paratha|lavash|naan|injera|pita|attieke|gari|arepas?|hominy|freekeh|popcorn|empanada discs|tamalitos|lasagne sheets|filo sheets|chips)\b",
+        "protein": r"\b(beef|pork|lamb|mutton|chicken|turkey|duck|goat|veal|bacon|guanciale|ham|prosciutto|salami|sausage|frankfurters?|kielbasa|chorizo|morcilla|rookworst|merguez|chouri[cç]o|brisket|sirloin|ribs?|marrow bones?|flank|skirt|oxtail|rabbit|horsemeat|liver|hearts?|kidneys?|blood|roe|milt|fish|salmon|tuna|cod|shrimp|prawns?|crabs?|lobsters?|clams?|mussels?|oysters?|cockles?|squid|cuttlefish|octopus|anchov(?:y|ies)|stockfish|whitebait|trout|carp|tilapia|barramundi|grouper|rockfish|sea bass|sea bream|herring|sardines?|bonito|kazy|meat|eggs?|tofu|tempeh|beans?|lentils?|chickpeas?|peas?|edamame|seitan|soybeans?|moong dal|urad dal|chana dal|egusi|peanuts?|groundnuts?|cashews?|almonds?|walnuts?|pecans?|hazelnuts?|pistachios?|chestnuts?|pine nuts|candlenuts?|lard)\b",
     }
-    name_categories = {
-        next((category for category, pattern in categories.items() if re.search(pattern, name.casefold())), "pantry")
-        for name in names
-    }
-    shopping_category = name_categories.pop() if len(name_categories) == 1 else "pantry"
-    return sorted(tags), allergen_status, shopping_category
+    shopping_category = "pantry"
+    for name in names[:1]:
+        text = name.casefold()
+        plant_milk = re.search(r"\b(coconut|almond|oat|soy|soya|rice|hemp) milk\b", text)
+        dry_herb = re.search(r"\b(dried|dry|ground)\b", text) and re.search(r"\b(basil|mint|thyme|rosemary|oregano|dill|parsley|chives|tarragon|savory|coriander|curry leaves|chili|chilli|pepper)\b", text)
+        pantry_item = re.search(pantry, text) and not re.search(r"\b(curry leaves|mustard greens|bonito flakes)\b", text)
+        if not plant_milk and re.search(categories["dairy"], text):
+            shopping_category = "dairy"
+        elif pantry_item or plant_milk or dry_herb:
+            shopping_category = "pantry"
+        else:
+            for category in ("fruits_berries", "grains", "vegetables", "protein"):
+                if re.search(categories[category], text):
+                    shopping_category = category
+                    break
+    return sorted(tags), allergen_status, shopping_category, allergen_source
 
 
-# Import recipe and candidate nutrient data without guessing food matches
+# Give the app a plain label without claiming that a recipe is allergen-safe
+def allergen_display_label(tags, status):
+    labels = [ALLERGEN_LABELS[tag] for tag in tags if tag in ALLERGEN_LABELS]
+    if labels and status == "unknown":
+        return f"Possible listed allergen or lactose tags: {', '.join(labels)} — estimated; product label unavailable"
+    if labels:
+        return f"Listed allergen or lactose tags inferred from ingredient wording: {', '.join(labels)} — product label and cross-contact not checked"
+    if status == "unknown":
+        return "No listed allergens identified from ingredient wording — estimated; product label unavailable"
+    return "No listed allergens identified from ingredient wording — product label and cross-contact not checked"
+
+
+# Import the complete recipe and ingredient catalog from its single seed file
 def seed_recipe_catalog():
     recipe_data = json.loads((DATA_FOLDER / "recipes.json").read_text(encoding="utf-8"))
-    ingredient_fdc_map = json.loads((DATA_FOLDER / "ingredient-fdc-crosswalk.json").read_text(encoding="utf-8"))
-    with gzip.open(DATA_FOLDER / "nutrition.json.gz", "rt", encoding="utf-8") as file:
-        nutrition_data = json.load(file)
-
     source_recipes = recipe_data["recipes"]
+    source_ingredients = recipe_data.get("ingredients", [])
+    required_nutrients = set(recipe_data["nutrition_profile_fields"])
+    allowed_diets = {
+        "vegetarian", "vegan", "pescatarian", "keto", "mediterranean", "flexitarian", "paleo",
+        "low-carb", "high-protein", "dash", "low-fodmap", "gluten-free", "dairy-free", "plant-based", "whole30",
+    }
     if len(source_recipes) < 500:
-        raise ValueError("The recipe source has fewer than 500 records")
+        raise ValueError("The recipe seed has fewer than 500 records")
+    if len(source_ingredients) < 500:
+        raise ValueError("The recipe seed has fewer than 500 ingredient profiles")
+
+    for recipe in source_recipes:
+        diets = set(recipe.get("diets", []))
+        sources = (recipe.get("assumptions") or {}).get("dietary_tag_sources", {})
+        if not diets or not diets.issubset(allowed_diets) or not diets.issubset(sources):
+            raise ValueError(f"The diet tags or their sources for {recipe['slug']} are missing or invalid")
+
+    for ingredient in source_ingredients:
+        values = ingredient.get("nutrition_per_100g", {})
+        incomplete = [
+            name for name in required_nutrients
+            if not isinstance(values.get(name), dict) or values[name].get("amount") is None
+        ]
+        if incomplete:
+            raise ValueError(f"The nutrition profile for {ingredient['id']} is missing {sorted(incomplete)}")
 
     country_cuisines = {
         country["code"]: country.get("cuisine", {}).get("en")
         for country in recipe_data.get("countries", [])
     }
-    ingredient_names = defaultdict(set)
-    for recipe in source_recipes:
-        for ingredient in recipe.get("ingredients", []):
-            ingredient_names[ingredient["id"]].add(ingredient.get("name", {}).get("en", ingredient["id"]))
-    if len(ingredient_names) < 500:
-        raise ValueError("The recipe source has fewer than 500 distinct ingredient IDs")
-
-    ingredient_fdc_matches = defaultdict(list)
-    for ingredient_id, names in ingredient_names.items():
-        for name in names:
-            key = re.split(r"\s+(?:for|to serve)\b", name.casefold(), maxsplit=1)[0].strip()
-            match = ingredient_fdc_map.get(key)
-            if match and match.get("fdc_id") is not None:
-                ingredient_fdc_matches[ingredient_id].append(match)
-    ingredient_fdc_by_id = {}
-    for ingredient_id, matches in ingredient_fdc_matches.items():
-        food_ids = {match["fdc_id"] for match in matches}
-        if len(food_ids) == 1:
-            status = "approximate" if any(match["status"] == "approximate" for match in matches) else "matched"
-            ingredient_fdc_by_id[ingredient_id] = {"fdc_id": food_ids.pop(), "status": status}
-
-    food_rows = []
-    food_portions = {}
-    nutrition_foods = (
-        nutrition_data.get("SRLegacyFoods", [])
-        + nutrition_data.get("SurveyFoods", [])
-        + nutrition_data.get("FoundationFoods", [])
-    )
-    for food in nutrition_foods:
-        nutrients = []
-        for item in food.get("nutrients", food.get("foodNutrients", [])):
-            nutrient = item.get("nutrient", {})
-            if nutrient.get("id") is not None:
-                nutrients.append({
-                    "id": nutrient["id"],
-                    "name": nutrient.get("name"),
-                    "unit": nutrient.get("unitName"),
-                    "amount": item.get("amount"),
-                    "data_points": item.get("dataPoints"),
-                    "derivation": (item.get("foodNutrientDerivation") or {}).get("code"),
-                })
-            elif "id" in item:
-                nutrients.append(item)
-        portions = food.get("portions", food.get("foodPortions", []))
-        food_portions[food["fdcId"]] = portions
-        category = food.get("foodCategory")
-        if isinstance(category, dict):
-            category = category.get("description")
-        food_rows.append((
-            food["fdcId"],
-            food.get("description", ""),
-            category,
-            food.get("dataType", "SR Legacy"),
-            Jsonb(nutrients),
-            Jsonb(portions),
-            food.get("publicationDate"),
-        ))
-
-    if not food_rows:
-        raise ValueError("The USDA nutrition file has no food records")
+    if len({item["id"] for item in source_ingredients}) != len(source_ingredients):
+        raise ValueError("The ingredient seed contains duplicate IDs")
 
     with get_conn() as conn:
-        conn.cursor().executemany(
-            "INSERT INTO nutrition_foods (fdc_id, description, food_category, data_type, nutrients, portions, publication_date) "
-            "VALUES (%s, %s, %s, %s, %s, %s, %s) ON CONFLICT (fdc_id) DO UPDATE SET "
-            "description = EXCLUDED.description, food_category = EXCLUDED.food_category, data_type = EXCLUDED.data_type, "
-            "nutrients = EXCLUDED.nutrients, portions = EXCLUDED.portions, publication_date = EXCLUDED.publication_date",
-            food_rows,
-        )
-
-        for ingredient_id, names in ingredient_names.items():
-            ordered_names = sorted(names, key=str.casefold)
-            allergen_tags, allergen_status, shopping_category = ingredient_metadata(ordered_names)
+        for ingredient in source_ingredients:
+            allergen_tags, allergen_status, shopping_category, allergen_source = ingredient_metadata([ingredient["name"], *ingredient.get("aliases", [])])
             conn.execute(
-                "INSERT INTO ingredients (id, name, aliases, allergen_tags, allergen_status, shopping_category) "
-                "VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (id) DO UPDATE SET "
-                "name = EXCLUDED.name, aliases = EXCLUDED.aliases, allergen_tags = EXCLUDED.allergen_tags, "
-                "allergen_status = EXCLUDED.allergen_status, shopping_category = EXCLUDED.shopping_category, updated_at = now()",
-                (ingredient_id, ordered_names[0], ordered_names[1:], allergen_tags, allergen_status, shopping_category),
+                "INSERT INTO ingredients (id, name, aliases, shopping_category, allergen_tags, allergen_status, nutrition_profile) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s) ON CONFLICT (id) DO UPDATE SET "
+                "name = EXCLUDED.name, aliases = EXCLUDED.aliases, shopping_category = EXCLUDED.shopping_category, "
+                "allergen_tags = EXCLUDED.allergen_tags, allergen_status = EXCLUDED.allergen_status, "
+                "nutrition_profile = EXCLUDED.nutrition_profile, updated_at = now()",
+                (
+                    ingredient["id"], ingredient["name"], ingredient.get("aliases", []), shopping_category,
+                    allergen_tags, allergen_status, Jsonb({
+                        "nutrition_per_100g": ingredient["nutrition_per_100g"],
+                        "density_g_per_ml": ingredient["density_g_per_ml"],
+                        "density_source": ingredient["density_source"],
+                        "profile_source": ingredient["profile_source"],
+                        "profile_note": ingredient.get("profile_note"),
+                        "allergen_classification": {
+                            "tags": allergen_tags,
+                            "status": allergen_status,
+                            "source": allergen_source,
+                            "display_label": allergen_display_label(allergen_tags, allergen_status),
+                        },
+                    }),
+                ),
             )
 
         source_url = recipe_data.get("landingPage", "https://theunitools.com/en/data")
         source_license = recipe_data.get("license", "CC BY-SA 4.0")
         source_attribution = recipe_data.get("attribution", "UniTools — theunitools.com")
+        nutrition_attribution = "; nutrition: USDA FoodData Central and labeled AI estimates"
         for recipe in source_recipes:
             title = recipe.get("name", {}).get("en", recipe["slug"])
             summary = recipe.get("summary", {}).get("en")
             photo = recipe.get("photo") or {}
+            recipe_assumptions = dict(recipe.get("assumptions") or {})
+            allergen_line_assessments = {}
+            for line_number, ingredient in enumerate(recipe.get("ingredients", []), start=1):
+                line_name = ingredient.get("name", {}).get("en", ingredient["id"])
+                tags, status, _, source = ingredient_metadata([line_name])
+                allergen_line_assessments[str(line_number)] = {
+                    "tags": tags,
+                    "status": status,
+                    "source": source,
+                    "display_label": allergen_display_label(tags, status),
+                }
+            recipe_assumptions["allergen_classification"] = (
+                "Ingredient-name inference, with AI-complemented likely allergens for generic products. "
+                "Unknown status must not be presented as allergy-safe."
+            )
+            recipe_assumptions["allergen_line_assessments"] = allergen_line_assessments
             conn.execute(
                 "INSERT INTO recipes (id, title, native_title, country_code, cuisine, category, meal_type, servings, summary, "
                 "prep_minutes, cook_minutes, total_minutes, difficulty, dietary_tags, source_url, source_license, source_attribution, "
-                "source_nutrition_per_serving, image_url, image_author, image_license) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+                "source_nutrition_per_serving, calculated_nutrition_per_serving, assumptions, image_url, image_author, image_license) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NULL, %s, %s, %s, %s) "
                 "ON CONFLICT (id) DO UPDATE SET title = EXCLUDED.title, native_title = EXCLUDED.native_title, "
                 "country_code = EXCLUDED.country_code, cuisine = EXCLUDED.cuisine, category = EXCLUDED.category, "
-                "servings = EXCLUDED.servings, summary = EXCLUDED.summary, prep_minutes = EXCLUDED.prep_minutes, "
-                "cook_minutes = EXCLUDED.cook_minutes, total_minutes = EXCLUDED.total_minutes, difficulty = EXCLUDED.difficulty, dietary_tags = EXCLUDED.dietary_tags, "
-                "source_url = EXCLUDED.source_url, source_license = EXCLUDED.source_license, source_attribution = EXCLUDED.source_attribution, "
-                "source_nutrition_per_serving = EXCLUDED.source_nutrition_per_serving, image_url = EXCLUDED.image_url, "
-                "image_author = EXCLUDED.image_author, image_license = EXCLUDED.image_license, updated_at = now()",
+                "meal_type = EXCLUDED.meal_type, servings = EXCLUDED.servings, summary = EXCLUDED.summary, "
+                "prep_minutes = EXCLUDED.prep_minutes, cook_minutes = EXCLUDED.cook_minutes, total_minutes = EXCLUDED.total_minutes, "
+                "difficulty = EXCLUDED.difficulty, dietary_tags = EXCLUDED.dietary_tags, source_url = EXCLUDED.source_url, "
+                "source_license = EXCLUDED.source_license, source_attribution = EXCLUDED.source_attribution, "
+                "source_nutrition_per_serving = EXCLUDED.source_nutrition_per_serving, calculated_nutrition_per_serving = NULL, "
+                "assumptions = EXCLUDED.assumptions, image_url = EXCLUDED.image_url, image_author = EXCLUDED.image_author, "
+                "image_license = EXCLUDED.image_license, updated_at = now()",
                 (
                     recipe["slug"], title, recipe.get("nativeName"), recipe.get("country"),
-                    country_cuisines.get(recipe.get("country")), recipe.get("category"),
-                    recipe.get("category"),
+                    country_cuisines.get(recipe.get("country")), recipe.get("category"), recipe.get("category"),
                     recipe.get("baseServings", 1), summary, recipe.get("prepMinutes"), recipe.get("cookMinutes"),
-                    (recipe.get("prepMinutes") or 0) + (recipe.get("cookMinutes") or 0), recipe.get("difficulty"),
-                    recipe.get("diets", []), source_url, source_license,
-                    source_attribution, Jsonb(recipe.get("nutritionPerServing", {})), photo.get("url"),
-                    photo.get("author"), photo.get("license"),
+                    recipe.get("totalMinutes"), recipe.get("difficulty"), recipe.get("diets", []),
+                    source_url, source_license, source_attribution + nutrition_attribution,
+                    Jsonb(recipe.get("nutritionPerServing", {})), Jsonb(recipe_assumptions),
+                    photo.get("url"), photo.get("author"), photo.get("license"),
                 ),
             )
 
-            recipe_ingredients = recipe.get("ingredients", [])
-            for line_number, ingredient in enumerate(recipe_ingredients, start=1):
-                source_quantity = ingredient.get("quantity")
-                source_unit = ingredient.get("unit")
-                line_name = ingredient.get("name", {}).get("en", ingredient["id"])
-                line_key = re.split(r"\s+(?:for|to serve)\b", line_name.casefold(), maxsplit=1)[0].strip()
-                food_match = ingredient_fdc_map.get(line_key)
-                if food_match is None:
-                    food_match = ingredient_fdc_by_id.get(ingredient["id"])
-                quantity_metric, unit_metric = metric_quantity(source_quantity, source_unit)
-                if quantity_metric is None and food_match and food_match.get("fdc_id") in food_portions:
-                    quantity_metric = ingredient_grams(
-                        source_quantity, source_unit, food_portions[food_match["fdc_id"]]
-                    )
-                    if quantity_metric is not None:
-                        unit_metric = "g"
-                if source_unit == "toTaste" or source_quantity is None:
-                    quantity_status = "to_taste"
-                else:
-                    quantity_status = "normalized" if quantity_metric is not None else "unresolved"
-                allergen_tags, allergen_status, shopping_category = ingredient_metadata([line_name])
+            for line_number, ingredient in enumerate(recipe.get("ingredients", []), start=1):
+                name = ingredient.get("name", {}).get("en", ingredient["id"])
+                note = ingredient.get("note")
+                note = note.get("en") if isinstance(note, dict) else note
+                allergen_tags, allergen_status, shopping_category, _ = ingredient_metadata([name])
                 conn.execute(
                     "INSERT INTO recipe_ingredients (recipe_id, line_number, ingredient_id, name, source_quantity, source_unit, "
-                    "quantity_metric, unit_metric, scaling, note, fdc_id, quantity_status, fdc_match_status, allergen_tags, allergen_status, shopping_category) "
-                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+                    "quantity_metric, unit_metric, scaling, note, quantity_status, included_in_nutrition, allergen_tags, allergen_status, shopping_category) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
                     "ON CONFLICT (recipe_id, line_number) DO UPDATE SET ingredient_id = EXCLUDED.ingredient_id, "
                     "name = EXCLUDED.name, source_quantity = EXCLUDED.source_quantity, source_unit = EXCLUDED.source_unit, "
-                    "quantity_metric = COALESCE(recipe_ingredients.quantity_metric, EXCLUDED.quantity_metric), "
-                    "unit_metric = COALESCE(recipe_ingredients.unit_metric, EXCLUDED.unit_metric), scaling = EXCLUDED.scaling, "
-                    "note = EXCLUDED.note, fdc_id = EXCLUDED.fdc_id, fdc_match_status = EXCLUDED.fdc_match_status, "
-                    "quantity_status = CASE WHEN recipe_ingredients.quantity_status = 'unresolved' "
-                    "THEN EXCLUDED.quantity_status ELSE recipe_ingredients.quantity_status END, "
-                    "allergen_tags = EXCLUDED.allergen_tags, allergen_status = EXCLUDED.allergen_status, "
-                    "shopping_category = EXCLUDED.shopping_category",
+                    "quantity_metric = EXCLUDED.quantity_metric, unit_metric = EXCLUDED.unit_metric, scaling = EXCLUDED.scaling, "
+                    "note = EXCLUDED.note, quantity_status = EXCLUDED.quantity_status, "
+                    "included_in_nutrition = EXCLUDED.included_in_nutrition, allergen_tags = EXCLUDED.allergen_tags, "
+                    "allergen_status = EXCLUDED.allergen_status, shopping_category = EXCLUDED.shopping_category",
                     (
-                        recipe["slug"], line_number, ingredient["id"], line_name,
-                        source_quantity, source_unit, quantity_metric, unit_metric, ingredient.get("scaling"),
-                        ingredient.get("note", {}).get("en") if isinstance(ingredient.get("note"), dict) else None,
-                        food_match.get("fdc_id") if food_match else None, quantity_status,
-                        food_match.get("status", "unmatched") if food_match else "unmatched",
+                        recipe["slug"], line_number, ingredient["id"], name, ingredient.get("quantity"), ingredient.get("unit"),
+                        ingredient.get("quantity_metric"), ingredient.get("unit_metric"), ingredient.get("scaling"), note,
+                        ingredient.get("quantity_status", "assumed"), ingredient.get("included_in_nutrition", True),
                         allergen_tags, allergen_status, shopping_category,
                     ),
                 )
@@ -264,22 +260,41 @@ def seed_recipe_catalog():
                 instruction = step.get("text", {}).get("en", "")
                 linked_ids = sorted({
                     ingredient["id"]
-                    for ingredient in recipe_ingredients
+                    for ingredient in recipe.get("ingredients", [])
                     if ingredient.get("name", {}).get("en")
                     and re.search(r"(?<!\w)" + re.escape(ingredient["name"]["en"].casefold()) + r"(?!\w)", instruction.casefold())
                 })
                 conn.execute(
                     "INSERT INTO recipe_steps (recipe_id, step_number, instruction, minutes, ingredient_ids) "
                     "VALUES (%s, %s, %s, %s, %s) ON CONFLICT (recipe_id, step_number) DO UPDATE SET "
-                    "instruction = EXCLUDED.instruction, minutes = EXCLUDED.minutes",
+                    "instruction = EXCLUDED.instruction, minutes = EXCLUDED.minutes, ingredient_ids = EXCLUDED.ingredient_ids",
                     (recipe["slug"], step_number, instruction, step.get("minutes"), linked_ids),
                 )
 
-        conn.execute(
-            "DELETE FROM nutrition_foods nf WHERE NOT EXISTS "
-            "(SELECT 1 FROM recipe_ingredients ri WHERE ri.fdc_id = nf.fdc_id)"
-        )
-
+            nutrition = save_recipe_nutrition(conn, recipe["slug"])
+            diet_sources = dict(recipe_assumptions.get("dietary_tag_sources", {}))
+            diets = set(recipe.get("diets", [])) - {"keto", "low-carb", "high-protein"}
+            for tag in ("keto", "low-carb", "high-protein"):
+                diet_sources.pop(tag, None)
+            carbs = nutrition["per_serving"]["carbs"]
+            protein = nutrition["per_serving"]["protein"]
+            if carbs <= 10:
+                diets.add("keto")
+                diet_sources["keto"] = "Python-calculated total carbohydrates at or below 10 g per serving."
+            if carbs <= 20:
+                diets.add("low-carb")
+                diet_sources["low-carb"] = "Python-calculated total carbohydrates at or below 20 g per serving."
+            if protein >= 20:
+                diets.add("high-protein")
+                diet_sources["high-protein"] = "Python-calculated protein at or above 20 g per serving."
+            if not diets:
+                diets.add("flexitarian")
+                diet_sources["flexitarian"] = "AI-suggested broad fallback because no narrower tag met the available-data rules."
+            recipe_assumptions["dietary_tag_sources"] = diet_sources
+            conn.execute(
+                "UPDATE recipes SET dietary_tags = %s, assumptions = %s, updated_at = now() WHERE id = %s",
+                (sorted(diets), Jsonb(recipe_assumptions), recipe["slug"]),
+            )
 
 # Use only these account tables when clearing the previous demo timeline
 def clear_demo_data(conn, user_id):

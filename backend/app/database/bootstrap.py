@@ -458,20 +458,6 @@ END $$;
 
 UPDATE goals SET metric = 'activity_sessions' WHERE metric = 'activity_days';
 
-CREATE TABLE IF NOT EXISTS nutrition_foods (
-    fdc_id integer PRIMARY KEY,
-    description text NOT NULL,
-    food_category text,
-    data_type text NOT NULL,
-    basis_quantity numeric(8,2) NOT NULL DEFAULT 100,
-    basis_unit text NOT NULL DEFAULT 'g',
-    nutrients jsonb NOT NULL DEFAULT '[]'::jsonb,
-    portions jsonb NOT NULL DEFAULT '[]'::jsonb,
-    publication_date text,
-    source_url text NOT NULL DEFAULT 'https://fdc.nal.usda.gov/',
-    source_license text NOT NULL DEFAULT 'CC0 1.0'
-);
-
 CREATE TABLE IF NOT EXISTS recipes (
     id text PRIMARY KEY,
     title text NOT NULL,
@@ -491,12 +477,17 @@ CREATE TABLE IF NOT EXISTS recipes (
     source_license text NOT NULL,
     source_attribution text NOT NULL,
     source_nutrition_per_serving jsonb,
+    calculated_nutrition_per_serving jsonb,
+    assumptions jsonb NOT NULL DEFAULT '{}'::jsonb,
     image_url text,
     image_author text,
     image_license text,
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now()
 );
+
+ALTER TABLE recipes ADD COLUMN IF NOT EXISTS calculated_nutrition_per_serving jsonb;
+ALTER TABLE recipes ADD COLUMN IF NOT EXISTS assumptions jsonb NOT NULL DEFAULT '{}'::jsonb;
 
 CREATE INDEX IF NOT EXISTS recipes_cuisine_idx ON recipes (cuisine);
 CREATE INDEX IF NOT EXISTS recipes_category_idx ON recipes (category);
@@ -508,6 +499,7 @@ CREATE TABLE IF NOT EXISTS ingredients (
     shopping_category text,
     allergen_tags text[] NOT NULL DEFAULT '{}',
     allergen_status text NOT NULL DEFAULT 'unknown' CHECK (allergen_status IN ('known', 'unknown')),
+    nutrition_profile jsonb NOT NULL DEFAULT '{}'::jsonb,
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now()
 );
@@ -523,17 +515,23 @@ CREATE TABLE IF NOT EXISTS recipe_ingredients (
     unit_metric text CHECK (unit_metric IS NULL OR unit_metric IN ('g', 'ml')),
     scaling text,
     note text,
-    fdc_id integer REFERENCES nutrition_foods(fdc_id),
     quantity_status text NOT NULL DEFAULT 'unresolved',
-    fdc_match_status text NOT NULL DEFAULT 'unreviewed',
+    included_in_nutrition boolean NOT NULL DEFAULT true,
     PRIMARY KEY (recipe_id, line_number)
 );
 
 CREATE INDEX IF NOT EXISTS recipe_ingredients_ingredient_idx ON recipe_ingredients (ingredient_id);
 
+ALTER TABLE ingredients ADD COLUMN IF NOT EXISTS nutrition_profile jsonb NOT NULL DEFAULT '{}'::jsonb;
+
+ALTER TABLE recipe_ingredients ADD COLUMN IF NOT EXISTS included_in_nutrition boolean NOT NULL DEFAULT true;
 ALTER TABLE recipe_ingredients ADD COLUMN IF NOT EXISTS allergen_tags text[] NOT NULL DEFAULT '{}';
 ALTER TABLE recipe_ingredients ADD COLUMN IF NOT EXISTS allergen_status text NOT NULL DEFAULT 'unknown' CHECK (allergen_status IN ('known', 'unknown'));
 ALTER TABLE recipe_ingredients ADD COLUMN IF NOT EXISTS shopping_category text;
+
+ALTER TABLE recipe_ingredients DROP COLUMN IF EXISTS fdc_id;
+ALTER TABLE recipe_ingredients DROP COLUMN IF EXISTS fdc_match_status;
+DROP TABLE IF EXISTS nutrition_foods;
 
 CREATE TABLE IF NOT EXISTS recipe_steps (
     recipe_id text NOT NULL REFERENCES recipes(id) ON DELETE CASCADE,
