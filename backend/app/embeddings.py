@@ -314,9 +314,15 @@ def build_query_text(query, soft_preferences=()):
     return f"Request: {query.strip()}"
 
 
+# Embed the live request once so recipe and ingredient retrieval share the same API call
+def embed_query_vector(query, soft_preferences=()):
+    query_vector, _ = embed_texts([build_query_text(query, soft_preferences)])
+    return query_vector[0]
+
+
 # Rank only stable IDs already returned by exact eligibility checks
 
-def rank_eligible_recipes(conn, query, eligible_recipe_ids, soft_preferences=(), limit=3):
+def rank_eligible_recipes(conn, query, eligible_recipe_ids, soft_preferences=(), limit=3, query_vector=None):
     if eligible_recipe_ids is None:
         raise ValueError("Exact recipe eligibility checks must run before semantic ranking")
     eligible_ids = sorted(set(eligible_recipe_ids))
@@ -325,8 +331,8 @@ def rank_eligible_recipes(conn, query, eligible_recipe_ids, soft_preferences=(),
     if limit < 1:
         raise ValueError("The result limit must be positive")
 
-    query_vector, _ = embed_texts([build_query_text(query, soft_preferences)])
-    vector_text = "[" + ",".join(format(value, ".9g") for value in query_vector[0]) + "]"
+    vector = query_vector if query_vector is not None else embed_query_vector(query, soft_preferences)
+    vector_text = "[" + ",".join(format(value, ".9g") for value in vector) + "]"
     return conn.execute(
         "SELECT id, 1 - (embedding <=> %s::vector) AS similarity "
         "FROM recipes WHERE id = ANY(%s) AND embedding IS NOT NULL AND embedding_model = %s "
@@ -337,7 +343,7 @@ def rank_eligible_recipes(conn, query, eligible_recipe_ids, soft_preferences=(),
 
 # Rank only stable ingredient IDs already returned by exact eligibility checks
 
-def rank_eligible_ingredients(conn, query, eligible_ingredient_ids, soft_preferences=(), limit=5):
+def rank_eligible_ingredients(conn, query, eligible_ingredient_ids, soft_preferences=(), limit=5, query_vector=None):
     if eligible_ingredient_ids is None:
         raise ValueError("Exact ingredient eligibility checks must run before semantic ranking")
     eligible_ids = sorted(set(eligible_ingredient_ids))
@@ -346,8 +352,8 @@ def rank_eligible_ingredients(conn, query, eligible_ingredient_ids, soft_prefere
     if limit < 1:
         raise ValueError("The result limit must be positive")
 
-    query_vector, _ = embed_texts([build_query_text(query, soft_preferences)])
-    vector_text = "[" + ",".join(format(value, ".9g") for value in query_vector[0]) + "]"
+    vector = query_vector if query_vector is not None else embed_query_vector(query, soft_preferences)
+    vector_text = "[" + ",".join(format(value, ".9g") for value in vector) + "]"
     return conn.execute(
         "SELECT id, 1 - (embedding <=> %s::vector) AS similarity "
         "FROM ingredients WHERE id = ANY(%s) AND embedding IS NOT NULL AND embedding_model = %s "

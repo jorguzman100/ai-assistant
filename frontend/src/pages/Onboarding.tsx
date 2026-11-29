@@ -10,7 +10,6 @@ const dietaryOptions = ['vegetarian', 'vegan', 'pescatarian', 'keto', 'mediterra
 const allergyOptions = ['milk', 'lactose', 'eggs', 'peanuts', 'tree_nuts', 'wheat', 'soy', 'fish', 'shellfish', 'sesame', 'mustard']
 const mealTimeFields = [['breakfast', 'Breakfast'], ['lunch', 'Lunch'], ['dinner', 'Dinner'], ['snack_1', 'Snack 1'], ['snack_2', 'Snack 2'], ['snack_3', 'Snack 3']]
 const timezoneOptions = typeof Intl.supportedValuesOf === 'function' ? Intl.supportedValuesOf('timeZone') : ['Europe/Tallinn', 'Europe/London', 'America/New_York', 'Asia/Tokyo']
-const recommendedMealTimes: Record<string, string> = { breakfast: '08:00', lunch: '12:30', dinner: '19:00', snack_1: '10:30', snack_2: '15:30', snack_3: '17:00' }
 
 // Keep Nutrition on step 6 while preserving the existing Health Goals step
 const wizardSteps = [
@@ -119,8 +118,11 @@ export default function Onboarding({ onComplete, onSignOut }: OnboardingProps) {
   const [nutritionSuggestionBusy, setNutritionSuggestionBusy] = useState(false)
   const [catalogSearch, setCatalogSearch] = useState({ cuisine: '', ingredient: '' })
   const [catalogOptions, setCatalogOptions] = useState<Record<string, Array<{ value: string; label: string }>>>({ cuisine: [], ingredient: [] })
+  const [catalogPopular, setCatalogPopular] = useState<Record<string, Array<{ value: string; label: string }>>>({ cuisine: [], ingredient: [] })
+  const [catalogPopularStatus, setCatalogPopularStatus] = useState('loading')
   const [catalogErrors, setCatalogErrors] = useState<Record<string, string>>({ cuisine: '', ingredient: '' })
   const [nutritionTargets, setNutritionTargets] = useState<ApiObject | null>(null)
+  const [nutritionTargetsStatus, setNutritionTargetsStatus] = useState('idle')
   const [timezoneSearch, setTimezoneSearch] = useState('')
   const [timezoneSearchOpen, setTimezoneSearchOpen] = useState(false)
 
@@ -162,8 +164,25 @@ export default function Onboarding({ onComplete, onSignOut }: OnboardingProps) {
   }, [catalogSearch.cuisine, catalogSearch.ingredient])
 
   useEffect(() => {
-    if (onboardingStage !== 'wizard') return
+    let cancelled = false
+    Promise.all([
+      api('/api/nutrition-preferences/options?field=cuisine'),
+      api('/api/nutrition-preferences/options?field=ingredient'),
+    ]).then(([cuisines, ingredients]) => {
+      if (cancelled) return
+      setCatalogPopular({ cuisine: cuisines.options || [], ingredient: ingredients.options || [] })
+      setCatalogPopularStatus('ready')
+    }).catch(() => {
+      if (!cancelled) setCatalogPopularStatus('error')
+    })
+    return () => { cancelled = true }
+  }, [])
+
+  useEffect(() => {
+    if (onboardingStage !== 'wizard' || wizardSteps[currentStep]?.key !== 'nutrition' || nutritionTab === 'preferences') return
     setNutritionTargets(null)
+    setNutritionTargetsStatus('loading')
+    let cancelled = false
     const weightGoal = wizardData.goals?.weight_loss ? weightToKg(wizardData.goals.weight_loss_value ?? null, wizardData.unit_preference) : null
     const request = {
       age: wizardData.age || null,
@@ -175,11 +194,19 @@ export default function Onboarding({ onComplete, onSignOut }: OnboardingProps) {
     }
     const timer = window.setTimeout(() => {
       api('/api/nutrition-targets/recommendations', { method: 'POST', body: JSON.stringify(request) })
-        .then(setNutritionTargets)
-        .catch(() => setNutritionTargets(null))
+        .then((result) => {
+          if (cancelled) return
+          setNutritionTargets(result)
+          setNutritionTargetsStatus(result.ready ? 'ready' : 'incomplete')
+        })
+        .catch(() => {
+          if (cancelled) return
+          setNutritionTargets(null)
+          setNutritionTargetsStatus('error')
+        })
     }, 180)
-    return () => window.clearTimeout(timer)
-  }, [onboardingStage, wizardData.age, wizardData.gender, wizardData.height_cm, wizardData.weight_kg, wizardData.activity_level, wizardData.unit_preference, wizardData.goals?.weight_loss, wizardData.goals?.weight_loss_value])
+    return () => { cancelled = true; window.clearTimeout(timer) }
+  }, [onboardingStage, currentStep, nutritionTab, wizardData.age, wizardData.gender, wizardData.height_cm, wizardData.weight_kg, wizardData.activity_level, wizardData.unit_preference, wizardData.goals?.weight_loss, wizardData.goals?.weight_loss_value])
 
   // Save required and optional consent choices before showing the wizard
   async function continueFromConsent() {
@@ -326,20 +353,25 @@ export default function Onboarding({ onComplete, onSignOut }: OnboardingProps) {
         const catalogType = field === 'cuisine_preferences' ? 'cuisine' : 'ingredient'
         const query = catalogSearch[catalogType]
         const selected = (wizardData[field] as string[] | undefined) || []
+        const popular = catalogPopular[catalogType] || []
         const options = catalogOptions[catalogType] || []
         const matches = options.filter((option) => !selected.includes(option.value))
+        const displayedValues = [...new Set([...popular.map((option) => option.value), ...selected])]
 
         return (
           <div className="wizard-field catalog-field">
             <label htmlFor={'onboard-catalog-' + field}>{label}</label>
             <div className="chip-grid" data-topic="nutrition">
-              {selected.map((value) => (
-                <label className="chip" key={value}>
-                  <input type="checkbox" checked onChange={() => toggleWizardChip(field, value)} />
-                  <span>{optionLabel(value)}</span>
+              {displayedValues.map((value) => {
+                const option = popular.find((item) => item.value === value)
+                return <label className="chip" key={value}>
+                  <input type="checkbox" checked={selected.includes(value)} onChange={() => toggleWizardChip(field, value)} />
+                  <span>{option?.label || optionLabel(value)}</span>
                 </label>
-              ))}
+              })}
             </div>
+            {catalogPopularStatus === 'loading' && <p className="card-sub" role="status">Loading catalog choices…</p>}
+            {catalogPopularStatus === 'error' && <p className="card-sub" role="status">Catalog choices could not be loaded. Search the catalog below.</p>}
             <div className="catalog-search-wrap">
               <input
                 id={'onboard-catalog-' + field}
@@ -438,6 +470,9 @@ export default function Onboarding({ onComplete, onSignOut }: OnboardingProps) {
         <section className="nutrition-tab-panel" id="nutrition-panel-targets" data-tab-panel="targets">
           <h3 className="nutrition-panel-title">Daily nutrition targets</h3>
           <p className="card-sub">Leave a field blank to use the profile-based estimate. Suggested macros use a 30/40/30 calorie split.</p>
+          {nutritionTargetsStatus === 'loading' && <p className="card-sub" role="status">Calculating recommended values from your profile…</p>}
+          {nutritionTargetsStatus === 'incomplete' && <p className="card-sub" role="status">Add age, gender, height, and weight to see recommended values.</p>}
+          {nutritionTargetsStatus === 'error' && <p className="card-sub" role="alert">Recommended values could not be loaded. Switch tabs and return to retry.</p>}
           <div className="nutrition-target-group"><h4 className="nutrition-group-title">Calories and macronutrients</h4><div className="nutrition-target-grid">
             <WizardNumber label="Calories (kcal)" value={wizardData.calorie_target} min={0} placeholder={nutritionTargets?.calorie_target == null ? undefined : String(nutritionTargets.calorie_target)} onChange={(value) => updateWizard('calorie_target', value)} required={false} />
             <WizardNumber label="Protein (g)" value={wizardData.macronutrient_targets.protein} min={0} placeholder={nutritionTargets?.macronutrient_targets?.protein == null ? undefined : String(nutritionTargets.macronutrient_targets.protein)} onChange={(value) => updateMacroTarget('protein', value)} required={false} />
@@ -456,7 +491,7 @@ export default function Onboarding({ onComplete, onSignOut }: OnboardingProps) {
             </div></div>
           </div></div>
           <div className="nutrition-panel-section"><h4 className="nutrition-panel-subtitle">Preferred meal times</h4><div className="nutrition-target-grid">
-            {mealTimeFields.map(([key, label]) => <div className="wizard-field" key={key}><label htmlFor={'onboard-time-' + key}>{label}</label><input id={'onboard-time-' + key} type="text" inputMode="numeric" maxLength={5} pattern="(?:[01]\\d|2[0-3]):[0-5]\\d" placeholder={recommendedMealTimes[key]} value={String(wizardData.preferred_meal_times[key] || '').slice(0, 5)} onChange={(event) => updateWizard('preferred_meal_times', { ...wizardData.preferred_meal_times, [key]: event.target.value || null })} /></div>)}
+            {mealTimeFields.map(([key, label]) => <div className="wizard-field" key={key}><label htmlFor={'onboard-time-' + key}>{label}</label><input id={'onboard-time-' + key} type="text" inputMode="numeric" maxLength={5} pattern="(?:[01]\\d|2[0-3]):[0-5]\\d" placeholder={nutritionTargets?.preferred_meal_times?.[key] || ''} value={String(wizardData.preferred_meal_times[key] || '').slice(0, 5)} onChange={(event) => updateWizard('preferred_meal_times', { ...wizardData.preferred_meal_times, [key]: event.target.value || null })} /></div>)}
           </div></div>
         </section>
       </div>

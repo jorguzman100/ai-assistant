@@ -42,73 +42,82 @@ def ingredient_grams(quantity, unit, nutrition_profile):
     return None
 
 
-# Calculate calories, macros, and eight micronutrients from ingredient profiles
-def calculate_recipe_nutrition(conn, recipe_id, servings=None):
-    recipe = conn.execute(
-        'SELECT servings FROM recipes WHERE id = %s',
-        (recipe_id,),
-    ).fetchone()
-    if recipe is None:
-        raise ValueError('Recipe was not found')
-
-    base_servings = Decimal(str(recipe['servings']))
+# Calculate nutrition for catalog or generated recipe lines using database profiles
+def calculate_ingredient_nutrition(conn, ingredient_lines, base_servings, servings=None):
+    base_servings = Decimal(str(base_servings))
     requested_servings = base_servings if servings is None else Decimal(str(servings))
-    if requested_servings <= 0:
+    if base_servings <= 0 or requested_servings <= 0:
         raise ValueError('Servings must be greater than zero')
-
-    rows = conn.execute(
-        'SELECT ri.line_number, ri.ingredient_id, ri.name, ri.quantity_metric, ri.unit_metric, ri.quantity_status, '
-        'ri.note, ri.included_in_nutrition, i.nutrition_profile '
-        'FROM recipe_ingredients ri JOIN ingredients i ON i.id = ri.ingredient_id '
-        'WHERE ri.recipe_id = %s ORDER BY ri.line_number',
-        (recipe_id,),
-    ).fetchall()
-    included_rows = [row for row in rows if row['included_in_nutrition']]
-    if not included_rows:
+    if not ingredient_lines:
         raise NutritionDataIncomplete('Recipe has no ingredients included in nutrition')
+
+    ingredient_ids = list(dict.fromkeys(line['ingredient_id'] for line in ingredient_lines))
+    rows = conn.execute(
+        'SELECT id, name, nutrition_profile FROM ingredients WHERE id = ANY(%s)',
+        (ingredient_ids,),
+    ).fetchall()
+    profiles = {row['id']: row for row in rows}
+    if len(profiles) != len(ingredient_ids):
+        raise NutritionDataIncomplete('An ingredient is missing from the catalog')
 
     base_totals = {name: Decimal('0') for name in NUTRIENTS}
     estimated_ingredients = {name: set() for name in NUTRIENTS}
     assumed_quantity_lines = []
-    for row in included_rows:
-        profile = row['nutrition_profile'] or {}
-        grams = ingredient_grams(row['quantity_metric'], row['unit_metric'], profile)
+    scale_factor = requested_servings / base_servings
+    scaled_ingredients = []
+    for line_number, line in enumerate(ingredient_lines, start=1):
+        ingredient_id = line['ingredient_id']
+        ingredient = profiles[ingredient_id]
+        name = ingredient['name']
+        if line.get('quantity_metric') is None or line.get('unit_metric') not in {'g', 'ml'}:
+            raise NutritionDataIncomplete(f'Quantity is unresolved for {name}')
+        quantity = Decimal(str(line['quantity_metric']))
+        unit = line['unit_metric']
+        profile = ingredient['nutrition_profile'] or {}
+        grams = ingredient_grams(quantity, unit, profile)
         if grams is None:
-            raise NutritionDataIncomplete(f"Quantity is unresolved for {row['name']}")
-        if row['quantity_status'] == 'assumed' or (row['unit_metric'] == 'ml' and profile.get('density_source') != 'USDA FoodData Central'):
+            raise NutritionDataIncomplete(f'Quantity is unresolved for {name}')
+        quantity_status = line.get('quantity_status', 'assumed')
+        if quantity_status == 'assumed' or (unit == 'ml' and profile.get('density_source') != 'USDA FoodData Central'):
             assumed_quantity_lines.append({
-                'line_number': row['line_number'],
-                'ingredient_id': row['ingredient_id'],
-                'name': row['name'],
-                'quantity': float(row['quantity_metric']),
-                'unit': row['unit_metric'],
-                'assumption': 'recommended quantity' if row['quantity_status'] == 'assumed' else f"estimated density: {profile.get('density_g_per_ml')} g/ml",
-                'note': row['note'],
+                'line_number': line.get('line_number', line_number),
+                'ingredient_id': ingredient_id,
+                'name': name,
+                'quantity': float(quantity),
+                'unit': unit,
+                'assumption': 'recommended quantity' if quantity_status == 'assumed' else f"estimated density: {profile.get('density_g_per_ml')} g/ml",
+                'note': line.get('note'),
             })
         nutrient_values = profile.get('nutrition_per_100g') or {}
-        for name in NUTRIENTS:
-            value = nutrient_values.get(name)
+        for nutrient_name in NUTRIENTS:
+            value = nutrient_values.get(nutrient_name)
             if not value or value.get('amount') is None:
-                raise NutritionDataIncomplete(f"{name} is missing for {row['name']}")
+                raise NutritionDataIncomplete(f'{nutrient_name} is missing for {name}')
             amount = Decimal(str(value['amount']))
-            base_totals[name] += amount * grams / Decimal('100')
+            base_totals[nutrient_name] += amount * grams / Decimal('100')
             if value.get('source') != 'USDA FoodData Central':
-                estimated_ingredients[name].add(row['ingredient_id'])
+                estimated_ingredients[nutrient_name].add(ingredient_id)
+        scaled_ingredients.append({
+            'ingredient_id': ingredient_id,
+            'name': name,
+            'quantity_metric': float(quantity * scale_factor),
+            'unit_metric': unit,
+            'quantity_status': quantity_status,
+            'note': line.get('note'),
+        })
 
-    factor = requested_servings / base_servings
-    totals = {name: float(value * factor) for name, value in base_totals.items()}
+    totals = {name: float(value * scale_factor) for name, value in base_totals.items()}
     per_serving = {name: float(value / base_servings) for name, value in base_totals.items()}
     micronutrients_per_serving = {
         name: {
             'amount': per_serving[name],
             'unit': unit,
             'estimated_ingredients': len(estimated_ingredients[name]),
-            'total_ingredients': len(included_rows),
+            'total_ingredients': len(ingredient_lines),
         }
         for name, unit in MICRONUTRIENTS.items()
     }
     return {
-        'recipe_id': recipe_id,
         'servings': float(requested_servings),
         'complete': True,
         'nutrition_method': 'python_from_ingredient_profiles',
@@ -121,8 +130,26 @@ def calculate_recipe_nutrition(conn, recipe_id, servings=None):
             for name, values in estimated_ingredients.items()
         },
         'assumed_quantity_lines': assumed_quantity_lines,
-        'excluded_ingredient_lines': len(rows) - len(included_rows),
+        'excluded_ingredient_lines': 0,
+        'scaled_ingredients': scaled_ingredients,
     }
+
+
+# Calculate a stored catalog recipe from its normalized ingredient lines
+def calculate_recipe_nutrition(conn, recipe_id, servings=None):
+    recipe = conn.execute('SELECT servings FROM recipes WHERE id = %s', (recipe_id,)).fetchone()
+    if recipe is None:
+        raise ValueError('Recipe was not found')
+    rows = conn.execute(
+        'SELECT line_number, ingredient_id, quantity_metric, unit_metric, quantity_status, note, included_in_nutrition '
+        'FROM recipe_ingredients WHERE recipe_id = %s ORDER BY line_number',
+        (recipe_id,),
+    ).fetchall()
+    included_rows = [dict(row) for row in rows if row['included_in_nutrition']]
+    nutrition = calculate_ingredient_nutrition(conn, included_rows, recipe['servings'], servings)
+    nutrition['recipe_id'] = recipe_id
+    nutrition['excluded_ingredient_lines'] = len(rows) - len(included_rows)
+    return nutrition
 
 
 # Save the current calculated values after seeding or an ingredient edit
@@ -135,26 +162,6 @@ def save_recipe_nutrition(conn, recipe_id):
     return nutrition
 
 
-# Scale totals for the selected servings while keeping per-serving values
+# Recalculate totals and ingredient amounts for the selected serving count
 def scale_recipe_nutrition(conn, recipe_id, servings):
-    recipe = conn.execute(
-        'SELECT servings, calculated_nutrition_per_serving FROM recipes WHERE id = %s',
-        (recipe_id,),
-    ).fetchone()
-    if recipe is None:
-        raise ValueError('Recipe was not found')
-    if recipe['calculated_nutrition_per_serving'] is None:
-        raise NutritionDataIncomplete('Recipe nutrition has not been calculated')
-
-    requested_servings = Decimal(str(servings))
-    if requested_servings <= 0:
-        raise ValueError('Servings must be greater than zero')
-
-    nutrition = dict(recipe['calculated_nutrition_per_serving'])
-    factor = requested_servings / Decimal(str(recipe['servings']))
-    nutrition['servings'] = float(requested_servings)
-    nutrition['totals'] = {
-        key: float(Decimal(str(value)) * factor)
-        for key, value in nutrition['totals'].items()
-    }
-    return nutrition
+    return calculate_recipe_nutrition(conn, recipe_id, servings)

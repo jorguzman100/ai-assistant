@@ -555,6 +555,17 @@ CREATE TABLE IF NOT EXISTS recipe_steps (
     ingredient_ids text[] NOT NULL DEFAULT '{}',
     PRIMARY KEY (recipe_id, step_number)
 );
+
+CREATE TABLE IF NOT EXISTS user_generated_recipes (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    recipe_data jsonb NOT NULL,
+    nutrition_data jsonb NOT NULL,
+    source_recipe_ids text[] NOT NULL DEFAULT '{}',
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS user_generated_recipes_user_created_idx ON user_generated_recipes (user_id, created_at DESC);
     """
 
 

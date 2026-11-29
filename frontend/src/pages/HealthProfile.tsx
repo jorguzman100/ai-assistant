@@ -22,7 +22,6 @@ const habitSpecs = [
 const optionLabels: Record<string, string> = { '15_30': '15–30 min', '30_60': '30–60 min', '60_plus': '60+ min' }
 const timezoneOptions = typeof Intl.supportedValuesOf === 'function' ? Intl.supportedValuesOf('timeZone') : ['Europe/Tallinn', 'Europe/London', 'America/New_York', 'Asia/Tokyo']
 const mealTimeFields = [['breakfast', 'Breakfast'], ['lunch', 'Lunch'], ['dinner', 'Dinner'], ['snack_1', 'Snack 1'], ['snack_2', 'Snack 2'], ['snack_3', 'Snack 3']]
-const recommendedMealTimes: Record<string, string> = { breakfast: '08:00', lunch: '12:30', dinner: '19:00', snack_1: '10:30', snack_2: '15:30', snack_3: '17:00' }
 
 // Read database arrays safely when older rows contain their string representation
 function safeList(value: unknown): string[] {
@@ -104,6 +103,8 @@ function HealthProfile({ onDataChanged, onNavigate, profileSection }: HealthProf
   const [customChip, setCustomChip] = useState<Record<string, string>>({})
   const [catalogSearch, setCatalogSearch] = useState({ cuisine: '', ingredient: '' })
   const [catalogOptions, setCatalogOptions] = useState<Record<string, Array<{ value: string; label: string }>>>({ cuisine: [], ingredient: [] })
+  const [catalogPopular, setCatalogPopular] = useState<Record<string, Array<{ value: string; label: string }>>>({ cuisine: [], ingredient: [] })
+  const [catalogPopularStatus, setCatalogPopularStatus] = useState('loading')
   const [catalogErrors, setCatalogErrors] = useState<Record<string, string>>({ cuisine: '', ingredient: '' })
   const [nutritionTargets, setNutritionTargets] = useState<ApiObject | null>(null)
   const [timezoneSearch, setTimezoneSearch] = useState('')
@@ -184,6 +185,20 @@ function HealthProfile({ onDataChanged, onNavigate, profileSection }: HealthProf
     }).filter((timer): timer is number => timer !== null)
     return () => { cancelled = true; timers.forEach(window.clearTimeout) }
   }, [catalogSearch.cuisine, catalogSearch.ingredient])
+  useEffect(() => {
+    let cancelled = false
+    Promise.all([
+      api('/api/nutrition-preferences/options?field=cuisine'),
+      api('/api/nutrition-preferences/options?field=ingredient'),
+    ]).then(([cuisines, ingredients]) => {
+      if (cancelled) return
+      setCatalogPopular({ cuisine: cuisines.options || [], ingredient: ingredients.options || [] })
+      setCatalogPopularStatus('ready')
+    }).catch(() => {
+      if (!cancelled) setCatalogPopularStatus('error')
+    })
+    return () => { cancelled = true }
+  }, [])
   useEffect(() => {
     if (!form) return
     setNutritionTargets(null)
@@ -320,20 +335,25 @@ function HealthProfile({ onDataChanged, onNavigate, profileSection }: HealthProf
   const catalogChipField = (fieldName: string, label: string, catalogType: 'cuisine' | 'ingredient') => {
     const selected = safeList(form[fieldName])
     const query = catalogSearch[catalogType]
+    const popular = catalogPopular[catalogType] || []
     const options = catalogOptions[catalogType] || []
     const matches = options.filter((option) => !selected.includes(option.value))
+    const displayedValues = [...new Set([...popular.map((option) => option.value), ...selected])]
 
     return (
       <div className="pf-field span-2 catalog-field">
         <label htmlFor={'profile-catalog-' + fieldName}>{label}</label>
         <div className="chip-grid" data-topic="nutrition">
-          {selected.map((value) => (
-            <label className="chip" key={value}>
-              <input type="checkbox" checked onChange={() => toggleChip(fieldName, value)} />
-              <span>{value.replace(/_/g, ' ')}</span>
+          {displayedValues.map((value) => {
+            const option = popular.find((item) => item.value === value)
+            return <label className="chip" key={value}>
+              <input type="checkbox" checked={selected.includes(value)} onChange={() => toggleChip(fieldName, value)} />
+              <span>{option?.label || value.replace(/_/g, ' ')}</span>
             </label>
-          ))}
+          })}
         </div>
+        {catalogPopularStatus === 'loading' && <p className="card-sub" role="status">Loading catalog choices…</p>}
+        {catalogPopularStatus === 'error' && <p className="card-sub" role="status">Catalog choices could not be loaded. Search the catalog below.</p>}
         <div className="catalog-search-wrap">
           <input
             id={'profile-catalog-' + fieldName}
@@ -398,7 +418,7 @@ function HealthProfile({ onDataChanged, onNavigate, profileSection }: HealthProf
           </div></div>
         </div></div>
         <div className="nutrition-panel-section"><h4 className="nutrition-panel-subtitle">Preferred meal times</h4><div className="profile-form-grid">
-          {mealTimeFields.map(([key, label]) => <div className="pf-field" key={key}><label htmlFor={'profile-time-' + key}>{label}</label><input id={'profile-time-' + key} type="text" inputMode="numeric" maxLength={5} pattern="(?:[01]\\d|2[0-3]):[0-5]\\d" placeholder={recommendedMealTimes[key]} value={String(form.preferred_meal_times[key] || '').slice(0, 5)} onChange={(event) => change('preferred_meal_times', { ...form.preferred_meal_times, [key]: event.target.value || null })} /></div>)}
+          {mealTimeFields.map(([key, label]) => <div className="pf-field" key={key}><label htmlFor={'profile-time-' + key}>{label}</label><input id={'profile-time-' + key} type="text" inputMode="numeric" maxLength={5} pattern="(?:[01]\\d|2[0-3]):[0-5]\\d" placeholder={nutritionTargets?.preferred_meal_times?.[key] || ''} value={String(form.preferred_meal_times[key] || '').slice(0, 5)} onChange={(event) => change('preferred_meal_times', { ...form.preferred_meal_times, [key]: event.target.value || null })} /></div>)}
         </div></div>
       </div>
       <div className="profile-section" data-topic="lifestyle">{sectionHead('Health limitations', '')}<div className="profile-form-grid"><div className="pf-field span-2">{chips('health_limitations')}</div></div></div>

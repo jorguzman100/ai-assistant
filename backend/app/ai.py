@@ -44,10 +44,10 @@ Return a JSON object that matches the response schema exactly, with these keys:
 - progress_eval: a warm, natural 2-3 sentence evaluation of goal progress and broader wellness trends. Compare with history only when the payload contains it.
 - recommendations: return one object for each of these goal category keys: weight_loss, muscle_gain, endurance, activity_level, and habits. Each category object must contain exactly title, body, priority, observation, and impact. Use only high, medium, or low for priority. Address priority_goal first and mention the supplied current value and target when available. Tie each observation to supplied profile, goal, or history data, and explain a practical health impact. Keep advice specific, sustainable, and encouraging.
 
-Treat each target_met flag as authoritative. If a target is met, never recommend increasing that number, adding volume, or doing more solely to chase the target. Celebrate it and focus on maintaining a sustainable routine, recovery, variety, or another health benefit supported by the payload. Consider progress trends, exercise preferences, preferred environment and time, dietary preferences, restrictions, and health limitations whenever provided. Never recommend an activity or food that conflicts with a restriction or limitation. Do not invent symptoms, benefits, measurements, or missing history. Do not give diagnoses, treatment instructions, or arbitrary sets, reps, or extra targets. Avoid generic filler such as 'Insufficient data'; name the specific missing record only when that information is truly absent. Never include links, URLs, or reference names.
+Treat each target_met flag as authoritative. If a target is met, never recommend increasing that number, adding volume, or doing more solely to chase the target. Celebrate it and focus on maintaining a sustainable routine, recovery, variety, or another health benefit supported by the payload. Consider progress trends, exercise preferences, preferred environment and time, dietary preferences, cuisine preferences, disliked ingredients, restrictions, and health limitations whenever provided. Never recommend an activity or food that conflicts with a restriction or limitation, and avoid disliked ingredients. Do not invent symptoms, benefits, measurements, or missing history. Do not give diagnoses, treatment instructions, or arbitrary sets, reps, or extra targets. Avoid generic filler such as 'Insufficient data'; name the specific missing record only when that information is truly absent. Never include links, URLs, or reference names.
 
 Speak directly to the user in a supportive, human way. Avoid robotic or meta-analysis phrases such as 'the data indicates' or 'based on the provided metrics'. Do not do math or infer missing values. Do not include any text outside the JSON."""
-PROMPT_VERSION = "slice8-v2"
+PROMPT_VERSION = "slice10-v1"
 
 # Give providers one shared schema so JSON fields and goal categories stay consistent
 AI_RECOMMENDATION_SCHEMA = {
@@ -97,6 +97,84 @@ NUTRITION_PREFERENCE_SCHEMA = {
     },
     "required": ["dietary_preferences", "cuisine_preferences", "meals_per_day", "snacks_per_day", "preferred_meal_times"],
     "additionalProperties": False,
+}
+RECIPE_PROMPT = """Follow the requested recipe task and ground the result in the retrieved catalog recipes. Use only ingredient IDs in the supplied eligible ingredient list. Quantities must be positive and use grams for solids or milliliters for liquids. For a substitution, replace only the requested ingredient and preserve the other ingredient IDs and quantities. Before returning the recipe, call calculate_recipe_nutrition with the complete ingredient list and serving count. Use the returned database calculation without changing ingredient IDs, amounts, servings, or nutrition. Never include an ingredient outside the eligible list or conflict with the supplied restrictions. Return the final recipe object only."""
+RECIPE_RESPONSE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "title": {"type": "string", "minLength": 1, "maxLength": 160},
+        "summary": {"type": "string", "minLength": 1, "maxLength": 1000},
+        "cuisine": {"type": "string", "minLength": 1, "maxLength": 80},
+        "meal": {"type": "string", "enum": ["breakfast", "lunch", "dinner", "snack"]},
+        "servings": {"type": "number", "exclusiveMinimum": 0, "maximum": 20},
+        "ingredients": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 30,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "name": {"type": "string", "minLength": 1, "maxLength": 160},
+                    "quantity": {"type": "number", "exclusiveMinimum": 0},
+                    "unit": {"type": "string", "enum": ["g", "ml"]},
+                },
+                "required": ["id", "name", "quantity", "unit"],
+                "additionalProperties": False,
+            },
+        },
+        "time": {"type": "integer", "minimum": 1, "maximum": 600},
+        "difficulty_level": {"type": "string", "enum": ["easy", "medium", "hard"]},
+        "dietary_tags": {"type": "array", "items": {"type": "string"}, "maxItems": 15},
+        "preparation": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 20,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "step": {"type": "integer", "minimum": 1},
+                    "description": {"type": "string", "minLength": 1, "maxLength": 1000},
+                    "ingredients": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["step", "description", "ingredients"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["title", "summary", "cuisine", "meal", "servings", "ingredients", "time", "difficulty_level", "dietary_tags", "preparation"],
+    "additionalProperties": False,
+}
+RECIPE_NUTRITION_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "calculate_recipe_nutrition",
+        "description": "Calculate recipe nutrition from eligible catalog ingredient IDs and standardized quantities",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "servings": {"type": "number", "exclusiveMinimum": 0, "maximum": 20},
+                "ingredients": {
+                    "type": "array",
+                    "minItems": 2,
+                    "maxItems": 30,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string"},
+                            "name": {"type": "string"},
+                            "quantity": {"type": "number", "exclusiveMinimum": 0},
+                            "unit": {"type": "string", "enum": ["g", "ml"]},
+                        },
+                        "required": ["id", "name", "quantity", "unit"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            "required": ["servings", "ingredients"],
+            "additionalProperties": False,
+        },
+    },
 }
 
 
@@ -284,7 +362,10 @@ def build_ai_payload(user_id):
     activity_sessions = len(dashboard.get("activity_logs", []))
     habit_averages = dashboard.get("habit_averages") or {}
     habit_targets = dashboard.get("habit_targets") or {}
+    extra = profile.get("extra") if isinstance(profile.get("extra"), dict) else {}
     preferences = profile.get("dietary_preferences") or []
+    cuisine_preferences = (extra.get("cuisine_preferences") or []) if selected("dietary_preferences") else []
+    disliked_ingredients = (extra.get("disliked_ingredients") or []) if selected("dietary_preferences") else []
     restrictions = []
     if selected("dietary_restrictions"):
         restrictions.extend(profile.get("dietary_restrictions") or [])
@@ -459,6 +540,8 @@ def build_ai_payload(user_id):
                 "activity_level": None,
             },
             "preferences": preferences if selected("dietary_preferences") else [],
+            "cuisine_preferences": cuisine_preferences,
+            "disliked_ingredients": disliked_ingredients,
             "restrictions": list(dict.fromkeys(restrictions)),
             "health_profile": health_profile,
             "goal_progress": goal_progress if selected("goals") else {
@@ -880,11 +963,19 @@ def safe_provider_failure(error):
         "Provider rejected the configured model.",
         "Provider request timed out.",
         "Provider connection failed.",
+        "The provider did not return one valid nutrition function call.",
+        "The provider requested an unsupported recipe function.",
+        "The provider returned invalid nutrition function arguments.",
+        "The provider returned incomplete nutrition function arguments.",
+        "The provider returned an invalid nutrition function result ID.",
+        "The nutrition function could not validate the generated ingredients.",
+        "The provider returned no recipe JSON text.",
+        "The provider returned an invalid recipe object.",
     }
     message = str(error)
     if message in safe_messages:
         return message
-    if isinstance(error, json.JSONDecodeError):
+    if isinstance(error, (json.JSONDecodeError, InvalidAIJSONError)):
         return "The provider response was not valid JSON."
     return f"The provider returned an unexpected response ({error.__class__.__name__})."
 
@@ -946,6 +1037,219 @@ def generate_ai_response(payload, restrictions=None, system_prompt=SYSTEM_PROMPT
     if not any(provider[1] for provider in providers):
         message = "No AI provider is configured."
     elif errors:
+        message = f"AI providers are temporarily unavailable ({', '.join(errors)})."
+    return None, None, message
+
+
+# Stop this provider attempt when its nutrition tool call cannot be trusted
+class RecipeToolCallError(ValueError):
+    pass
+
+
+# Make one function call, calculate from database ingredient profiles, then request the recipe result
+def request_recipe_provider(name, api_key, url, model, payload, calculate_nutrition):
+    if name == "Gemini":
+        function_tool = {"type": "function", **RECIPE_NUTRITION_TOOL["function"]}
+        prompt_text = f"{RECIPE_PROMPT}\n\nRecipe request and eligible catalog records (JSON):\n{json.dumps(payload, ensure_ascii=False)}"
+        user_input = {"type": "user_input", "content": [{"type": "text", "text": prompt_text}]}
+        request_body = {
+            "model": model,
+            "store": False,
+            "input": [user_input],
+            "tools": [function_tool],
+            "generation_config": {
+                "tool_choice": {
+                    "allowed_tools": {
+                        "mode": "any",
+                        "tools": ["calculate_recipe_nutrition"],
+                    }
+                }
+            },
+        }
+        headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
+        tool_response = httpx.post(url, headers=headers, json=request_body, timeout=30)
+        tool_response.raise_for_status()
+        tool_data = tool_response.json()
+        tool_interaction = tool_data.get("interaction") or tool_data
+        tool_steps = tool_interaction.get("steps") or []
+        tool_calls = [step for step in tool_steps if isinstance(step, dict) and step.get("type") == "function_call"]
+        if len(tool_calls) != 1:
+            raise RecipeToolCallError("The provider did not return one valid nutrition function call.")
+        tool_call = tool_calls[0]
+        if tool_call.get("name") != "calculate_recipe_nutrition":
+            raise RecipeToolCallError("The provider requested an unsupported recipe function.")
+        raw_arguments = tool_call.get("arguments")
+        try:
+            arguments = json.loads(raw_arguments) if isinstance(raw_arguments, str) else raw_arguments
+        except json.JSONDecodeError as error:
+            raise RecipeToolCallError("The provider returned invalid nutrition function arguments.") from error
+        if not isinstance(arguments, dict) or set(arguments) != {"ingredients", "servings"}:
+            raise RecipeToolCallError("The provider returned incomplete nutrition function arguments.")
+        try:
+            nutrition = calculate_nutrition(arguments)
+        except (KeyError, TypeError, ValueError) as error:
+            raise RecipeToolCallError("The nutrition function could not validate the generated ingredients.") from error
+        if not isinstance(tool_call.get("id"), str) or not tool_interaction.get("id"):
+            raise RecipeToolCallError("The provider returned an invalid nutrition function result ID.")
+
+        function_result = {
+            "type": "function_result",
+            "name": "calculate_recipe_nutrition",
+            "call_id": tool_call["id"],
+            "result": [{"type": "text", "text": json.dumps(nutrition, ensure_ascii=False)}],
+        }
+        final_body = {
+            "model": model,
+            "store": False,
+            "input": [user_input, *tool_steps, function_result],
+            "tools": [function_tool],
+            "response_format": {
+                "type": "text",
+                "mime_type": "application/json",
+                "schema": RECIPE_RESPONSE_SCHEMA,
+            },
+        }
+        final_response = httpx.post(url, headers=headers, json=final_body, timeout=30)
+        final_response.raise_for_status()
+        final_data = final_response.json()
+        final_interaction = final_data.get("interaction") or final_data
+        content = final_interaction.get("output_text")
+        if not isinstance(content, str):
+            for step in reversed(final_interaction.get("steps") or []):
+                if isinstance(step, dict) and step.get("type") == "model_output":
+                    content = "".join(
+                        part.get("text", "")
+                        for part in step.get("content", [])
+                        if isinstance(part, dict) and isinstance(part.get("text"), str)
+                    )
+                    break
+        if not isinstance(content, str):
+            raise RecipeToolCallError("The provider returned no recipe JSON text.")
+        recipe = parse_ai_response(content)
+        if not isinstance(recipe, dict):
+            raise RecipeToolCallError("The provider returned an invalid recipe object.")
+        tool_usage = tool_interaction.get("usage") or {}
+        final_usage = final_interaction.get("usage") or {}
+        tokens_used = (tool_usage.get("total_tokens") or 0) + (final_usage.get("total_tokens") or 0)
+        return recipe, final_interaction.get("model") or model, tokens_used
+
+    messages = [
+        {"role": "system", "content": RECIPE_PROMPT},
+        {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+    ]
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    request_body = {
+        "model": model,
+        "messages": messages,
+        "tools": [RECIPE_NUTRITION_TOOL],
+        "tool_choice": {"type": "function", "function": {"name": "calculate_recipe_nutrition"}},
+        "temperature": 0.3,
+    }
+    if name == "OpenRouter":
+        request_body["provider"] = {"require_parameters": True}
+
+    tool_response = httpx.post(url, headers=headers, json=request_body, timeout=30)
+    tool_response.raise_for_status()
+    tool_data = tool_response.json()
+    tool_message = tool_data["choices"][0]["message"]
+    tool_calls = tool_message.get("tool_calls") or []
+    if len(tool_calls) != 1:
+        raise RecipeToolCallError("The provider did not return one valid nutrition function call.")
+    tool_call = tool_calls[0]
+    function = tool_call.get("function") or {}
+    if function.get("name") != "calculate_recipe_nutrition":
+        raise RecipeToolCallError("The provider requested an unsupported recipe function.")
+    try:
+        arguments = json.loads(function.get("arguments", ""))
+    except (TypeError, json.JSONDecodeError) as error:
+        raise RecipeToolCallError("The provider returned invalid nutrition function arguments.") from error
+    if not isinstance(arguments, dict) or set(arguments) != {"ingredients", "servings"}:
+        raise RecipeToolCallError("The provider returned incomplete nutrition function arguments.")
+    try:
+        nutrition = calculate_nutrition(arguments)
+    except (KeyError, TypeError, ValueError) as error:
+        raise RecipeToolCallError("The nutrition function could not validate the generated ingredients.") from error
+
+    messages.extend([
+        tool_message,
+        {"role": "tool", "tool_call_id": tool_call["id"], "content": json.dumps(nutrition, ensure_ascii=False)},
+    ])
+    final_body = {
+        "model": model,
+        "messages": messages,
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "wellnessai_recipe",
+                "strict": True,
+                "schema": RECIPE_RESPONSE_SCHEMA,
+            },
+        },
+        "temperature": 0.2,
+    }
+    if name == "OpenRouter":
+        final_body["provider"] = {"require_parameters": True}
+    final_response = httpx.post(url, headers=headers, json=final_body, timeout=30)
+    final_response.raise_for_status()
+    final_data = final_response.json()
+    content = final_data["choices"][0]["message"].get("content")
+    if not isinstance(content, str):
+        raise RecipeToolCallError("The provider returned no recipe JSON text.")
+    recipe = parse_ai_response(content)
+    if not isinstance(recipe, dict):
+        raise RecipeToolCallError("The provider returned an invalid recipe object.")
+    usage = tool_data.get("usage") or {}
+    final_usage = final_data.get("usage") or {}
+    first_tokens = usage.get("total_tokens") or 0
+    second_tokens = final_usage.get("total_tokens") or 0
+    actual_model = final_data.get("model") or model
+    return recipe, actual_model, first_tokens + second_tokens
+
+
+# Keep recipe function calling on the existing OpenAI-compatible provider chain
+def generate_recipe_with_nutrition_tool(payload, calculate_nutrition):
+    providers = [
+        ("Groq", GROQ_API_KEY, "https://api.groq.com/openai/v1/chat/completions", GROQ_MODEL),
+        ("OpenRouter", OPENROUTER_API_KEY, "https://openrouter.ai/api/v1/chat/completions", OPENROUTER_MODEL),
+        ("Gemini", GEMINI_API_KEY, "https://generativelanguage.googleapis.com/v1beta/interactions", GEMINI_MODEL),
+    ]
+    if PAID_AI_FALLBACK_ENABLED.strip().lower() == "true":
+        providers.append(("OpenAI", OPENAI_API_KEY, "https://api.openai.com/v1/chat/completions", OPENAI_MODEL))
+
+    errors = []
+    started_at = time.perf_counter()
+    for name, api_key, url, model in providers:
+        if not api_key:
+            continue
+        try:
+            recipe, actual_model, tokens_used = request_recipe_provider(name, api_key, url, model, payload, calculate_nutrition)
+            metadata = {
+                "provider": name,
+                "model": actual_model,
+                "tokens_used": tokens_used or None,
+                "latency_ms": round((time.perf_counter() - started_at) * 1000),
+            }
+            return recipe, metadata, None
+        except Exception as error:
+            if isinstance(error, httpx.HTTPStatusError):
+                provider_message = safe_provider_error(error)
+                errors.append(f"{name}: HTTP {error.response.status_code} ({provider_message})")
+                print(f"\033[1;31m[WellnessAI][AI][ERROR]\033[0m {name} recipe request failed: HTTP {error.response.status_code} ({provider_message})", flush=True)
+            elif isinstance(error, httpx.TimeoutException):
+                provider_message = "Provider request timed out."
+                errors.append(f"{name}: {provider_message}")
+                print(f"\033[1;31m[WellnessAI][AI][ERROR]\033[0m {name} recipe request failed: {provider_message}", flush=True)
+            elif isinstance(error, httpx.TransportError):
+                provider_message = "Provider connection failed."
+                errors.append(f"{name}: {provider_message}")
+                print(f"\033[1;31m[WellnessAI][AI][ERROR]\033[0m {name} recipe request failed: {provider_message}", flush=True)
+            else:
+                provider_message = safe_provider_failure(error)
+                errors.append(f"{name}: {provider_message}")
+                print(f"\033[1;31m[WellnessAI][AI][ERROR]\033[0m {name} recipe request failed: {provider_message}", flush=True)
+
+    message = "No AI provider with recipe function calling is configured."
+    if any(provider[1] for provider in providers):
         message = f"AI providers are temporarily unavailable ({', '.join(errors)})."
     return None, None, message
 

@@ -6,6 +6,7 @@ import Dashboard from './pages/Dashboard'
 import HealthProfile from './pages/HealthProfile'
 import History from './pages/History'
 import Progress from './pages/Progress'
+import Recipes from './pages/Recipes'
 import PrivacyAndSettings from './pages/PrivacyAndSettings'
 import Export from './pages/Export'
 import { api, clearSession, expireInactiveSession, getAccessTokenExpiry, getSessionLastActivity, isSessionInactive, recordSessionActivity, revokeRefreshToken, sessionActivityKey, sessionIdleMilliseconds, refreshSession } from './lib/api'
@@ -154,7 +155,7 @@ export default function App() {
   if (!sessionReady) return null
   const authPath = window.location.pathname === '/verify' || window.location.pathname === '/reset'
   if (!session || authPath) return <Auth onAuthenticated={(user) => { setSession(user); setPage('onboarding') }} />
-  if (page === 'dashboard' || page === 'progress' || page === 'health_profile' || page === 'history' || page === 'settings' || page === 'export') {
+  if (page === 'dashboard' || page === 'progress' || page === 'recipes' || page === 'health_profile' || page === 'history' || page === 'settings' || page === 'export') {
     return <div className="app-shell">
       <aside className="sidebar" id="sidebar">
         <div className="brand"><div className="brand-mark">W</div><div className="brand-name">WellnessAI</div></div>
@@ -162,6 +163,7 @@ export default function App() {
           <div className="nav-group">Health</div>
           <a className={`nav-item ${page === 'dashboard' ? 'active' : ''}`} onClick={() => setPage('dashboard')}><span className="ico">📊</span>Dashboard</a>
           <a className={`nav-item ${page === 'progress' ? 'active' : ''}`} onClick={() => setPage('progress')}><span className="ico">📈</span>Progress</a>
+          <a className={`nav-item ${page === 'recipes' ? 'active' : ''}`} onClick={() => setPage('recipes')}><span className="ico">🍲</span>Recipes</a>
           <a className={`nav-item ${page === 'health_profile' ? 'active' : ''}`} onClick={() => { setProfileSection(''); setPage('health_profile') }}><span className="ico">🩺</span>Health Profile</a>
           <a className={`nav-item ${page === 'history' ? 'active' : ''}`} onClick={() => setPage('history')}><span className="ico">🕘</span>History</a>
           <div className="nav-group">Account</div>
@@ -175,6 +177,7 @@ export default function App() {
       </aside>
       <div className="main" style={{ overflow: 'clip' }}>
         {page === 'dashboard' ? <Dashboard user={session} dataVersion={dataVersion} onDataChanged={markDataChanged} onNavigate={(nextPage, section) => { setProfileSection(section || ''); setPage(nextPage) }} />
+          : page === 'recipes' ? <Recipes />
           : page === 'progress' ? <Progress dataVersion={dataVersion} onDataChanged={markDataChanged} />
             : page === 'history' ? <History dataVersion={dataVersion} onNavigate={setPage} onDataChanged={markDataChanged} />
               : page === 'settings' ? <PrivacyAndSettings user={session} onDataChanged={markDataChanged} onUserUpdated={setSession} onAccountDeleted={() => { clearSession(); setSession(null); setPage('onboarding') }} />

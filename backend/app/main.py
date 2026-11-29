@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import io
 import json
+import math
 import re
 import secrets
 import smtplib
@@ -30,7 +31,7 @@ from pydantic import BaseModel, Field
 from starlette.responses import JSONResponse, PlainTextResponse, RedirectResponse, Response
 
 from app.database.bootstrap import bootstrap
-from app.embeddings import EmbeddingError
+from app.embeddings import EmbeddingError, embed_query_vector, rank_eligible_ingredients, rank_eligible_recipes
 from app.config import APP_ENV, AUTH_SECRET, DATA_ENCRYPTION_KEY, EMAIL_PREVIEW, FRONTEND_URL, BACKEND_URL, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET, SMTP_FROM, SMTP_HOST, SMTP_PASSWORD, SMTP_PORT, SMTP_USERNAME, AI_REFRESH_LIMIT_COUNT, AI_REFRESH_WINDOW_SECONDS
 from app.database.db import decrypt_value, encrypt_value, get_conn
 
@@ -308,6 +309,23 @@ class NutritionTargetRecommendationInput(BaseModel):
     weight_kg: float | None = Field(default=None, gt=0, le=700)
     activity_level: Literal["sedentary", "light", "moderate", "active", "very_active"] | None = None
     weight_goal_kg: float | None = Field(default=None, gt=0, le=700)
+
+
+class RecipeGenerationInput(BaseModel):
+    request: str = Field(min_length=3, max_length=500)
+    meal: Literal["breakfast", "lunch", "dinner", "snack"]
+    cuisine: str | None = Field(default=None, max_length=80)
+    servings: int = Field(default=2, ge=1, le=20)
+    dietary_tags: list[str] = Field(default_factory=list, max_length=15)
+    available_ingredient_ids: list[str] = Field(default_factory=list, max_length=20)
+    variation_of: str | None = Field(default=None, max_length=120)
+
+
+class RecipeSubstitutionInput(BaseModel):
+    ingredient_id: str = Field(min_length=1, max_length=120)
+    preference: str = Field(default="", max_length=200)
+    available_ingredient_ids: list[str] = Field(default_factory=list, max_length=20)
+    servings: int | None = Field(default=None, ge=1, le=20)
 
 
 class WeightLogInput(BaseModel):
@@ -1098,7 +1116,7 @@ def refresh_ai(authorization: str | None = Header(default=None)):
     }
 
 
-# Search only cuisine and ingredient labels already stored in the recipe catalog
+# Return common database choices or search labels already stored in the recipe catalog
 @app.get("/api/nutrition-preferences/options")
 def nutrition_preference_options(
     field: Literal["cuisine", "ingredient"],
@@ -1107,25 +1125,789 @@ def nutrition_preference_options(
 ):
     get_authenticated_user(authorization)
     query = q.strip()
-    if not query:
-        return {"options": []}
     if len(query) > 80:
         raise HTTPException(status_code=422, detail="Search text must be 80 characters or fewer.")
-    pattern = f"%{query}%"
     with get_conn() as conn:
         if field == "cuisine":
-            rows = conn.execute(
-                "SELECT DISTINCT cuisine AS value FROM recipes WHERE cuisine IS NOT NULL AND btrim(cuisine) <> '' AND cuisine ILIKE %s ORDER BY cuisine LIMIT 10",
-                (pattern,),
-            ).fetchall()
+            if query:
+                pattern = f"%{query}%"
+                rows = conn.execute(
+                    "SELECT cuisine AS value FROM recipes WHERE cuisine IS NOT NULL AND btrim(cuisine) <> '' AND cuisine ILIKE %s GROUP BY cuisine ORDER BY LOWER(cuisine) LIMIT 10",
+                    (pattern,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT cuisine AS value FROM recipes WHERE cuisine IS NOT NULL AND btrim(cuisine) <> '' GROUP BY cuisine ORDER BY COUNT(*) DESC, LOWER(cuisine) LIMIT 15"
+                ).fetchall()
             options = [{"value": row["value"], "label": row["value"]} for row in rows]
         else:
-            rows = conn.execute(
-                "SELECT id, name AS value FROM ingredients WHERE name ILIKE %s OR EXISTS (SELECT 1 FROM unnest(aliases) AS alias_values(alias_value) WHERE alias_value ILIKE %s) ORDER BY name LIMIT 10",
-                (pattern, pattern),
-            ).fetchall()
+            if query:
+                pattern = f"%{query}%"
+                rows = conn.execute(
+                    "SELECT id, name AS value FROM ingredients WHERE name ILIKE %s OR EXISTS (SELECT 1 FROM unnest(aliases) AS alias_values(alias_value) WHERE alias_value ILIKE %s) ORDER BY name LIMIT 10",
+                    (pattern, pattern),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT ingredients.id, ingredients.name AS value FROM ingredients JOIN recipe_ingredients ON recipe_ingredients.ingredient_id = ingredients.id GROUP BY ingredients.id ORDER BY COUNT(DISTINCT recipe_ingredients.recipe_id) DESC, LOWER(ingredients.name) LIMIT 5"
+                ).fetchall()
             options = [{"value": row["value"], "label": row["value"], "id": row["id"]} for row in rows]
     return {"options": options}
+
+
+RECIPE_DIET_TAGS = {"vegetarian", "vegan", "pescatarian", "keto", "mediterranean", "flexitarian", "paleo", "low-carb", "high-protein", "dash", "low-fodmap", "gluten-free", "dairy-free", "plant-based", "whole30"}
+
+
+# Read allowed food preferences while keeping allergy and dislike checks on the server
+def recipe_ai_profile(conn, user_id):
+    privacy = conn.execute(
+        "SELECT allow_ai_processing, ai_allowed_fields FROM privacy_settings WHERE user_id = %s",
+        (user_id,),
+    ).fetchone()
+    if not privacy or not privacy["allow_ai_processing"]:
+        raise HTTPException(status_code=403, detail="Enable AI processing in Privacy & Settings to generate recipes.")
+    profile_row = conn.execute("SELECT * FROM health_profiles WHERE user_id = %s", (user_id,)).fetchone()
+    profile = decrypt_row(profile_row, PROFILE_ENCRYPTED_FIELDS, PROFILE_NUMBER_FIELDS, PROFILE_JSON_FIELDS) or {}
+    if isinstance(profile.get("extra"), dict):
+        profile.update(profile["extra"])
+    allowed_fields = set(privacy["ai_allowed_fields"] or [])
+    preferences = {}
+    if "dietary_preferences" in allowed_fields:
+        for field in ("dietary_preferences", "cuisine_preferences", "disliked_ingredients"):
+            if profile.get(field):
+                preferences[field] = profile[field]
+    saved_restrictions = profile.get("dietary_restrictions") if isinstance(profile.get("dietary_restrictions"), list) else []
+    saved_dislikes = profile.get("disliked_ingredients") if isinstance(profile.get("disliked_ingredients"), list) else []
+    restrictions = [value.strip().casefold().replace(" ", "_") for value in saved_restrictions if isinstance(value, str) and value.strip()]
+    disliked = [value.strip().casefold() for value in saved_dislikes if isinstance(value, str) and value.strip()]
+    return profile, preferences, list(dict.fromkeys(restrictions)), disliked
+
+
+# Apply allergy and disliked-food rules before recipe or ingredient vector ranking
+def eligible_recipe_ids(conn, active_allergens, disliked_ingredients, dietary_tags=(), cuisine=None, meal=None):
+    conditions = []
+    params = []
+    for tag in dietary_tags:
+        conditions.append("r.dietary_tags @> ARRAY[%s]::text[]")
+        params.append(tag)
+    if cuisine:
+        conditions.append("LOWER(r.cuisine) = LOWER(%s)")
+        params.append(cuisine)
+    if meal:
+        meal_categories = {
+            "breakfast": ["breakfast"],
+            "lunch": ["main", "soup", "salad", "side"],
+            "dinner": ["main", "soup", "salad", "side"],
+            "snack": ["snack", "dessert"],
+        }.get(meal, [])
+        conditions.append("r.meal_type = ANY(%s::text[])")
+        params.append(meal_categories)
+    if active_allergens:
+        conditions.append(
+            "NOT EXISTS (SELECT 1 FROM recipe_ingredients ri WHERE ri.recipe_id = r.id "
+            "AND (ri.allergen_status <> 'known' OR ri.allergen_tags && %s::text[]))"
+        )
+        params.append(list(active_allergens))
+    if disliked_ingredients:
+        conditions.append(
+            "NOT EXISTS (SELECT 1 FROM recipe_ingredients ri JOIN ingredients i ON i.id = ri.ingredient_id "
+            "WHERE ri.recipe_id = r.id AND (LOWER(i.name) = ANY(%s) "
+            "OR EXISTS (SELECT 1 FROM unnest(i.aliases) AS ingredient_alias(alias) WHERE LOWER(alias) = ANY(%s))))"
+        )
+        params.extend([list(disliked_ingredients), list(disliked_ingredients)])
+    where_sql = " AND ".join(conditions) if conditions else "TRUE"
+    rows = conn.execute(f"SELECT r.id FROM recipes r WHERE {where_sql}", params).fetchall()
+    return [row["id"] for row in rows]
+
+
+# Return full catalog recipe details for the grounded recipe prompt
+def catalog_recipe_prompt_record(conn, recipe_id):
+    recipe = conn.execute(
+        "SELECT id, title, cuisine, meal_type, servings, summary, prep_minutes, cook_minutes, total_minutes, difficulty, dietary_tags, "
+        "source_url, source_attribution, calculated_nutrition_per_serving FROM recipes WHERE id = %s",
+        (recipe_id,),
+    ).fetchone()
+    if recipe is None:
+        return None
+    ingredients = conn.execute(
+        "SELECT line_number, ingredient_id AS id, name, quantity_metric AS quantity, unit_metric AS unit, quantity_status, note "
+        "FROM recipe_ingredients WHERE recipe_id = %s ORDER BY line_number",
+        (recipe_id,),
+    ).fetchall()
+    preparation = conn.execute(
+        "SELECT step_number AS step, instruction AS description, ingredient_ids AS ingredients, minutes "
+        "FROM recipe_steps WHERE recipe_id = %s ORDER BY step_number",
+        (recipe_id,),
+    ).fetchall()
+    result = dict(recipe)
+    result["ingredients"] = [dict(line) for line in ingredients]
+    result["preparation"] = [dict(step) for step in preparation]
+    return result
+
+
+# Return only catalog ingredients that are safe to use for this user's recipe
+def safe_recipe_ingredient_ids(conn, active_allergens, disliked_ingredients, excluded_ids=()):
+    conditions = []
+    params = []
+    if active_allergens:
+        conditions.extend(["allergen_status = 'known'", "NOT (allergen_tags && %s::text[])"])
+        params.append(list(active_allergens))
+    if disliked_ingredients:
+        conditions.append(
+            "LOWER(name) <> ALL(%s) AND NOT EXISTS "
+            "(SELECT 1 FROM unnest(aliases) AS ingredient_alias(alias) WHERE LOWER(alias) = ANY(%s))"
+        )
+        params.extend([list(disliked_ingredients), list(disliked_ingredients)])
+    if excluded_ids:
+        conditions.append("id <> ALL(%s)")
+        params.append(list(excluded_ids))
+    where_sql = " AND ".join(conditions) if conditions else "TRUE"
+    rows = conn.execute(f"SELECT id FROM ingredients WHERE {where_sql}", params).fetchall()
+    return [row["id"] for row in rows]
+
+
+# Return safe ingredient records with complete nutrition and a catalog-standard unit
+def recipe_ingredient_records(conn, ingredient_ids):
+    from app.nutrition import NUTRIENTS
+
+    if not ingredient_ids:
+        return {}
+    rows = conn.execute(
+        "SELECT i.id, i.name, i.nutrition_profile, COALESCE(("
+        "SELECT ri.unit_metric FROM recipe_ingredients ri WHERE ri.ingredient_id = i.id AND ri.unit_metric IN ('g', 'ml') "
+        "GROUP BY ri.unit_metric ORDER BY COUNT(*) DESC, ri.unit_metric LIMIT 1), 'g') AS unit "
+        "FROM ingredients i WHERE i.id = ANY(%s)",
+        (list(ingredient_ids),),
+    ).fetchall()
+    records = {}
+    for row in rows:
+        profile = row["nutrition_profile"] or {}
+        nutrient_values = profile.get("nutrition_per_100g") or {}
+        if any(not isinstance(nutrient_values.get(name), dict) or nutrient_values[name].get("amount") is None for name in NUTRIENTS):
+            continue
+        if row["unit"] == "ml" and (profile.get("density_g_per_ml") is None or float(profile["density_g_per_ml"]) <= 0):
+            continue
+        records[row["id"]] = {"id": row["id"], "name": row["name"], "unit": row["unit"]}
+    return records
+
+
+# Validate AI output against the actual ingredient records and save a private recipe row
+def create_generated_recipe(user_id, authorization, payload, allowed_ingredients, cuisine_map, meal, servings, source_recipe_ids, locked_ingredients=None, replacement_ingredient_id=None, replacement_ids=None):
+    from app.ai import generate_recipe_with_nutrition_tool
+    from app.nutrition import calculate_ingredient_nutrition
+
+    allowed_ids = set(allowed_ingredients)
+    tool_state = {}
+
+    def calculate_tool(arguments):
+        if set(arguments) != {"ingredients", "servings"} or not isinstance(arguments["ingredients"], list):
+            raise ValueError("Nutrition function arguments are incomplete")
+        requested_servings = arguments["servings"]
+        if isinstance(requested_servings, bool) or not isinstance(requested_servings, (int, float)) or not math.isfinite(requested_servings) or not math.isclose(float(requested_servings), float(servings), abs_tol=0.001):
+            raise ValueError("Nutrition function serving count did not match the request")
+        if len(arguments["ingredients"]) < 2 or len(arguments["ingredients"]) > 30:
+            raise ValueError("Nutrition function ingredient count was invalid")
+        ingredient_lines = []
+        for line_number, item in enumerate(arguments["ingredients"], start=1):
+            if not isinstance(item, dict) or set(item) != {"id", "name", "quantity", "unit"}:
+                raise ValueError("Nutrition function ingredient fields were invalid")
+            ingredient_id = item["id"]
+            quantity = item["quantity"]
+            if not isinstance(ingredient_id, str) or ingredient_id not in allowed_ids:
+                raise ValueError("Nutrition function used an ingredient outside the eligible catalog records")
+            if isinstance(quantity, bool) or not isinstance(quantity, (int, float)) or not math.isfinite(quantity) or quantity <= 0:
+                raise ValueError("Nutrition function ingredient quantity was invalid")
+            if item["unit"] not in {"g", "ml"} or item["unit"] != allowed_ingredients[ingredient_id]["unit"]:
+                raise ValueError("Nutrition function ingredient unit was invalid")
+            ingredient_lines.append({
+                "line_number": line_number,
+                "ingredient_id": ingredient_id,
+                "quantity_metric": quantity,
+                "unit_metric": item["unit"],
+                "quantity_status": "assumed",
+                "note": None,
+            })
+        with get_conn() as nutrition_conn:
+            nutrition = calculate_ingredient_nutrition(nutrition_conn, ingredient_lines, requested_servings, requested_servings)
+        tool_state["ingredients"] = nutrition["scaled_ingredients"]
+        tool_state["nutrition"] = nutrition
+        return nutrition
+
+    ai_recipe, metadata, error = generate_recipe_with_nutrition_tool(payload, calculate_tool)
+    if ai_recipe is None:
+        raise HTTPException(status_code=503, detail=error or "Recipe generation is temporarily unavailable.")
+    if not isinstance(ai_recipe, dict) or set(ai_recipe) != {"title", "summary", "cuisine", "meal", "servings", "ingredients", "time", "difficulty_level", "dietary_tags", "preparation"}:
+        raise HTTPException(status_code=502, detail="The recipe provider returned an invalid recipe structure. Try again.")
+    calculated_ingredients = tool_state.get("ingredients") or []
+    nutrition = tool_state.get("nutrition")
+    if nutrition is None or not isinstance(ai_recipe["ingredients"], list) or len(ai_recipe["ingredients"]) != len(calculated_ingredients):
+        raise HTTPException(status_code=502, detail="The recipe provider did not return the ingredients it calculated. Try again.")
+    if not isinstance(ai_recipe["servings"], (int, float)) or isinstance(ai_recipe["servings"], bool) or not math.isclose(float(ai_recipe["servings"]), float(servings), abs_tol=0.001):
+        raise HTTPException(status_code=502, detail="The recipe provider changed the requested serving count. Try again.")
+
+    normalized_ingredients = []
+    for line_number, (item, calculated) in enumerate(zip(ai_recipe["ingredients"], calculated_ingredients), start=1):
+        if not isinstance(item, dict) or set(item) != {"id", "name", "quantity", "unit"} or not isinstance(item["id"], str):
+            raise HTTPException(status_code=502, detail="The recipe provider returned invalid ingredient fields. Try again.")
+        quantity = item["quantity"]
+        if item["id"] != calculated["ingredient_id"] or item["unit"] != calculated["unit_metric"] or isinstance(quantity, bool) or not isinstance(quantity, (int, float)) or not math.isclose(float(quantity), calculated["quantity_metric"], rel_tol=0.0001, abs_tol=0.0001):
+            raise HTTPException(status_code=502, detail="The recipe provider changed an ingredient after nutrition was calculated. Try again.")
+        ingredient_record = allowed_ingredients.get(item["id"])
+        if ingredient_record is None:
+            raise HTTPException(status_code=502, detail="The recipe provider used an ingredient outside the catalog. Try again.")
+        normalized_ingredients.append({
+            "id": item["id"], "ingredient_id": item["id"], "name": ingredient_record["name"],
+            "quantity": calculated["quantity_metric"], "unit": calculated["unit_metric"],
+            "quantity_metric": calculated["quantity_metric"], "unit_metric": calculated["unit_metric"],
+            "quantity_status": "assumed", "line_number": line_number, "note": None,
+        })
+
+    cuisine_key = str(ai_recipe["cuisine"]).strip().casefold()
+    if cuisine_key not in cuisine_map or not isinstance(ai_recipe["meal"], str) or ai_recipe["meal"] != meal:
+        raise HTTPException(status_code=502, detail="The recipe provider returned a cuisine or meal that was not requested. Try again.")
+    if not isinstance(ai_recipe["title"], str) or not ai_recipe["title"].strip() or not isinstance(ai_recipe["summary"], str) or not ai_recipe["summary"].strip():
+        raise HTTPException(status_code=502, detail="The recipe provider omitted its title or summary. Try again.")
+    if type(ai_recipe["time"]) is not int or not 1 <= ai_recipe["time"] <= 600:
+        raise HTTPException(status_code=502, detail="The recipe provider returned an invalid preparation time. Try again.")
+    if not isinstance(ai_recipe["difficulty_level"], str) or ai_recipe["difficulty_level"] not in {"easy", "medium", "hard"}:
+        raise HTTPException(status_code=502, detail="The recipe provider returned an invalid difficulty. Try again.")
+    if not isinstance(ai_recipe["dietary_tags"], list) or any(not isinstance(tag, str) or tag not in RECIPE_DIET_TAGS for tag in ai_recipe["dietary_tags"]):
+        raise HTTPException(status_code=502, detail="The recipe provider returned an unsupported dietary tag. Try again.")
+    if len(set(ai_recipe["dietary_tags"])) != len(ai_recipe["dietary_tags"]):
+        raise HTTPException(status_code=502, detail="The recipe provider returned duplicate dietary tags. Try again.")
+    if not set(payload.get("dietary_tags") or []).issubset(set(ai_recipe["dietary_tags"])):
+        raise HTTPException(status_code=502, detail="The recipe provider omitted a requested dietary preference. Try again.")
+    ingredient_ids = {line["id"] for line in normalized_ingredients}
+    preparation = ai_recipe["preparation"]
+    if not isinstance(preparation, list) or not 2 <= len(preparation) <= 20:
+        raise HTTPException(status_code=502, detail="The recipe provider returned invalid preparation steps. Try again.")
+    normalized_steps = []
+    for expected_step, step in enumerate(preparation, start=1):
+        if not isinstance(step, dict) or set(step) != {"step", "description", "ingredients"} or type(step["step"]) is not int or step["step"] != expected_step or not isinstance(step["description"], str) or not step["description"].strip() or not isinstance(step["ingredients"], list) or any(not isinstance(value, str) or value not in ingredient_ids for value in step["ingredients"]):
+            raise HTTPException(status_code=502, detail="The recipe provider returned invalid preparation steps. Try again.")
+        normalized_steps.append({
+            "step": expected_step, "step_number": expected_step, "description": step["description"].strip(),
+            "instruction": step["description"].strip(), "ingredients": step["ingredients"],
+            "ingredient_ids": step["ingredients"], "minutes": None,
+        })
+
+    if locked_ingredients is not None:
+        if len(normalized_ingredients) != len(locked_ingredients):
+            raise HTTPException(status_code=502, detail="The substitution changed more than the selected ingredient. Try again.")
+        replacements = 0
+        for index, original in enumerate(locked_ingredients):
+            current = normalized_ingredients[index]
+            if original["ingredient_id"] == replacement_ingredient_id:
+                if current["ingredient_id"] == replacement_ingredient_id or current["ingredient_id"] not in replacement_ids:
+                    raise HTTPException(status_code=502, detail="The substitution did not use an eligible alternative. Try again.")
+                replacements += 1
+            elif current["ingredient_id"] != original["ingredient_id"] or not math.isclose(float(current["quantity_metric"]), float(original["quantity_metric"]), abs_tol=0.0001) or current["unit_metric"] != original["unit_metric"]:
+                raise HTTPException(status_code=502, detail="The substitution changed another ingredient. Try again.")
+        if replacements != 1:
+            raise HTTPException(status_code=502, detail="The substitution result was invalid. Try again.")
+
+    recipe_uuid = uuid.uuid4()
+    recipe_id = str(recipe_uuid)
+    nutrition["recipe_id"] = recipe_id
+    recipe_data = {
+        "id": recipe_id,
+        "title": ai_recipe["title"].strip(),
+        "cuisine": cuisine_map[cuisine_key],
+        "meal": meal,
+        "meal_type": meal,
+        "servings": float(servings),
+        "ingredients": normalized_ingredients,
+        "summary": ai_recipe["summary"].strip(),
+        "time": ai_recipe["time"],
+        "total_minutes": ai_recipe["time"],
+        "difficulty_level": ai_recipe["difficulty_level"],
+        "difficulty": ai_recipe["difficulty_level"],
+        "dietary_tags": ai_recipe["dietary_tags"],
+        "source": "WellnessAI recipe based on catalog records",
+        "img": None,
+        "preparation": normalized_steps,
+        "source_recipe_ids": list(dict.fromkeys(source_recipe_ids)),
+        "ai_metadata": metadata,
+    }
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO user_generated_recipes (id, user_id, recipe_data, nutrition_data, source_recipe_ids) VALUES (%s, %s, %s, %s, %s)",
+            (recipe_uuid, user_id, Jsonb(recipe_data), Jsonb(nutrition), recipe_data["source_recipe_ids"]),
+        )
+    return get_recipe_details(recipe_id, authorization=authorization)
+
+
+# Generate a private recipe from eligible catalog recipes and ingredients
+@app.post("/api/recipes/generate")
+def generate_recipe(data: RecipeGenerationInput, authorization: str | None = Header(default=None)):
+    user = get_authenticated_user(authorization)
+    requested_tags = [value.strip().casefold().replace("_", "-") for value in data.dietary_tags]
+    if any(value not in RECIPE_DIET_TAGS for value in requested_tags):
+        raise HTTPException(status_code=422, detail="Choose dietary preferences from the supported list.")
+    variation = get_recipe_details(data.variation_of, authorization=authorization) if data.variation_of else None
+    variation_meal = (variation["recipe"].get("meal_type") if variation else None)
+    if variation_meal and variation_meal not in {"breakfast", "snack"}:
+        variation_meal = "dinner"
+    if variation and variation_meal != data.meal:
+        raise HTTPException(status_code=422, detail="A recipe variation must keep the original meal type.")
+
+    with get_conn() as conn:
+        profile, preferences, active_allergens, disliked_ingredients = recipe_ai_profile(conn, user["id"])
+        saved_diets = preferences.get("dietary_preferences", [])
+        saved_cuisines = preferences.get("cuisine_preferences", [])
+        if not isinstance(saved_diets, list):
+            saved_diets = []
+        if not isinstance(saved_cuisines, list):
+            saved_cuisines = []
+        saved_diets = [value.strip().casefold().replace("_", "-") for value in saved_diets if isinstance(value, str)]
+        saved_cuisines = [value.strip() for value in saved_cuisines if isinstance(value, str) and value.strip()]
+        diet_filter = list(dict.fromkeys([*requested_tags, *(value for value in saved_diets if value in RECIPE_DIET_TAGS)]))
+        soft_preferences = [*saved_diets, *saved_cuisines]
+        cuisine_rows = conn.execute(
+            "SELECT cuisine FROM recipes WHERE cuisine IS NOT NULL AND btrim(cuisine) <> '' GROUP BY cuisine ORDER BY LOWER(cuisine)"
+        ).fetchall()
+        cuisine_map = {row["cuisine"].casefold(): row["cuisine"] for row in cuisine_rows}
+        requested_cuisine = data.cuisine.strip() if data.cuisine else None
+        if requested_cuisine and requested_cuisine.casefold() not in cuisine_map:
+            raise HTTPException(status_code=422, detail="Choose a cuisine from the recipe catalog.")
+        canonical_cuisine = cuisine_map.get(requested_cuisine.casefold()) if requested_cuisine else None
+        if canonical_cuisine is None and variation:
+            canonical_cuisine = cuisine_map.get((variation["recipe"].get("cuisine") or "").casefold())
+        if canonical_cuisine is None:
+            canonical_cuisine = next((cuisine_map[value.casefold()] for value in saved_cuisines if value.casefold() in cuisine_map), None)
+
+        candidates = eligible_recipe_ids(conn, active_allergens, disliked_ingredients, diet_filter, canonical_cuisine, data.meal)
+        if not candidates:
+            raise HTTPException(status_code=422, detail="No catalog recipes match these food preferences and restrictions.")
+        try:
+            query_vector = embed_query_vector(data.request, soft_preferences)
+            ranked = rank_eligible_recipes(conn, data.request, candidates, soft_preferences=soft_preferences, limit=12, query_vector=query_vector)
+        except EmbeddingError as error:
+            raise HTTPException(status_code=503, detail=str(error)) from None
+        if not ranked:
+            raise HTTPException(status_code=503, detail="No eligible embedded catalog recipes are available for retrieval.")
+
+        if canonical_cuisine is None:
+            cuisine_row = conn.execute("SELECT cuisine FROM recipes WHERE id = %s", (ranked[0]["id"],)).fetchone()
+            canonical_cuisine = cuisine_row["cuisine"] if cuisine_row else None
+            if canonical_cuisine:
+                rows_by_cuisine = conn.execute(
+                    "SELECT id, cuisine FROM recipes WHERE id = ANY(%s)",
+                    ([row["id"] for row in ranked],),
+                ).fetchall()
+                cuisine_by_id = {row["id"]: row["cuisine"] for row in rows_by_cuisine}
+                ranked = [row for row in ranked if (cuisine_by_id.get(row["id"]) or "").casefold() == canonical_cuisine.casefold()]
+
+        ranked = ranked[:3]
+        retrieved_ids = [row["id"] for row in ranked]
+        source_recipes = [record for recipe_id in retrieved_ids if (record := catalog_recipe_prompt_record(conn, recipe_id)) is not None]
+        if not source_recipes or canonical_cuisine is None:
+            raise HTTPException(status_code=422, detail="No catalog recipes could be retrieved for this request.")
+
+        safe_ids = safe_recipe_ingredient_ids(conn, active_allergens, disliked_ingredients)
+        ingredient_records = recipe_ingredient_records(conn, safe_ids)
+        variation_ingredients = variation["ingredients"] if variation else []
+        variation_ids = {line["ingredient_id"] for line in variation_ingredients}
+        if variation and not variation_ids.issubset(ingredient_records):
+            raise HTTPException(status_code=403, detail="This recipe conflicts with your current food restrictions and cannot be varied safely.")
+        selected_available = list(dict.fromkeys(data.available_ingredient_ids))
+        if any(ingredient_id not in ingredient_records for ingredient_id in selected_available):
+            raise HTTPException(status_code=422, detail="Select available ingredients from the safe recipe catalog.")
+        try:
+            ingredient_ranking = rank_eligible_ingredients(
+                conn,
+                data.request,
+                list(ingredient_records),
+                soft_preferences=soft_preferences,
+                limit=40,
+                query_vector=query_vector,
+            )
+        except EmbeddingError as error:
+            raise HTTPException(status_code=503, detail=str(error)) from None
+        allowed_ids = {row["id"] for row in ingredient_ranking} | set(selected_available)
+        for recipe in source_recipes:
+            allowed_ids.update(line["id"] for line in recipe["ingredients"] if line["id"] in ingredient_records)
+        allowed_ids.update(variation_ids)
+        allowed_ingredients = {ingredient_id: ingredient_records[ingredient_id] for ingredient_id in allowed_ids if ingredient_id in ingredient_records}
+        if len(allowed_ingredients) < 2:
+            raise HTTPException(status_code=422, detail="The recipe catalog has too few safe ingredients for this request.")
+        for line in variation_ingredients:
+            allowed_ingredients[line["ingredient_id"]]["unit"] = line["unit_metric"]
+        source_recipe_ids = list(dict.fromkeys([*retrieved_ids, *((variation["recipe"].get("source_recipe_ids") or [data.variation_of]) if variation else [])]))
+
+    prompt_payload = jsonable_encoder({
+        "task": "generate a recipe grounded in retrieved catalog recipes",
+        "request": data.request.strip(),
+        "meal": data.meal,
+        "cuisine": canonical_cuisine,
+        "servings": data.servings,
+        "dietary_tags": requested_tags,
+        "preferences": {key: value for key, value in preferences.items() if key in {"dietary_preferences", "cuisine_preferences"}},
+        "restrictions": "The server has filtered catalog recipes and ingredients against saved allergies and disliked foods",
+        "variation_recipe": ({**variation["recipe"], "ingredients": variation["ingredients"], "steps": variation["steps"]} if variation else None),
+        "available_ingredients": [allowed_ingredients[value] for value in selected_available],
+        "retrieved_recipes": source_recipes,
+        "eligible_ingredients": list(allowed_ingredients.values()),
+    })
+    return create_generated_recipe(
+        user["id"], authorization, prompt_payload, allowed_ingredients, cuisine_map,
+        data.meal, data.servings, source_recipe_ids,
+    )
+
+
+# Replace one ingredient with a safe catalog alternative and recalculate the full recipe
+@app.post("/api/recipes/{recipe_id}/substitutions")
+def substitute_recipe_ingredient(recipe_id: str, data: RecipeSubstitutionInput, authorization: str | None = Header(default=None)):
+    user = get_authenticated_user(authorization)
+    base = get_recipe_details(recipe_id, servings=data.servings, authorization=authorization)
+    recipe = base["recipe"]
+    recipe_meal = recipe.get("meal_type") if recipe.get("meal_type") in {"breakfast", "snack"} else "dinner"
+    original_ingredients = [dict(line) for line in base["ingredients"]]
+    matching = [line for line in original_ingredients if line["ingredient_id"] == data.ingredient_id]
+    if len(matching) != 1:
+        raise HTTPException(status_code=404, detail="Choose an ingredient from this recipe.")
+    if any(line.get("quantity_metric") is None or line.get("unit_metric") not in {"g", "ml"} for line in original_ingredients):
+        raise HTTPException(status_code=422, detail="This recipe has unresolved ingredient quantities and cannot be recalculated for a substitution.")
+
+    with get_conn() as conn:
+        _, preferences, active_allergens, disliked_ingredients = recipe_ai_profile(conn, user["id"])
+        safe_ids = safe_recipe_ingredient_ids(conn, active_allergens, disliked_ingredients)
+        ingredient_records = recipe_ingredient_records(conn, safe_ids)
+        original_ids = {line["ingredient_id"] for line in original_ingredients}
+        if not original_ids.issubset(ingredient_records):
+            raise HTTPException(status_code=403, detail="This recipe conflicts with your current food restrictions. Choose a different recipe.")
+        available_ids = list(dict.fromkeys(data.available_ingredient_ids))
+        if any(ingredient_id not in ingredient_records for ingredient_id in available_ids):
+            raise HTTPException(status_code=422, detail="Select available ingredients from the safe recipe catalog.")
+        alternative_ids = [value for value in safe_ids if value not in original_ids]
+        if available_ids:
+            alternative_ids = [value for value in alternative_ids if value in available_ids]
+        if not alternative_ids:
+            raise HTTPException(status_code=422, detail="No safe replacement ingredients are available for this recipe.")
+        replacement_query = f"Replace {matching[0]['name']} in {recipe['title']} with a suitable catalog ingredient. {data.preference.strip()}".strip()
+        soft_preferences = [
+            value for key in ("dietary_preferences", "cuisine_preferences")
+            for value in (preferences.get(key) if isinstance(preferences.get(key), list) else [])
+            if isinstance(value, str)
+        ]
+        try:
+            ranked_alternatives = rank_eligible_ingredients(conn, replacement_query, alternative_ids, soft_preferences=soft_preferences, limit=20)
+        except EmbeddingError as error:
+            raise HTTPException(status_code=503, detail=str(error)) from None
+        replacement_ids = {row["id"] for row in ranked_alternatives}
+        replacement_ids.update(value for value in available_ids if value not in original_ids)
+        if not replacement_ids:
+            raise HTTPException(status_code=422, detail="No embedded safe replacement ingredients are available.")
+        allowed_ids = original_ids | replacement_ids
+        allowed_ingredients = {ingredient_id: ingredient_records[ingredient_id] for ingredient_id in allowed_ids}
+        for line in original_ingredients:
+            allowed_ingredients[line["ingredient_id"]]["unit"] = line["unit_metric"]
+        cuisine_rows = conn.execute(
+            "SELECT cuisine FROM recipes WHERE cuisine IS NOT NULL AND btrim(cuisine) <> '' GROUP BY cuisine"
+        ).fetchall()
+        cuisine_map = {row["cuisine"].casefold(): row["cuisine"] for row in cuisine_rows}
+        cuisine_key = (recipe.get("cuisine") or "").casefold()
+        canonical_cuisine = cuisine_map.get(cuisine_key)
+        if canonical_cuisine is None:
+            raise HTTPException(status_code=422, detail="This recipe's cuisine is not present in the recipe catalog.")
+
+        source_recipe_ids = recipe.get("source_recipe_ids") or [recipe_id]
+        source_recipes = [record for source_id in source_recipe_ids if (record := catalog_recipe_prompt_record(conn, source_id)) is not None]
+        selected_alternatives = [allowed_ingredients[value] for value in replacement_ids]
+
+    prompt_payload = jsonable_encoder({
+        "task": "substitute exactly one ingredient in the retrieved recipe",
+        "request": replacement_query,
+        "meal": recipe_meal,
+        "cuisine": canonical_cuisine,
+        "servings": int(recipe["servings"]),
+        "dietary_tags": recipe.get("dietary_tags") or [],
+        "preferences": {key: value for key, value in preferences.items() if key in {"dietary_preferences", "cuisine_preferences"}},
+        "restrictions": "The server has filtered catalog ingredients against saved allergies and disliked foods",
+        "recipe_to_substitute": {**recipe, "ingredients": original_ingredients, "steps": base["steps"]},
+        "replacement_ingredient": matching[0],
+        "available_ingredients": [allowed_ingredients[value] for value in available_ids],
+        "eligible_replacements": selected_alternatives,
+        "retrieved_recipes": source_recipes,
+        "eligible_ingredients": list(allowed_ingredients.values()),
+    })
+    return create_generated_recipe(
+        user["id"], authorization, prompt_payload, allowed_ingredients, cuisine_map,
+        recipe_meal, int(recipe["servings"]), source_recipe_ids,
+        locked_ingredients=original_ingredients,
+        replacement_ingredient_id=data.ingredient_id,
+        replacement_ids=replacement_ids,
+    )
+
+
+# Apply health and numeric filters before ranking recipes by their stored vectors
+@app.get("/api/recipes")
+def search_recipes(
+    q: str = "",
+    dietary_tags: str = "",
+    allergens: str = "",
+    include_ingredient_id: str | None = None,
+    exclude_ingredient_ids: str = "",
+    calories_min: float | None = None,
+    calories_max: float | None = None,
+    protein_min: float | None = None,
+    protein_max: float | None = None,
+    carbs_min: float | None = None,
+    carbs_max: float | None = None,
+    fats_min: float | None = None,
+    fats_max: float | None = None,
+    max_minutes: int | None = None,
+    micronutrient: Literal["iron", "vitamin_d", "vitamin_b12", "calcium", "magnesium", "potassium", "omega_3", "vitamin_c"] | None = None,
+    micronutrient_min: float | None = None,
+    authorization: str | None = Header(default=None),
+):
+    user = get_authenticated_user(authorization)
+    query = q.strip()
+    if len(query) > 200:
+        raise HTTPException(status_code=422, detail="Search text must be 200 characters or fewer.")
+    if any(value is not None and value < 0 for value in (calories_min, calories_max, protein_min, protein_max, carbs_min, carbs_max, fats_min, fats_max, micronutrient_min)):
+        raise HTTPException(status_code=422, detail="Nutrition filter values cannot be negative.")
+    for minimum, maximum, label in (
+        (calories_min, calories_max, "calories"),
+        (protein_min, protein_max, "protein"),
+        (carbs_min, carbs_max, "carbohydrates"),
+        (fats_min, fats_max, "fat"),
+    ):
+        if minimum is not None and maximum is not None and minimum > maximum:
+            raise HTTPException(status_code=422, detail=f"Minimum {label} cannot exceed maximum {label}.")
+    if max_minutes is not None and max_minutes < 1:
+        raise HTTPException(status_code=422, detail="Maximum preparation time must be positive.")
+    if micronutrient_min is not None and micronutrient is None:
+        raise HTTPException(status_code=422, detail="Choose a micronutrient before entering its minimum amount.")
+
+    dietary_filter = [value.strip().casefold().replace("_", "-") for value in dietary_tags.split(",") if value.strip()]
+    extra_allergens = [value.strip().casefold().replace(" ", "_") for value in allergens.split(",") if value.strip()]
+    excluded_ingredients = [value.strip() for value in exclude_ingredient_ids.split(",") if value.strip()]
+
+    with get_conn() as conn:
+        profile_row = conn.execute("SELECT * FROM health_profiles WHERE user_id = %s", (user["id"],)).fetchone()
+        profile = decrypt_row(profile_row, PROFILE_ENCRYPTED_FIELDS, PROFILE_NUMBER_FIELDS, PROFILE_JSON_FIELDS) or {}
+        if isinstance(profile.get("extra"), dict):
+            profile.update(profile["extra"])
+        profile_restrictions = profile.get("dietary_restrictions") or []
+        active_allergens = list(dict.fromkeys([
+            *(value.strip().casefold().replace(" ", "_") for value in profile_restrictions if isinstance(value, str)),
+            *extra_allergens,
+        ]))
+        disliked_ingredients = [value.strip().casefold() for value in (profile.get("disliked_ingredients") or []) if isinstance(value, str) and value.strip()]
+
+        conditions = []
+        params = []
+        if dietary_filter:
+            conditions.append("r.dietary_tags && %s::text[]")
+            params.append(dietary_filter)
+        if active_allergens:
+            conditions.append(
+                "NOT EXISTS (SELECT 1 FROM recipe_ingredients ri WHERE ri.recipe_id = r.id "
+                "AND (ri.allergen_status <> 'known' OR ri.allergen_tags && %s::text[]))"
+            )
+            params.append(active_allergens)
+        if disliked_ingredients:
+            conditions.append(
+                "NOT EXISTS (SELECT 1 FROM recipe_ingredients ri JOIN ingredients i ON i.id = ri.ingredient_id "
+                "WHERE ri.recipe_id = r.id AND (LOWER(i.name) = ANY(%s) "
+                "OR EXISTS (SELECT 1 FROM unnest(i.aliases) AS ingredient_alias(alias) WHERE LOWER(alias) = ANY(%s))))"
+            )
+            params.extend([disliked_ingredients, disliked_ingredients])
+        if include_ingredient_id:
+            conditions.append("EXISTS (SELECT 1 FROM recipe_ingredients ri WHERE ri.recipe_id = r.id AND ri.ingredient_id = %s)")
+            params.append(include_ingredient_id)
+        if excluded_ingredients:
+            conditions.append("NOT EXISTS (SELECT 1 FROM recipe_ingredients ri WHERE ri.recipe_id = r.id AND ri.ingredient_id = ANY(%s))")
+            params.append(excluded_ingredients)
+
+        nutrition_path = "r.calculated_nutrition_per_serving->'per_serving'"
+        for field, operator, value in (
+            ("calories", ">=", calories_min),
+            ("calories", "<=", calories_max),
+            ("protein", ">=", protein_min),
+            ("protein", "<=", protein_max),
+            ("carbs", ">=", carbs_min),
+            ("carbs", "<=", carbs_max),
+            ("fats", ">=", fats_min),
+            ("fats", "<=", fats_max),
+        ):
+            if value is not None:
+                conditions.append(f"({nutrition_path}->>%s)::numeric {operator} %s")
+                params.extend([field, value])
+        if max_minutes is not None:
+            conditions.append("r.total_minutes <= %s")
+            params.append(max_minutes)
+        if micronutrient is not None:
+            nutrient_path = "r.calculated_nutrition_per_serving->'micronutrients_per_serving'->%s->>'amount'"
+            conditions.append(f"({nutrient_path})::numeric > 0")
+            params.append(micronutrient)
+            if micronutrient_min is not None:
+                conditions.append(f"({nutrient_path})::numeric >= %s")
+                params.extend([micronutrient, micronutrient_min])
+
+        where_sql = " AND ".join(conditions) if conditions else "TRUE"
+        eligible = conn.execute(
+            f"SELECT r.id FROM recipes r WHERE {where_sql} ORDER BY r.title LIMIT 1000",
+            params,
+        ).fetchall()
+        eligible_ids = [row["id"] for row in eligible]
+        if query and eligible_ids:
+            soft_preferences = [
+                value for value in [*(profile.get("dietary_preferences") or []), *(profile.get("cuisine_preferences") or [])]
+                if isinstance(value, str) and value.strip()
+            ]
+            try:
+                ranked = rank_eligible_recipes(conn, query, eligible_ids, soft_preferences=soft_preferences, limit=12)
+            except EmbeddingError as error:
+                raise HTTPException(status_code=503, detail=str(error)) from None
+            ordered_ids = [row["id"] for row in ranked]
+            similarity_by_id = {row["id"]: float(row["similarity"]) for row in ranked}
+        else:
+            ordered_ids = eligible_ids[:12]
+            similarity_by_id = {}
+
+        if not ordered_ids:
+            return {"recipes": [], "total_eligible": len(eligible_ids)}
+        rows = conn.execute(
+            "SELECT id, title, cuisine, meal_type, summary, total_minutes, difficulty, dietary_tags, calculated_nutrition_per_serving "
+            "FROM recipes WHERE id = ANY(%s)",
+            (ordered_ids,),
+        ).fetchall()
+        recipes_by_id = {row["id"]: row for row in rows}
+        results = []
+        for recipe_id in ordered_ids:
+            row = recipes_by_id.get(recipe_id)
+            if not row:
+                continue
+            nutrition = row["calculated_nutrition_per_serving"] or {}
+            results.append({
+                "id": row["id"], "title": row["title"], "cuisine": row["cuisine"],
+                "meal_type": row["meal_type"], "summary": row["summary"],
+                "total_minutes": row["total_minutes"], "difficulty": row["difficulty"],
+                "dietary_tags": row["dietary_tags"], "per_serving": nutrition.get("per_serving"),
+                "similarity": similarity_by_id.get(recipe_id),
+            })
+    return {"recipes": results, "total_eligible": len(eligible_ids)}
+
+
+# Load an owned generated recipe or catalog recipe and calculate nutrition in Python
+@app.get("/api/recipes/{recipe_id}")
+def get_recipe_details(recipe_id: str, servings: int | None = None, authorization: str | None = Header(default=None)):
+    user = get_authenticated_user(authorization)
+    if servings is not None and not 1 <= servings <= 20:
+        raise HTTPException(status_code=422, detail="Serving count must be between 1 and 20.")
+    from decimal import Decimal
+    from app.nutrition import NutritionDataIncomplete, calculate_ingredient_nutrition, calculate_recipe_nutrition
+
+    with get_conn() as conn:
+        generated = conn.execute(
+            "SELECT recipe_data FROM user_generated_recipes WHERE id::text = %s AND user_id = %s",
+            (recipe_id, user["id"]),
+        ).fetchone()
+        if generated:
+            recipe = dict(generated["recipe_data"])
+            base_servings = float(recipe["servings"])
+            requested_servings = base_servings if servings is None else float(servings)
+            source_ingredients = recipe.get("ingredients") or []
+            lines = [{
+                "line_number": line.get("line_number", index),
+                "ingredient_id": line.get("ingredient_id", line.get("id")),
+                "quantity_metric": line.get("quantity_metric", line.get("quantity")),
+                "unit_metric": line.get("unit_metric", line.get("unit")),
+                "quantity_status": line.get("quantity_status", "assumed"),
+                "note": line.get("note"),
+            } for index, line in enumerate(source_ingredients, start=1)]
+            try:
+                nutrition = calculate_ingredient_nutrition(conn, lines, base_servings, requested_servings)
+                nutrition["recipe_id"] = recipe_id
+            except NutritionDataIncomplete:
+                nutrition = None
+            scaled_by_line = {line["line_number"]: line for line in (nutrition or {}).get("scaled_ingredients", [])}
+            ingredients = []
+            for index, line in enumerate(source_ingredients, start=1):
+                normalized = dict(line)
+                line_number = line.get("line_number", index)
+                scaled = scaled_by_line.get(line_number)
+                normalized.update({
+                    "line_number": line_number,
+                    "ingredient_id": line.get("ingredient_id", line.get("id")),
+                    "quantity_metric": scaled["quantity_metric"] if scaled else line.get("quantity_metric", line.get("quantity")),
+                    "unit_metric": scaled["unit_metric"] if scaled else line.get("unit_metric", line.get("unit")),
+                })
+                ingredients.append(normalized)
+            recipe.update({
+                "servings": requested_servings,
+                "meal_type": recipe.get("meal_type", recipe.get("meal")),
+                "total_minutes": recipe.get("total_minutes", recipe.get("time")),
+                "difficulty": recipe.get("difficulty", recipe.get("difficulty_level")),
+                "source_url": None,
+                "source_attribution": recipe.get("source", "AI-generated from catalog recipes"),
+                "image_url": recipe.get("img"),
+            })
+            steps = [{
+                "step_number": step.get("step_number", step.get("step")),
+                "instruction": step.get("instruction", step.get("description")),
+                "minutes": step.get("minutes"),
+                "ingredient_ids": step.get("ingredient_ids", step.get("ingredients", [])),
+            } for step in recipe.get("preparation", [])]
+        else:
+            catalog_recipe = conn.execute(
+                "SELECT id, title, cuisine, meal_type, servings, summary, total_minutes, difficulty, dietary_tags, "
+                "source_url, source_attribution, image_url FROM recipes WHERE id = %s",
+                (recipe_id,),
+            ).fetchone()
+            if catalog_recipe is None:
+                raise HTTPException(status_code=404, detail="Recipe was not found.")
+            target_servings = catalog_recipe["servings"] if servings is None else servings
+            ingredient_rows = conn.execute(
+                "SELECT line_number, ingredient_id, name, quantity_metric, unit_metric, quantity_status, note "
+                "FROM recipe_ingredients WHERE recipe_id = %s ORDER BY line_number",
+                (recipe_id,),
+            ).fetchall()
+            steps = conn.execute(
+                "SELECT step_number, instruction, minutes, ingredient_ids FROM recipe_steps WHERE recipe_id = %s ORDER BY step_number",
+                (recipe_id,),
+            ).fetchall()
+            try:
+                nutrition = calculate_recipe_nutrition(conn, recipe_id, target_servings)
+            except NutritionDataIncomplete:
+                nutrition = None
+            factor = Decimal(str(target_servings)) / Decimal(str(catalog_recipe["servings"]))
+            ingredients = []
+            for row in ingredient_rows:
+                line = dict(row)
+                if line["quantity_metric"] is not None and line["unit_metric"] in {"g", "ml"}:
+                    line["quantity_metric"] = float(Decimal(str(line["quantity_metric"])) * factor)
+                ingredients.append(line)
+            recipe = dict(catalog_recipe)
+            recipe["servings"] = target_servings
+
+    macro_percentages = None
+    macro_grams_total = None
+    if nutrition:
+        per_serving = nutrition["per_serving"]
+        macro_energy = {
+            "protein": per_serving["protein"] * 4,
+            "carbs": per_serving["carbs"] * 4,
+            "fats": per_serving["fats"] * 9,
+        }
+        total_macro_energy = sum(macro_energy.values())
+        macro_percentages = {key: round(value / total_macro_energy * 100, 1) if total_macro_energy else 0 for key, value in macro_energy.items()}
+        macro_grams_total = round(sum(per_serving[name] for name in ("protein", "carbs", "fats")), 1)
+
+    return {
+        "recipe": dict(recipe),
+        "ingredients": [dict(row) for row in ingredients],
+        "steps": [dict(row) for row in steps],
+        "nutrition": nutrition,
+        "macro_percentages": macro_percentages,
+        "macro_grams_total": macro_grams_total,
+    }
+
+
+# Keep recommended meal time placeholders in the backend response shared by onboarding and profile
+RECOMMENDED_MEAL_TIMES = {"breakfast": "08:00", "lunch": "12:30", "dinner": "19:00", "snack_1": "10:30", "snack_2": "15:30", "snack_3": "17:00"}
 
 
 # Calculate suggested starting targets in Python from the current profile values
@@ -1136,7 +1918,7 @@ def recommend_nutrition_targets(
 ):
     get_authenticated_user(authorization)
     if data.age is None or data.gender is None or data.height_cm is None or data.weight_kg is None:
-        return {"ready": False, "calorie_target": None, "macronutrient_targets": {"protein": None, "carbs": None, "fats": None}}
+        return {"ready": False, "calorie_target": None, "macronutrient_targets": {"protein": None, "carbs": None, "fats": None}, "preferred_meal_times": RECOMMENDED_MEAL_TIMES}
 
     weight = float(data.weight_kg)
     height = float(data.height_cm)
@@ -1159,7 +1941,7 @@ def recommend_nutrition_targets(
         "carbs": round(calories * 0.40 / 4),
         "fats": round(calories * 0.30 / 9),
     }
-    return {"ready": True, "calorie_target": calories, "macronutrient_targets": macros, "bmi": round(bmi, 1)}
+    return {"ready": True, "calorie_target": calories, "macronutrient_targets": macros, "preferred_meal_times": RECOMMENDED_MEAL_TIMES, "bmi": round(bmi, 1)}
 
 
 # Suggest only food preferences and meal times the user chose to share
