@@ -16,7 +16,7 @@ type ChartInstance = { destroy: () => void }
 type ChartConstructor = new (canvas: HTMLCanvasElement, config: ApiObject) => ChartInstance
 
 function asDate(value: string | number | Date) { return new Date(value) }
-function dateLabel(value: string | number | Date) { return asDate(value).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) }
+function dateLabel(value: string | number | Date) { return asDate(value).toISOString().slice(0, 10) }
 function weightValue(value: number | string, unit: UnitPreference) { return unit === 'imperial' ? Number(value) * 2.20462 : Number(value) }
 function weightUnit(unit: UnitPreference) { return unit === 'imperial' ? 'lbs' : 'kg' }
 function number(value: number | string | null | undefined, digits = 1) { return Number(Number(value || 0).toFixed(digits)) }

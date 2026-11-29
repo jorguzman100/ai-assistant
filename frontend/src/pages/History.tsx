@@ -9,7 +9,7 @@ import WeightLogModal from '../components/WeightLogModal'
 
 const filters = [
   { key: 'all', label: 'All' }, { key: 'profile', label: 'Health profile' }, { key: 'privacy', label: 'Privacy & settings' },
-  { key: 'weight', label: 'Weight' }, { key: 'activity', label: 'Activity' }, { key: 'lifestyle', label: 'Lifestyle habits' },
+  { key: 'nutrition', label: 'Nutrition' }, { key: 'weight', label: 'Weight' }, { key: 'activity', label: 'Activity' }, { key: 'lifestyle', label: 'Lifestyle habits' },
 ]
 
 function displayWeight(value: number | null, unit: UnitPreference) {
@@ -45,6 +45,9 @@ function displayChangeValue(change: ApiObject, unit: UnitPreference) {
   if (change.label === 'Weight') return displayWeight(change.value, unit)
   if (change.label === 'Height') return displayHeight(change.value, unit)
   if (Array.isArray(change.value)) return change.value.join(', ')
+  if (change.field === 'macronutrient_targets' && change.value && typeof change.value === 'object') return Object.entries(change.value).filter(([, value]) => value != null).map(([key, value]) => `${key}: ${value} g`).join(', ') || '—'
+  if (change.field === 'preferred_meal_times' && change.value && typeof change.value === 'object') return Object.entries(change.value).filter(([, value]) => value).map(([key, value]) => `${key.replace(/_/g, ' ')} ${value}`).join(', ') || '—'
+  if (change.value && typeof change.value === 'object') return JSON.stringify(change.value)
   return change.value
 }
 
@@ -95,8 +98,9 @@ function History({ dataVersion, onNavigate, onDataChanged }: HistoryProps) {
           <thead><tr><th>Timestamp</th><th>Entry type</th><th>Updated log &amp; notes</th><th>Goal change</th><th>Metric change</th></tr></thead>
           <tbody>{visibleEvents.map((event, index) => {
             const date = new Date(event.when)
-            const dateText = date.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
-            const timeText = date.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', second: '2-digit' })
+            const timestamp = date.toISOString()
+            const dateText = timestamp.slice(0, 10)
+            const timeText = timestamp.slice(11)
             return <tr data-type={event.typeKey} key={`${event.typeKey}-${event.when}-${index}`}>
               <td className="ht-first ht-timestamp">{dateText}<span className="ht-time">{timeText}</span></td>
               <td><span className="ht-type"><span className="ht-type-icon">{event.icon}</span>{event.type}</span></td>

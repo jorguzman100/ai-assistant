@@ -117,11 +117,11 @@ def valid_email(value):
 @asynccontextmanager
 async def lifespan(app):
     bootstrap()
-    print("\033[96mWellnessAI services\033[0m", flush=True)
-    print(f"\033[92mFrontend  {FRONTEND_URL or 'https://localhost:5173'}\033[0m", flush=True)
-    print(f"\033[94mBackend   {BACKEND_URL or 'https://localhost:8000'}\033[0m", flush=True)
-    print("\033[95mMailpit   http://localhost:8025\033[0m", flush=True)
-    print("\033[90mPostgreSQL localhost:5432\033[0m", flush=True)
+    print("\033[1;32m[WellnessAI][READY]\033[0m Services", flush=True)
+    print(f"\033[1;32m[WellnessAI][WEB]\033[0m Frontend  {FRONTEND_URL or 'https://localhost:5173'}", flush=True)
+    print(f"\033[1;32m[WellnessAI][API]\033[0m Backend   {BACKEND_URL or 'https://localhost:8000'}", flush=True)
+    print("\033[1;32m[WellnessAI][MAIL]\033[0m Mailpit   http://localhost:8025", flush=True)
+    print("\033[1;32m[WellnessAI][DB]\033[0m PostgreSQL localhost:5432", flush=True)
     yield
 
 
@@ -250,6 +250,14 @@ class ProfileInput(BaseModel):
     outdoor_walking_minutes: int | None = Field(default=None, ge=0, le=32767)
     dietary_preferences: list[str] = Field(default_factory=list)
     dietary_restrictions: list[str] = Field(default_factory=list)
+    cuisine_preferences: list[str] = Field(default_factory=list)
+    disliked_ingredients: list[str] = Field(default_factory=list)
+    calorie_target: float | None = Field(default=None, ge=0, le=10000)
+    macronutrient_targets: dict[str, float | None] = Field(default_factory=dict)
+    meals_per_day: int | None = Field(default=None, ge=2, le=5)
+    snacks_per_day: int | None = Field(default=None, ge=0, le=3)
+    timezone: str | None = Field(default=None, max_length=80)
+    preferred_meal_times: dict[str, str | None] = Field(default_factory=dict)
     health_limitations: list[str] = Field(default_factory=list)
     unit_preference: Literal["metric", "imperial"] = "metric"
 
@@ -291,6 +299,15 @@ class ProfileUpdateInput(BaseModel):
     profile: ProfileInput | None = None
     goals: list[GoalInput] | None = None
     onboarding: bool = False
+
+
+class NutritionTargetRecommendationInput(BaseModel):
+    age: int | None = Field(default=None, ge=13, le=120)
+    gender: Literal["female", "male", "other", "prefer_not_to_say"] | None = None
+    height_cm: float | None = Field(default=None, gt=0, le=300)
+    weight_kg: float | None = Field(default=None, gt=0, le=700)
+    activity_level: Literal["sedentary", "light", "moderate", "active", "very_active"] | None = None
+    weight_goal_kg: float | None = Field(default=None, gt=0, le=700)
 
 
 class WeightLogInput(BaseModel):
@@ -1081,6 +1098,135 @@ def refresh_ai(authorization: str | None = Header(default=None)):
     }
 
 
+# Search only cuisine and ingredient labels already stored in the recipe catalog
+@app.get("/api/nutrition-preferences/options")
+def nutrition_preference_options(
+    field: Literal["cuisine", "ingredient"],
+    q: str = "",
+    authorization: str | None = Header(default=None),
+):
+    get_authenticated_user(authorization)
+    query = q.strip()
+    if not query:
+        return {"options": []}
+    if len(query) > 80:
+        raise HTTPException(status_code=422, detail="Search text must be 80 characters or fewer.")
+    pattern = f"%{query}%"
+    with get_conn() as conn:
+        if field == "cuisine":
+            rows = conn.execute(
+                "SELECT DISTINCT cuisine AS value FROM recipes WHERE cuisine IS NOT NULL AND btrim(cuisine) <> '' AND cuisine ILIKE %s ORDER BY cuisine LIMIT 10",
+                (pattern,),
+            ).fetchall()
+            options = [{"value": row["value"], "label": row["value"]} for row in rows]
+        else:
+            rows = conn.execute(
+                "SELECT id, name AS value FROM ingredients WHERE name ILIKE %s OR EXISTS (SELECT 1 FROM unnest(aliases) AS alias_values(alias_value) WHERE alias_value ILIKE %s) ORDER BY name LIMIT 10",
+                (pattern, pattern),
+            ).fetchall()
+            options = [{"value": row["value"], "label": row["value"], "id": row["id"]} for row in rows]
+    return {"options": options}
+
+
+# Calculate suggested starting targets in Python from the current profile values
+@app.post("/api/nutrition-targets/recommendations")
+def recommend_nutrition_targets(
+    data: NutritionTargetRecommendationInput,
+    authorization: str | None = Header(default=None),
+):
+    get_authenticated_user(authorization)
+    if data.age is None or data.gender is None or data.height_cm is None or data.weight_kg is None:
+        return {"ready": False, "calorie_target": None, "macronutrient_targets": {"protein": None, "carbs": None, "fats": None}}
+
+    weight = float(data.weight_kg)
+    height = float(data.height_cm)
+    age = int(data.age)
+    bmi = weight / (height / 100) ** 2
+    # Use the midpoint coefficient when the profile does not select male or female
+    gender_adjustment = 5 if data.gender == "male" else -161 if data.gender == "female" else -78
+    resting_calories = 10 * weight + 6.25 * height - 5 * age + gender_adjustment
+    activity_factors = {"sedentary": 1.2, "light": 1.375, "moderate": 1.55, "active": 1.725, "very_active": 1.9}
+    maintenance_calories = resting_calories * activity_factors.get(data.activity_level or "sedentary", 1.2)
+    calorie_adjustment = 0
+    if data.weight_goal_kg is not None and data.weight_goal_kg < weight and bmi >= 18.5:
+        calorie_adjustment = -500
+    elif data.weight_goal_kg is not None and data.weight_goal_kg > weight and bmi < 18.5:
+        calorie_adjustment = 250
+    calories = max(0, min(10000, round((maintenance_calories + calorie_adjustment) / 10) * 10))
+    # Convert the chosen 30/40/30 estimate split into grams for each macro
+    macros = {
+        "protein": round(calories * 0.30 / 4),
+        "carbs": round(calories * 0.40 / 4),
+        "fats": round(calories * 0.30 / 9),
+    }
+    return {"ready": True, "calorie_target": calories, "macronutrient_targets": macros, "bmi": round(bmi, 1)}
+
+
+# Suggest only food preferences and meal times the user chose to share
+@app.post("/api/nutrition-preferences/suggestions")
+def suggest_nutrition_preferences(authorization: str | None = Header(default=None)):
+    user = get_authenticated_user(authorization)
+    from app.ai import NUTRITION_PREFERENCE_PROMPT, NUTRITION_PREFERENCE_SCHEMA, generate_ai_response, validate_nutrition_preference_suggestions
+
+    with get_conn() as conn:
+        privacy = conn.execute("SELECT allow_ai_processing, ai_allowed_fields FROM privacy_settings WHERE user_id = %s", (user["id"],)).fetchone()
+        profile_row = conn.execute("SELECT * FROM health_profiles WHERE user_id = %s", (user["id"],)).fetchone()
+        history_rows = conn.execute("SELECT profile_snapshot FROM health_profile_history WHERE user_id = %s AND source_type = 'profile' ORDER BY recorded_at DESC LIMIT 10", (user["id"],)).fetchall()
+    if not privacy or not privacy["allow_ai_processing"]:
+        raise HTTPException(status_code=403, detail="Enable AI recommendations in Privacy & Settings first.")
+
+    allowed_fields = set(privacy["ai_allowed_fields"] or [])
+    preferences_allowed = "dietary_preferences" in allowed_fields or "preferences" in allowed_fields
+    restrictions_allowed = "dietary_restrictions" in allowed_fields or "restrictions" in allowed_fields
+    profile = decrypt_row(profile_row, PROFILE_ENCRYPTED_FIELDS, PROFILE_NUMBER_FIELDS, PROFILE_JSON_FIELDS) or {}
+
+    def allowed_preferences(values):
+        extra = values.get("extra") if isinstance(values.get("extra"), dict) else {}
+        result = {}
+        if preferences_allowed:
+            for field in ("dietary_preferences", "cuisine_preferences", "disliked_ingredients"):
+                value = values.get(field, extra.get(field))
+                if value not in (None, [], {}):
+                    result[field] = value
+        if restrictions_allowed and values.get("dietary_restrictions"):
+            result["dietary_restrictions"] = values["dietary_restrictions"]
+        return result
+
+    preference_history = []
+    for row in history_rows:
+        try:
+            snapshot = json.loads(decrypt_value(row["profile_snapshot"]) or "{}")
+        except (json.JSONDecodeError, TypeError):
+            continue
+        prior = allowed_preferences(snapshot)
+        if prior:
+            preference_history.append(prior)
+    payload = {
+        "current_preferences": allowed_preferences(profile),
+        "preference_history": list(reversed(preference_history[:5])),
+    }
+    check_ai_refresh_limit(user["id"])
+    result, _, error = generate_ai_response(
+        payload,
+        system_prompt=NUTRITION_PREFERENCE_PROMPT,
+        response_schema=NUTRITION_PREFERENCE_SCHEMA,
+        response_name="wellnessai_nutrition_preferences",
+        response_validator=validate_nutrition_preference_suggestions,
+    )
+    if result is None:
+        raise HTTPException(status_code=503, detail=error or "Nutrition suggestions are temporarily unavailable.")
+    suggested_cuisines = result["cuisine_preferences"]
+    if suggested_cuisines:
+        with get_conn() as conn:
+            cuisine_rows = conn.execute(
+                "SELECT DISTINCT cuisine FROM recipes WHERE lower(cuisine) = ANY(%s)",
+                ([value.casefold() for value in suggested_cuisines],),
+            ).fetchall()
+        saved_cuisines = {row["cuisine"].casefold(): row["cuisine"] for row in cuisine_rows}
+        result["cuisine_preferences"] = [saved_cuisines[value.casefold()] for value in suggested_cuisines if value.casefold() in saved_cuisines]
+    return {"suggestions": result}
+
+
 # Return only the signed-in user's settings, consent history, and shared field catalog
 @app.get("/api/settings")
 def get_settings(authorization: str | None = Header(default=None)):
@@ -1293,15 +1439,37 @@ def profile_field_changes(before, after):
         ("water_goal_glasses", "Water goal"), ("meditation_minutes", "Meditation goal"),
         ("outdoor_minutes", "Outdoor goal"), ("walking_minutes", "Walking goal"),
         ("stress_baseline", "Stress baseline"), ("calm_minutes", "Calm goal"),
-        ("exercise_types", "Exercise types"), ("dietary_preferences", "Dietary preferences"),
-        ("dietary_restrictions", "Dietary restrictions"), ("health_limitations", "Health limitations"),
-        ("meals_per_day", "Meals per day"),
+        ("exercise_types", "Exercise types"),
+        ("dietary_preferences", "Dietary preferences"), ("dietary_restrictions", "Allergies and intolerances"),
+        ("health_limitations", "Health limitations"), ("meals_per_day", "Meals per day"),
     )
+    def has_value(value):
+        if value is None or value == "" or value == [] or value == {}:
+            return False
+        if isinstance(value, dict):
+            return any(has_value(item) for item in value.values())
+        return True
+
     changes = []
     for field, label in fields:
         old_value, new_value = before.get(field), after.get(field)
-        if old_value != new_value:
-            changes.append({"label": label, "value": new_value, "previous_value": old_value})
+        if old_value != new_value and (has_value(old_value) or has_value(new_value)):
+            change = {"field": field, "label": label, "value": new_value, "previous_value": old_value}
+            if field in {"dietary_preferences", "dietary_restrictions", "meals_per_day"}:
+                change["category"] = "nutrition"
+            changes.append(change)
+    nutrition_fields = (
+        ("cuisine_preferences", "Cuisine preferences"), ("disliked_ingredients", "Ingredients to avoid"),
+        ("calorie_target", "Daily calories"), ("macronutrient_targets", "Daily macronutrient targets"),
+        ("snacks_per_day", "Snacks per day"), ("timezone", "Time zone"),
+        ("preferred_meal_times", "Preferred meal times"),
+    )
+    before_extra = before.get("extra") if isinstance(before.get("extra"), dict) else {}
+    after_extra = after.get("extra") if isinstance(after.get("extra"), dict) else {}
+    for field, label in nutrition_fields:
+        old_value, new_value = before_extra.get(field), after_extra.get(field)
+        if old_value != new_value and (has_value(old_value) or has_value(new_value)):
+            changes.append({"field": field, "label": label, "value": new_value, "previous_value": old_value, "category": "nutrition"})
     return changes
 
 
@@ -1481,7 +1649,7 @@ def history(authorization: str | None = Header(default=None)):
     for consent in consents:
         consent_note = f"Policy v{consent['policy_version']}"
         if consent["revoked_at"]:
-            consent_note += f" · Revoked {consent['revoked_at'].strftime('%b %d, %Y %I:%M %p')}"
+            consent_note += f" · Revoked {consent['revoked_at'].isoformat()}"
         events.append({
             "when": consent["granted_at"], "type": "Privacy & settings", "typeKey": "privacy", "icon": "🔒",
             "changes": [{"label": "Consent", "value": f"{consent_labels.get(consent['consent_type'], consent['consent_type'])}: {'Granted' if consent['granted'] else 'Declined'}", "note": consent_note}],
@@ -1522,11 +1690,20 @@ def history(authorization: str | None = Header(default=None)):
         if profile_event["source_type"] == "baseline":
             events.append({"when": profile_event["recorded_at"], "typeKey": "baseline", "goalChanges": [], "metrics": [], "snapshotAt": profile_event["snapshot_at"], "changeSnapshot": stored_changes, "isBaseline": True})
         elif changes or has_calculation_changes:
-            events.append({
-                "when": profile_event["recorded_at"], "type": "Health profile", "typeKey": "profile", "icon": "🩺",
-                "changes": changes, "goal": None, "metrics": [],
-                "snapshotAt": profile_event["snapshot_at"], "changeSnapshot": stored_changes,
-            })
+            nutrition_changes = [change for change in changes if change.get("category") == "nutrition"]
+            profile_changes = [change for change in changes if change.get("category") != "nutrition"]
+            if nutrition_changes:
+                events.append({
+                    "when": profile_event["recorded_at"], "type": "Nutrition preferences", "typeKey": "nutrition", "icon": "🥗",
+                    "changes": nutrition_changes, "goal": None, "metrics": [],
+                    "snapshotAt": profile_event["snapshot_at"], "changeSnapshot": stored_changes,
+                })
+            if profile_changes or has_calculation_changes:
+                events.append({
+                    "when": profile_event["recorded_at"], "type": "Health profile", "typeKey": "profile", "icon": "🩺",
+                    "changes": profile_changes, "goal": None, "metrics": [],
+                    "snapshotAt": profile_event["snapshot_at"], "changeSnapshot": stored_changes,
+                })
 
     for goal_event in goal_history:
         snapshot = goal_event["goal_snapshot"] or {}
@@ -2035,6 +2212,8 @@ def get_profile(authorization: str | None = Header(default=None)):
         metric_history = conn.execute("SELECT * FROM health_metrics WHERE user_id = %s ORDER BY recorded_at DESC LIMIT 1", (user["id"],)).fetchone()
     consent_state = {row["consent_type"]: row["granted"] for row in consents}
     profile = decrypt_row(profile, PROFILE_ENCRYPTED_FIELDS, PROFILE_NUMBER_FIELDS, PROFILE_JSON_FIELDS) or {}
+    if isinstance(profile.get("extra"), dict):
+        profile.update(profile["extra"])
     goals = [decrypt_row(row, GOAL_ENCRYPTED_FIELDS, ("start_value", "target_value")) for row in goals]
     activity_entries = [decrypt_row(row, ("activity_type", "intensity", "duration_minutes", "note", "metric_snapshot"), ("duration_minutes",), ("metric_snapshot",)) for row in activity_rows]
     habit_entries = [decrypt_row(row, ("habit_type", "value", "unit", "note", "metric_snapshot"), ("value",), ("metric_snapshot",)) for row in habit_log_rows]
@@ -2231,14 +2410,54 @@ def update_profile(data: ProfileUpdateInput, authorization: str | None = Header(
                     (uuid.uuid4(), user["id"], consent_type, granted, now),
                 )
             conn.execute(
-                "INSERT INTO privacy_settings (user_id, allow_ai_processing, ai_allowed_fields) VALUES (%s, %s, %s) ON CONFLICT (user_id) DO UPDATE SET allow_ai_processing = EXCLUDED.allow_ai_processing, updated_at = now()",
+        "INSERT INTO privacy_settings (user_id, allow_ai_processing, ai_allowed_fields) VALUES (%s, %s, %s) ON CONFLICT (user_id) DO UPDATE SET allow_ai_processing = EXCLUDED.allow_ai_processing, updated_at = now()",
                 (user["id"], data.consents.ai_processing, ["height_cm", "weight_kg", "activity_level", "fitness_assessment", "dietary_preferences", "dietary_restrictions", "health_limitations", "goals"]),
             )
         if data.profile:
             profile = data.profile.model_dump()
+            macro_targets = profile.get("macronutrient_targets") or {}
+            if set(macro_targets) - {"protein", "carbs", "fats"}:
+                raise HTTPException(status_code=422, detail="Use protein, carbohydrates, and fat nutrition targets.")
+            if any(value is not None and (value < 0 or value > 10000) for value in macro_targets.values()):
+                raise HTTPException(status_code=422, detail="Nutrition targets must be between 0 and 10000.")
+            meal_time_fields = {"breakfast", "lunch", "dinner", "snack_1", "snack_2", "snack_3"}
+            meal_times = profile.get("preferred_meal_times") or {}
+            if set(meal_times) - meal_time_fields or any(value not in (None, "") and not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", value) for value in meal_times.values()):
+                raise HTTPException(status_code=422, detail="Meal times must use the 24-hour ISO time format.")
+            profile["macronutrient_targets"] = {key: macro_targets.get(key) for key in ("protein", "carbs", "fats")}
+            profile["preferred_meal_times"] = {key: meal_times.get(key) or None for key in sorted(meal_time_fields)}
+            profile["extra"] = {
+                key: profile[key] for key in (
+                    "cuisine_preferences", "disliked_ingredients", "calorie_target",
+                    "macronutrient_targets", "snacks_per_day", "timezone", "preferred_meal_times",
+                )
+            }
             conn.execute("UPDATE users SET unit_preference = %s, updated_at = now() WHERE id = %s", (profile.pop("unit_preference"), user["id"]))
             existing_profile_row = conn.execute("SELECT * FROM health_profiles WHERE user_id = %s", (user["id"],)).fetchone()
             before_profile = decrypt_row(existing_profile_row, PROFILE_ENCRYPTED_FIELDS, PROFILE_NUMBER_FIELDS, PROFILE_JSON_FIELDS) or {}
+            previous_extra = before_profile.get("extra") if isinstance(before_profile.get("extra"), dict) else {}
+            previous_cuisines = before_profile.get("cuisine_preferences", previous_extra.get("cuisine_preferences", [])) or []
+            previous_ingredients = before_profile.get("disliked_ingredients", previous_extra.get("disliked_ingredients", [])) or []
+            new_cuisines = [value.casefold() for value in profile["cuisine_preferences"] if value.casefold() not in {item.casefold() for item in previous_cuisines}]
+            new_ingredients = [value.casefold() for value in profile["disliked_ingredients"] if value.casefold() not in {item.casefold() for item in previous_ingredients}]
+            if new_cuisines:
+                valid_cuisines = {
+                    row["value"] for row in conn.execute(
+                        "SELECT DISTINCT lower(cuisine) AS value FROM recipes WHERE lower(cuisine) = ANY(%s)",
+                        (new_cuisines,),
+                    ).fetchall()
+                }
+                if set(new_cuisines) - valid_cuisines:
+                    raise HTTPException(status_code=422, detail="Choose cuisine preferences from the recipe catalog.")
+            if new_ingredients:
+                valid_ingredients = {
+                    row["value"] for row in conn.execute(
+                        "SELECT lower(name) AS value FROM ingredients WHERE lower(name) = ANY(%s)",
+                        (new_ingredients,),
+                    ).fetchall()
+                }
+                if set(new_ingredients) - valid_ingredients:
+                    raise HTTPException(status_code=422, detail="Choose ingredients to avoid from the ingredient catalog.")
             is_new_profile = existing_profile_row is None
             baseline = {
                 "initial_age": profile["initial_age"], "initial_gender": profile["initial_gender"],
@@ -2272,9 +2491,10 @@ def update_profile(data: ProfileUpdateInput, authorization: str | None = Header(
                 baseline["initial_activity_level"], baseline["initial_weekly_activity_sessions"],
                 baseline["initial_endurance_run_minutes"], baseline["initial_endurance_walk_minutes"],
                 baseline["initial_strength_pushups"], baseline["initial_strength_squats"],
+                profile["meals_per_day"], profile["extra"],
             )
             conn.execute(
-                "INSERT INTO health_profiles (age, gender, height_cm, weight_kg, occupation_type, activity_level, weekly_activity_sessions, avg_session_length, fitness_level, endurance_run_minutes, endurance_walk_minutes, strength_pushups, strength_squats, preferred_environment, preferred_time_of_day, exercise_types, avg_sleep_hours, water_goal_glasses, meditation_minutes, outdoor_minutes, walking_minutes, dietary_preferences, dietary_restrictions, health_limitations, user_id, initial_age, initial_gender, initial_height_cm, initial_weight_kg, initial_activity_level, initial_weekly_activity_sessions, initial_endurance_run_minutes, initial_endurance_walk_minutes, initial_strength_pushups, initial_strength_squats) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT (user_id) DO UPDATE SET age = EXCLUDED.age, gender = EXCLUDED.gender, height_cm = EXCLUDED.height_cm, weight_kg = EXCLUDED.weight_kg, occupation_type = EXCLUDED.occupation_type, activity_level = EXCLUDED.activity_level, weekly_activity_sessions = EXCLUDED.weekly_activity_sessions, avg_session_length = EXCLUDED.avg_session_length, fitness_level = EXCLUDED.fitness_level, endurance_run_minutes = EXCLUDED.endurance_run_minutes, endurance_walk_minutes = EXCLUDED.endurance_walk_minutes, strength_pushups = EXCLUDED.strength_pushups, strength_squats = EXCLUDED.strength_squats, preferred_environment = EXCLUDED.preferred_environment, preferred_time_of_day = EXCLUDED.preferred_time_of_day, exercise_types = EXCLUDED.exercise_types, avg_sleep_hours = EXCLUDED.avg_sleep_hours, water_goal_glasses = EXCLUDED.water_goal_glasses, meditation_minutes = EXCLUDED.meditation_minutes, outdoor_minutes = EXCLUDED.outdoor_minutes, walking_minutes = EXCLUDED.walking_minutes, dietary_preferences = EXCLUDED.dietary_preferences, dietary_restrictions = EXCLUDED.dietary_restrictions, health_limitations = EXCLUDED.health_limitations, initial_age = COALESCE(EXCLUDED.initial_age, health_profiles.initial_age), initial_gender = COALESCE(EXCLUDED.initial_gender, health_profiles.initial_gender), initial_height_cm = COALESCE(EXCLUDED.initial_height_cm, health_profiles.initial_height_cm), initial_weight_kg = COALESCE(EXCLUDED.initial_weight_kg, health_profiles.initial_weight_kg), initial_activity_level = COALESCE(EXCLUDED.initial_activity_level, health_profiles.initial_activity_level), initial_weekly_activity_sessions = COALESCE(EXCLUDED.initial_weekly_activity_sessions, health_profiles.initial_weekly_activity_sessions), initial_endurance_run_minutes = COALESCE(EXCLUDED.initial_endurance_run_minutes, health_profiles.initial_endurance_run_minutes), initial_endurance_walk_minutes = COALESCE(EXCLUDED.initial_endurance_walk_minutes, health_profiles.initial_endurance_walk_minutes), initial_strength_pushups = COALESCE(EXCLUDED.initial_strength_pushups, health_profiles.initial_strength_pushups), initial_strength_squats = COALESCE(EXCLUDED.initial_strength_squats, health_profiles.initial_strength_squats), updated_at = now()",
+                "INSERT INTO health_profiles (age, gender, height_cm, weight_kg, occupation_type, activity_level, weekly_activity_sessions, avg_session_length, fitness_level, endurance_run_minutes, endurance_walk_minutes, strength_pushups, strength_squats, preferred_environment, preferred_time_of_day, exercise_types, avg_sleep_hours, water_goal_glasses, meditation_minutes, outdoor_minutes, walking_minutes, dietary_preferences, dietary_restrictions, health_limitations, user_id, initial_age, initial_gender, initial_height_cm, initial_weight_kg, initial_activity_level, initial_weekly_activity_sessions, initial_endurance_run_minutes, initial_endurance_walk_minutes, initial_strength_pushups, initial_strength_squats, meals_per_day, extra) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT (user_id) DO UPDATE SET age = EXCLUDED.age, gender = EXCLUDED.gender, height_cm = EXCLUDED.height_cm, weight_kg = EXCLUDED.weight_kg, occupation_type = EXCLUDED.occupation_type, activity_level = EXCLUDED.activity_level, weekly_activity_sessions = EXCLUDED.weekly_activity_sessions, avg_session_length = EXCLUDED.avg_session_length, fitness_level = EXCLUDED.fitness_level, endurance_run_minutes = EXCLUDED.endurance_run_minutes, endurance_walk_minutes = EXCLUDED.endurance_walk_minutes, strength_pushups = EXCLUDED.strength_pushups, strength_squats = EXCLUDED.strength_squats, preferred_environment = EXCLUDED.preferred_environment, preferred_time_of_day = EXCLUDED.preferred_time_of_day, exercise_types = EXCLUDED.exercise_types, avg_sleep_hours = EXCLUDED.avg_sleep_hours, water_goal_glasses = EXCLUDED.water_goal_glasses, meditation_minutes = EXCLUDED.meditation_minutes, outdoor_minutes = EXCLUDED.outdoor_minutes, walking_minutes = EXCLUDED.walking_minutes, dietary_preferences = EXCLUDED.dietary_preferences, dietary_restrictions = EXCLUDED.dietary_restrictions, health_limitations = EXCLUDED.health_limitations, initial_age = COALESCE(EXCLUDED.initial_age, health_profiles.initial_age), initial_gender = COALESCE(EXCLUDED.initial_gender, health_profiles.initial_gender), initial_height_cm = COALESCE(EXCLUDED.initial_height_cm, health_profiles.initial_height_cm), initial_weight_kg = COALESCE(EXCLUDED.initial_weight_kg, health_profiles.initial_weight_kg), initial_activity_level = COALESCE(EXCLUDED.initial_activity_level, health_profiles.initial_activity_level), initial_weekly_activity_sessions = COALESCE(EXCLUDED.initial_weekly_activity_sessions, health_profiles.initial_weekly_activity_sessions), initial_endurance_run_minutes = COALESCE(EXCLUDED.initial_endurance_run_minutes, health_profiles.initial_endurance_run_minutes), initial_endurance_walk_minutes = COALESCE(EXCLUDED.initial_endurance_walk_minutes, health_profiles.initial_endurance_walk_minutes), initial_strength_pushups = COALESCE(EXCLUDED.initial_strength_pushups, health_profiles.initial_strength_pushups), initial_strength_squats = COALESCE(EXCLUDED.initial_strength_squats, health_profiles.initial_strength_squats), meals_per_day = EXCLUDED.meals_per_day, extra = EXCLUDED.extra, updated_at = now()",
                 tuple(value if index == 24 else encrypt_value(json.dumps(value, separators=(",", ":")) if isinstance(value, (list, dict)) else value) for index, value in enumerate(values)),
             )
             profile_history_id = record_profile_history(conn, user["id"], source_type="profile")

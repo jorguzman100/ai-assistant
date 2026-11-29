@@ -42,7 +42,7 @@ const aiFieldLabels: Record<string, string> = {
 }
 
 function dateLabel(value: string | number | Date) {
-  return new Date(value).toLocaleString('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' })
+  return new Date(value).toISOString()
 }
 
 function readDraft(data: ApiObject): ApiObject {

@@ -11,7 +11,7 @@ const activityIcons: Record<string, string> = { walk: '🚶', run: '🏃', cycle
 const aiGoalLabels: Record<string, string> = { weight_loss: 'Weight loss', muscle_gain: 'Muscle gain', endurance: 'Endurance', activity_level: 'Activity level', habits: 'Habits' }
 
 function dateValue(value: string) {
-  return new Date(value).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
+  return new Date(value).toISOString().slice(0, 10)
 }
 
 function displayWeight(value: number, unit: UnitPreference) {
@@ -175,7 +175,7 @@ function Dashboard({ user, dataVersion, onDataChanged, onNavigate }: DashboardPr
           </div>}
         </div>
       </div>
-      <div className="card mb-24"><div className="card-header"><div className="card-title">🏆 Achievements</div><span className="badge badge-success">{unlocked}/{achievements.length} unlocked</span></div><div className="ach-bar">{achievements.map((achievement) => <span className={`ach-pill ${achievement.reached ? 'reached' : ''}`} data-topic={achievement.topic} data-tip={achievement.description} title={achievement.reached && achievement.achieved_at ? `Unlocked ${new Date(achievement.achieved_at).toLocaleDateString()}` : achievement.description} aria-label={`${achievement.title}: ${achievement.reached ? 'unlocked' : 'locked'}. ${achievement.description}`} key={achievement.id}>{achievement.reached ? '' : <span className="ap-lock">🔒</span>}<span className="ap-ico">{achievement.icon}</span>{achievement.title}</span>)}</div></div>
+      <div className="card mb-24"><div className="card-header"><div className="card-title">🏆 Achievements</div><span className="badge badge-success">{unlocked}/{achievements.length} unlocked</span></div><div className="ach-bar">{achievements.map((achievement) => <span className={`ach-pill ${achievement.reached ? 'reached' : ''}`} data-topic={achievement.topic} data-tip={achievement.description} title={achievement.reached && achievement.achieved_at ? `Unlocked ${new Date(achievement.achieved_at).toISOString().slice(0, 10)}` : achievement.description} aria-label={`${achievement.title}: ${achievement.reached ? 'unlocked' : 'locked'}. ${achievement.description}`} key={achievement.id}>{achievement.reached ? '' : <span className="ap-lock">🔒</span>}<span className="ap-ico">{achievement.icon}</span>{achievement.title}</span>)}</div></div>
       <div className="ai-section">
         <div className="ai-head">
           <div className="ai-title"><span className="ai-title-icon">✨</span> AI Insights</div>

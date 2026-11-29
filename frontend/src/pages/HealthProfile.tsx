@@ -9,8 +9,8 @@ import LifestyleLogModal from '../components/LifestyleLogModal'
 import WeightLogModal from '../components/WeightLogModal'
 
 const chipOptions: Record<string, string[]> = {
-  dietary_preferences: ['vegetarian', 'vegan', 'pescatarian', 'keto', 'high_protein', 'mediterranean'],
-  dietary_restrictions: ['dairy_free', 'gluten_free', 'nut_free', 'egg_free', 'shellfish_free', 'soy_free'],
+  dietary_preferences: ['vegetarian', 'vegan', 'pescatarian', 'keto', 'mediterranean', 'flexitarian', 'paleo', 'low_carb', 'high_protein', 'dash', 'low_fodmap', 'gluten_free', 'dairy_free', 'plant_based', 'whole30'],
+  dietary_restrictions: ['milk', 'lactose', 'eggs', 'peanuts', 'tree_nuts', 'wheat', 'soy', 'fish', 'shellfish', 'sesame', 'mustard'],
   health_limitations: ['knee_injury', 'back_injury', 'shoulder_injury', 'asthma'],
 }
 const habitSpecs = [
@@ -20,6 +20,9 @@ const habitSpecs = [
   ['meditation_minutes', '🧘', 'Meditation', 'minutes/day', 15],
 ] as const
 const optionLabels: Record<string, string> = { '15_30': '15–30 min', '30_60': '30–60 min', '60_plus': '60+ min' }
+const timezoneOptions = typeof Intl.supportedValuesOf === 'function' ? Intl.supportedValuesOf('timeZone') : ['Europe/Tallinn', 'Europe/London', 'America/New_York', 'Asia/Tokyo']
+const mealTimeFields = [['breakfast', 'Breakfast'], ['lunch', 'Lunch'], ['dinner', 'Dinner'], ['snack_1', 'Snack 1'], ['snack_2', 'Snack 2'], ['snack_3', 'Snack 3']]
+const recommendedMealTimes: Record<string, string> = { breakfast: '08:00', lunch: '12:30', dinner: '19:00', snack_1: '10:30', snack_2: '15:30', snack_3: '17:00' }
 
 // Read database arrays safely when older rows contain their string representation
 function safeList(value: unknown): string[] {
@@ -44,6 +47,11 @@ function defaultForm(data: ApiObject): ProfileForm {
     avg_sleep_hours: profile.avg_sleep_hours ?? '', water_goal_glasses: profile.water_goal_glasses ?? '',
     outdoor_walking_minutes: profile.outdoor_minutes ?? profile.walking_minutes ?? '', meditation_minutes: profile.meditation_minutes ?? '',
     dietary_preferences: safeList(profile.dietary_preferences), dietary_restrictions: safeList(profile.dietary_restrictions),
+    cuisine_preferences: safeList(profile.cuisine_preferences), disliked_ingredients: safeList(profile.disliked_ingredients),
+    calorie_target: profile.calorie_target ?? '',
+    macronutrient_targets: profile.macronutrient_targets ?? { protein: '', carbs: '', fats: '' },
+    meals_per_day: profile.meals_per_day ?? '', snacks_per_day: profile.snacks_per_day ?? '',
+    timezone: profile.timezone ?? '', preferred_meal_times: profile.preferred_meal_times ?? {},
     health_limitations: safeList(profile.health_limitations), weekly_activity_sessions: profile.weekly_activity_sessions ?? '',
     initial_weekly_activity_sessions: profile.initial_weekly_activity_sessions ?? profile.weekly_activity_sessions ?? '',
     exercise_types: safeList(profile.exercise_types), avg_session_length: profile.avg_session_length ?? '', fitness_level: profile.fitness_level ?? '',
@@ -94,6 +102,12 @@ function HealthProfile({ onDataChanged, onNavigate, profileSection }: HealthProf
   const [error, setError] = useState('')
   const [message, setMessage] = useState('')
   const [customChip, setCustomChip] = useState<Record<string, string>>({})
+  const [catalogSearch, setCatalogSearch] = useState({ cuisine: '', ingredient: '' })
+  const [catalogOptions, setCatalogOptions] = useState<Record<string, Array<{ value: string; label: string }>>>({ cuisine: [], ingredient: [] })
+  const [catalogErrors, setCatalogErrors] = useState<Record<string, string>>({ cuisine: '', ingredient: '' })
+  const [nutritionTargets, setNutritionTargets] = useState<ApiObject | null>(null)
+  const [timezoneSearch, setTimezoneSearch] = useState('')
+  const [timezoneSearchOpen, setTimezoneSearchOpen] = useState(false)
   const [scrolledSection, setScrolledSection] = useState('')
   const [menuOpen, setMenuOpen] = useState(false)
   const [modal, setModal] = useState('')
@@ -110,6 +124,7 @@ function HealthProfile({ onDataChanged, onNavigate, profileSection }: HealthProf
       setSavedUnit(result.unit_preference || 'metric')
       setForm(initial)
       setSavedForm(JSON.parse(JSON.stringify(initial)))
+      setTimezoneSearch(initial.timezone || '')
     } catch (loadError) {
       setError(errorMessage(loadError))
     }
@@ -154,6 +169,41 @@ function HealthProfile({ onDataChanged, onNavigate, profileSection }: HealthProf
 
   useEffect(() => { loadProfile() }, [])
   useEffect(() => {
+    let cancelled = false
+    const timers = (Object.entries(catalogSearch) as Array<[string, string]>).map(([field, query]) => {
+      if (!query.trim()) {
+        setCatalogOptions((current) => ({ ...current, [field]: [] }))
+        setCatalogErrors((current) => ({ ...current, [field]: '' }))
+        return null
+      }
+      return window.setTimeout(() => {
+        api(`/api/nutrition-preferences/options?field=${field}&q=${encodeURIComponent(query.trim())}`)
+          .then((result) => { if (!cancelled) { setCatalogOptions((current) => ({ ...current, [field]: result.options || [] })); setCatalogErrors((current) => ({ ...current, [field]: '' })) } })
+          .catch(() => { if (!cancelled) { setCatalogOptions((current) => ({ ...current, [field]: [] })); setCatalogErrors((current) => ({ ...current, [field]: 'Could not search the catalog. Try again.' })) } })
+      }, 180)
+    }).filter((timer): timer is number => timer !== null)
+    return () => { cancelled = true; timers.forEach(window.clearTimeout) }
+  }, [catalogSearch.cuisine, catalogSearch.ingredient])
+  useEffect(() => {
+    if (!form) return
+    setNutritionTargets(null)
+    const weightGoal = form.enabled.weight_loss ? form.targets.weight_kg : null
+    const request = {
+      age: form.age || null,
+      gender: form.gender || null,
+      height_cm: form.height_cm || null,
+      weight_kg: form.weight_kg || null,
+      activity_level: form.activity_level || null,
+      weight_goal_kg: weightGoal || null,
+    }
+    const timer = window.setTimeout(() => {
+      api('/api/nutrition-targets/recommendations', { method: 'POST', body: JSON.stringify(request) })
+        .then(setNutritionTargets)
+        .catch(() => setNutritionTargets(null))
+    }, 180)
+    return () => window.clearTimeout(timer)
+  }, [form?.age, form?.gender, form?.height_cm, form?.weight_kg, form?.activity_level, form?.enabled.weight_loss, form?.targets.weight_kg])
+  useEffect(() => {
     if (!profileSection || !form || scrolledSection === profileSection) return
     window.setTimeout(() => document.getElementById(profileSection)?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 0)
     setScrolledSection(profileSection)
@@ -191,9 +241,10 @@ function HealthProfile({ onDataChanged, onNavigate, profileSection }: HealthProf
     delete payload.targets
     delete payload.enabled
     payload.unit_preference = unit
-    for (const name of ['age', 'height_cm', 'weight_kg', 'initial_weight_kg', 'avg_sleep_hours', 'water_goal_glasses', 'outdoor_walking_minutes', 'meditation_minutes', 'weekly_activity_sessions', 'initial_weekly_activity_sessions', 'endurance_run_minutes', 'endurance_walk_minutes', 'strength_pushups', 'strength_squats', 'initial_endurance_run_minutes', 'initial_endurance_walk_minutes', 'initial_strength_pushups', 'initial_strength_squats']) {
+    for (const name of ['age', 'height_cm', 'weight_kg', 'initial_weight_kg', 'avg_sleep_hours', 'water_goal_glasses', 'outdoor_walking_minutes', 'meditation_minutes', 'weekly_activity_sessions', 'initial_weekly_activity_sessions', 'endurance_run_minutes', 'endurance_walk_minutes', 'strength_pushups', 'strength_squats', 'initial_endurance_run_minutes', 'initial_endurance_walk_minutes', 'initial_strength_pushups', 'initial_strength_squats', 'calorie_target', 'meals_per_day', 'snacks_per_day']) {
       payload[name] = payload[name] === '' ? null : Number(payload[name])
     }
+    payload.macronutrient_targets = Object.fromEntries(['protein', 'carbs', 'fats'].map((name) => [name, payload.macronutrient_targets[name] === '' ? null : Number(payload.macronutrient_targets[name])]))
     for (const name of ['occupation_type', 'activity_level', 'avg_session_length', 'fitness_level', 'preferred_environment', 'preferred_time_of_day']) {
       if (!payload[name]) payload[name] = null
     }
@@ -262,9 +313,67 @@ function HealthProfile({ onDataChanged, onNavigate, profileSection }: HealthProf
     if (value !== '' && options.unitKind === 'height' && unit === 'imperial') value *= 2.54
     change(name, value === '' ? '' : Number(value.toFixed(1)))
   }} />}</div>
-  const updatedAt = profile.updated_at ? new Date(profile.updated_at).toLocaleString() : 'Not updated yet'
-  const sectionHead = (title: string, description: string, timestamp = profile.updated_at as string | undefined) => <div className="profile-section-head" style={{ alignItems: 'flex-end' }}><div><div className="profile-section-title"><span className="topic-dot" />{title}</div>{description && <div className="profile-section-desc">{description}</div>}</div><span className="muted" style={{ alignSelf: 'flex-end', paddingBottom: 2, fontSize: 11, fontWeight: 400, lineHeight: 1.3, textAlign: 'right', whiteSpace: 'nowrap' }}>{timestamp ? `Last updated ${new Date(timestamp).toLocaleString()}` : `Last updated ${updatedAt}`}</span></div>
-  const chips = (fieldName: string) => <><div className="chip-grid" data-topic={fieldName === 'exercise_types' ? 'activity' : 'lifestyle'}>{[...new Set([...(chipOptions[fieldName] || ['cardio', 'strength', 'flexibility', 'sports']), ...safeList(form[fieldName])])].map((value) => <label className="chip" key={value}><input type="checkbox" checked={safeList(form[fieldName]).includes(value)} onChange={() => toggleChip(fieldName, value)} /><span>{value.replace(/_/g, ' ')}</span></label>)}</div>{fieldName !== 'exercise_types' && <div className="chip-add-row"><input type="text" className="chip-add-input" placeholder="Add custom…" value={customChip[fieldName] || ''} onChange={(event) => setCustomChip((current) => ({ ...current, [fieldName]: event.target.value }))} /><button type="button" className="btn btn-ghost btn-xs" onClick={() => addChip(fieldName)}>+ Add</button></div>}</>
+  const updatedAt = profile.updated_at ? new Date(profile.updated_at).toISOString() : 'Not updated yet'
+  const timezoneMatches = timezoneOptions.filter((zone) => zone.toLowerCase().includes(timezoneSearch.trim().toLowerCase()) || zone.replace(/_/g, ' ').toLowerCase().includes(timezoneSearch.trim().toLowerCase())).slice(0, 8)
+  const sectionHead = (title: string, description: string, timestamp = profile.updated_at as string | undefined) => <div className="profile-section-head" style={{ alignItems: 'flex-end' }}><div><div className="profile-section-title"><span className="topic-dot" />{title}</div>{description && <div className="profile-section-desc">{description}</div>}</div><span className="muted" style={{ alignSelf: 'flex-end', paddingBottom: 2, fontSize: 11, fontWeight: 400, lineHeight: 1.3, textAlign: 'right', whiteSpace: 'nowrap' }}>{timestamp ? `Last updated ${new Date(timestamp).toISOString()}` : `Last updated ${updatedAt}`}</span></div>
+  const chips = (fieldName: string) => <><div className="chip-grid" data-topic={fieldName === 'exercise_types' ? 'activity' : ['dietary_preferences', 'dietary_restrictions'].includes(fieldName) ? 'nutrition' : 'lifestyle'}>{[...new Set([...(chipOptions[fieldName] || ['cardio', 'strength', 'flexibility', 'sports']), ...safeList(form[fieldName])])].map((value) => <label className="chip" key={value}><input type="checkbox" checked={safeList(form[fieldName]).includes(value)} onChange={() => toggleChip(fieldName, value)} /><span>{value.replace(/_/g, ' ')}</span></label>)}</div>{fieldName !== 'exercise_types' && <div className="chip-add-row"><input type="text" className="chip-add-input" placeholder="Add custom…" value={customChip[fieldName] || ''} onChange={(event) => setCustomChip((current) => ({ ...current, [fieldName]: event.target.value }))} /><button type="button" className="btn btn-ghost btn-xs" onClick={() => addChip(fieldName)}>+ Add</button></div>}</>
+  const catalogChipField = (fieldName: string, label: string, catalogType: 'cuisine' | 'ingredient') => {
+    const selected = safeList(form[fieldName])
+    const query = catalogSearch[catalogType]
+    const options = catalogOptions[catalogType] || []
+    const matches = options.filter((option) => !selected.includes(option.value))
+
+    return (
+      <div className="pf-field span-2 catalog-field">
+        <label htmlFor={'profile-catalog-' + fieldName}>{label}</label>
+        <div className="chip-grid" data-topic="nutrition">
+          {selected.map((value) => (
+            <label className="chip" key={value}>
+              <input type="checkbox" checked onChange={() => toggleChip(fieldName, value)} />
+              <span>{value.replace(/_/g, ' ')}</span>
+            </label>
+          ))}
+        </div>
+        <div className="catalog-search-wrap">
+          <input
+            id={'profile-catalog-' + fieldName}
+            type="text"
+            className="catalog-search-input"
+            value={query}
+            placeholder={catalogType === 'cuisine' ? 'Search cuisines in the recipe catalog' : 'Search ingredients in the catalog'}
+            onChange={(event) => setCatalogSearch((current) => ({ ...current, [catalogType]: event.target.value }))}
+            onBlur={(event) => {
+              const field = event.currentTarget.closest('.catalog-field')
+              if (event.relatedTarget && field?.contains(event.relatedTarget as Node)) return
+              setCatalogSearch((current) => ({ ...current, [catalogType]: '' }))
+            }}
+          />
+        </div>
+        {query.trim() && (
+          <div className="catalog-suggestions" role="listbox">
+            {catalogErrors[catalogType]
+              ? <span>{catalogErrors[catalogType]}</span>
+              : matches.length
+                ? matches.map((option) => (
+                  <button
+                    type="button"
+                    role="option"
+                    key={option.value}
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={() => {
+                      toggleChip(fieldName, option.value)
+                      setCatalogSearch((current) => ({ ...current, [catalogType]: '' }))
+                    }}
+                  >
+                    {option.label}
+                  </button>
+                ))
+                : <span>No matching items in the catalog</span>}
+          </div>
+        )}
+      </div>
+    )
+  }
   const goalCard = (name: string, title: string, rows: ReactNode) => <div className="goal-form-card" data-goal={name}><div className="goal-form-head"><div className="goal-form-title">{title}</div><label style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 400, margin: 0, cursor: 'pointer' }}><input type="checkbox" checked={!!form.enabled[name]} onChange={() => toggleGoal(name)} style={{ width: 'auto' }} /><span>Enable goal</span></label></div>{form.enabled[name] && <div className="goal-inputs" style={{ display: 'grid' }}>{rows}</div>}</div>
 
   return <>
@@ -276,7 +385,22 @@ function HealthProfile({ onDataChanged, onNavigate, profileSection }: HealthProf
       <div className="profile-section" data-topic="general">{sectionHead('Basic demographics', '')}<div className="profile-form-grid">{field('Age', 'age', { min: 13, max: 120, required: true })}{field('Gender', 'gender', { choices: ['female', 'male', 'other', 'prefer_not_to_say'], required: true })}</div></div>
       <div className="profile-section" data-topic="bmi">{sectionHead('Physical metrics', '', data.latest_metric?.recorded_at || profile.updated_at)}<div className="profile-form-grid">{field(`Height (${unit === 'metric' ? 'cm' : 'in'})`, 'height_cm', { min: 0.1, step: 0.1, unitKind: 'height', required: true })}{field(`Current weight (${unit === 'metric' ? 'kg' : 'lbs'})`, 'weight_kg', { min: 0.1, step: 0.1, unitKind: 'weight', required: true })}</div></div>
       <div className="profile-section" data-topic="lifestyle">{sectionHead('Lifestyle indicators', '', details.habits?.map((habit: ApiObject) => habit.last_logged_at).filter(Boolean).sort().slice(-1)[0] || profile.updated_at)}<div className="profile-form-grid">{field('Occupation type', 'occupation_type', { choices: ['desk_job', 'active_job', 'mixed', 'student', 'retired', 'other'] })}{field('Activity level', 'activity_level', { choices: ['sedentary', 'light', 'moderate', 'active', 'very_active'] })}{habitSpecs.map(([name, icon, label, unitLabel]) => { const habit = details.habits?.find((item: ApiObject) => item.metric === name); const avg = habit?.entries ? Number(habit.current).toFixed(1) : 'No logs yet'; return <div className="pf-field" key={name}><label>{icon} {label}</label><output style={{ display: 'block', padding: '11px 14px', border: '1px solid var(--border)', borderRadius: 'var(--radius-xs)', background: 'var(--surface-2)', color: 'var(--text)' }}>{avg}{habit?.entries ? ` ${unitLabel}` : ''}</output><div className="profile-section-desc">{habit?.entries ? `${habit.entries} logged value${habit.entries === 1 ? '' : 's'}` : 'Log this habit to see its average'}</div></div> })}</div></div>
-      <div className="profile-section" data-topic="lifestyle">{sectionHead('Dietary preferences & restrictions', '')}<div className="profile-form-grid"><div className="pf-field span-2"><label>Dietary preferences</label>{chips('dietary_preferences')}</div><div className="pf-field span-2"><label>Dietary restrictions</label>{chips('dietary_restrictions')}</div></div></div>
+      <div className="profile-section" data-topic="nutrition">{sectionHead('Food preferences', '')}<div className="profile-form-grid"><div className="pf-field span-2"><label>Dietary preferences</label>{chips('dietary_preferences')}</div>{catalogChipField('cuisine_preferences', 'Cuisine preferences', 'cuisine')}{catalogChipField('disliked_ingredients', 'Ingredients to avoid', 'ingredient')}</div></div>
+      <div className="profile-section" data-topic="nutrition">{sectionHead('Restrictions', 'Select known allergies and intolerances; only saved selections are used.')}<div className="profile-form-grid"><div className="pf-field span-2"><label>Allergies and intolerances</label>{chips('dietary_restrictions')}</div></div></div>
+      <div className="profile-section" data-topic="nutrition">{sectionHead('Daily nutrition targets', 'Recommended values use your profile and activity; macros use a 30/40/30 split.')}<div className="nutrition-target-group"><h4 className="nutrition-group-title">Calories and macronutrients</h4><div className="profile-form-grid"><div className="pf-field"><label>Calories (kcal)</label><input type="number" min="0" max="10000" placeholder={nutritionTargets?.calorie_target == null ? undefined : String(nutritionTargets.calorie_target)} value={form.calorie_target} onChange={(event) => change('calorie_target', event.target.value === '' ? '' : Number(event.target.value))} /></div>{[['protein', 'Protein (g)'], ['carbs', 'Carbohydrates (g)'], ['fats', 'Fat (g)']].map(([key, label]) => <div className="pf-field" key={key}><label>{label}</label><input type="number" min="0" max="10000" placeholder={nutritionTargets?.macronutrient_targets?.[key] == null ? undefined : String(nutritionTargets.macronutrient_targets[key])} value={form.macronutrient_targets[key] ?? ''} onChange={(event) => change('macronutrient_targets', { ...form.macronutrient_targets, [key]: event.target.value === '' ? '' : Number(event.target.value) })} /></div>)}</div></div></div>
+      <div className="profile-section" data-topic="nutrition">{sectionHead('Meal schedule', '')}
+        <div className="nutrition-panel-section"><h4 className="nutrition-panel-subtitle">Meals and snacks per day</h4><div className="profile-form-grid">
+          <div className="pf-field"><label htmlFor="profile-meals-per-day">Meals per day</label><select id="profile-meals-per-day" value={form.meals_per_day} onChange={(event) => change('meals_per_day', event.target.value === '' ? '' : Number(event.target.value))}><option value="">— Select —</option>{[2, 3, 4, 5].map((value) => <option key={value} value={value}>{value}</option>)}</select></div>
+          <div className="pf-field"><label htmlFor="profile-snacks-per-day">Snacks per day</label><select id="profile-snacks-per-day" value={form.snacks_per_day} onChange={(event) => change('snacks_per_day', event.target.value === '' ? '' : Number(event.target.value))}><option value="">— Select —</option>{[0, 1, 2, 3].map((value) => <option key={value} value={value}>{value}</option>)}</select></div>
+          <div className="pf-field timezone-search-field"><label htmlFor="profile-timezone">Time zone</label><div className="timezone-search-wrap">
+            <input id="profile-timezone" type="text" value={timezoneSearch} placeholder="Search by city or region" onFocus={() => setTimezoneSearchOpen(true)} onChange={(event) => { setTimezoneSearch(event.target.value); setTimezoneSearchOpen(true) }} onBlur={(event) => { const field = event.currentTarget.closest('.timezone-search-wrap'); if (event.relatedTarget && field?.contains(event.relatedTarget as Node)) return; window.setTimeout(() => { setTimezoneSearchOpen(false); if (!timezoneOptions.some((zone) => zone.toLowerCase() === timezoneSearch.trim().toLowerCase() || zone.replace(/_/g, ' ').toLowerCase() === timezoneSearch.trim().toLowerCase())) setTimezoneSearch(form.timezone || '') }, 100) }} />
+            {timezoneSearchOpen && <div className="catalog-suggestions" role="listbox">{timezoneSearch.trim() ? timezoneMatches.length ? timezoneMatches.map((zone) => <button type="button" role="option" key={zone} onMouseDown={(event) => event.preventDefault()} onClick={() => { change('timezone', zone); setTimezoneSearch(zone); setTimezoneSearchOpen(false) }}>{zone.replace(/_/g, ' ')}</button>) : <span>No matching time zones</span> : <span>Type a city or region to search</span>}<button type="button" role="option" onMouseDown={(event) => event.preventDefault()} onClick={() => { change('timezone', ''); setTimezoneSearch(''); setTimezoneSearchOpen(false) }}>Clear time zone</button></div>}
+          </div></div>
+        </div></div>
+        <div className="nutrition-panel-section"><h4 className="nutrition-panel-subtitle">Preferred meal times</h4><div className="profile-form-grid">
+          {mealTimeFields.map(([key, label]) => <div className="pf-field" key={key}><label htmlFor={'profile-time-' + key}>{label}</label><input id={'profile-time-' + key} type="text" inputMode="numeric" maxLength={5} pattern="(?:[01]\\d|2[0-3]):[0-5]\\d" placeholder={recommendedMealTimes[key]} value={String(form.preferred_meal_times[key] || '').slice(0, 5)} onChange={(event) => change('preferred_meal_times', { ...form.preferred_meal_times, [key]: event.target.value || null })} /></div>)}
+        </div></div>
+      </div>
       <div className="profile-section" data-topic="lifestyle">{sectionHead('Health limitations', '')}<div className="profile-form-grid"><div className="pf-field span-2">{chips('health_limitations')}</div></div></div>
       <div className="profile-section" data-topic="activity">{sectionHead('Initial fitness assessment', 'Baseline fitness helps calibrate recommendations.') }<div className="profile-form-grid">{field('Weekly activity sessions (0-7)', 'weekly_activity_sessions', { max: 7 })}{field('Average session duration', 'avg_session_length', { choices: ['15_30', '30_60', '60_plus'] })}{field('Fitness level', 'fitness_level', { choices: ['beginner', 'intermediate', 'advanced'] })}{field('Preferred environment', 'preferred_environment', { choices: ['home', 'gym', 'outdoors', 'mixed'] })}{field('Time of day preference', 'preferred_time_of_day', { choices: ['morning', 'afternoon', 'evening', 'flexible'] })}<div className="pf-field"><label>Exercise types</label>{chips('exercise_types')}</div>{field('Continuous run (min)', 'endurance_run_minutes', { required: true })}{field('Continuous walk (min)', 'endurance_walk_minutes', { required: true })}{field('Push-ups in a row', 'strength_pushups', { required: true })}{field('Squats in a row', 'strength_squats', { required: true })}</div></div>
       <div className="profile-section" id="fitness-goals" data-topic="goals">{sectionHead('Fitness goals', '')}<div>

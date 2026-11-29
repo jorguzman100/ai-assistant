@@ -80,6 +80,24 @@ AI_RESPONSE_SCHEMA = {
     "required": ["status_analysis", "monthly_summary", "progress_eval", "recommendations"],
     "additionalProperties": False,
 }
+NUTRITION_PREFERENCE_PROMPT = """Suggest gentle starting points using only the current preferences and preference history below. Never infer or invent an allergy, intolerance, disliked ingredient, medical condition, calorie target, or macronutrient target. If there is no dietary preference history, leave dietary_preferences empty and do not suggest a restrictive diet. If both current preferences and history are empty, suggest a flexible mix of cuisines, three meals, and optional snacks. Return only the requested JSON object. Meal times must use 24-hour HH:MM format; use an empty string when no time is preferred."""
+NUTRITION_PREFERENCE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "dietary_preferences": {"type": "array", "items": {"type": "string", "enum": ["vegetarian", "vegan", "pescatarian", "keto", "mediterranean", "flexitarian", "paleo", "low_carb", "high_protein", "dash", "low_fodmap", "gluten_free", "dairy_free", "plant_based", "whole30"]}},
+        "cuisine_preferences": {"type": "array", "items": {"type": "string", "enum": ["italian", "mediterranean", "mexican", "japanese", "indian", "greek", "thai", "french"]}},
+        "meals_per_day": {"type": "integer", "minimum": 2, "maximum": 5},
+        "snacks_per_day": {"type": "integer", "minimum": 0, "maximum": 3},
+        "preferred_meal_times": {
+            "type": "object",
+            "properties": {key: {"type": "string", "pattern": "^(?:(?:[01]\\d|2[0-3]):[0-5]\\d)?$"} for key in ("breakfast", "lunch", "dinner", "snack_1", "snack_2", "snack_3")},
+            "required": ["breakfast", "lunch", "dinner", "snack_1", "snack_2", "snack_3"],
+            "additionalProperties": False,
+        },
+    },
+    "required": ["dietary_preferences", "cuisine_preferences", "meals_per_day", "snacks_per_day", "preferred_meal_times"],
+    "additionalProperties": False,
+}
 
 
 class InvalidAIJSONError(ValueError):
@@ -89,6 +107,32 @@ class InvalidAIJSONError(ValueError):
 
 class AIRestrictionConflictError(ValueError):
     pass
+
+
+# Keep AI preference suggestions within the fields and options the profile can save
+def validate_nutrition_preference_suggestions(result):
+    required = {"dietary_preferences", "cuisine_preferences", "meals_per_day", "snacks_per_day", "preferred_meal_times"}
+    if not isinstance(result, dict) or set(result) != required:
+        raise ValueError("Nutrition suggestions did not match the required fields.")
+    allowed_diets = set(NUTRITION_PREFERENCE_SCHEMA["properties"]["dietary_preferences"]["items"]["enum"])
+    allowed_cuisines = set(NUTRITION_PREFERENCE_SCHEMA["properties"]["cuisine_preferences"]["items"]["enum"])
+    if not isinstance(result["dietary_preferences"], list) or any(value not in allowed_diets for value in result["dietary_preferences"]):
+        raise ValueError("Nutrition suggestions included an unsupported dietary preference.")
+    if not isinstance(result["cuisine_preferences"], list) or any(value not in allowed_cuisines for value in result["cuisine_preferences"]):
+        raise ValueError("Nutrition suggestions included an unsupported cuisine.")
+    if len(set(result["dietary_preferences"])) != len(result["dietary_preferences"]) or len(set(result["cuisine_preferences"])) != len(result["cuisine_preferences"]):
+        raise ValueError("Nutrition suggestions included duplicate preferences.")
+    if type(result["meals_per_day"]) is not int or not 2 <= result["meals_per_day"] <= 5:
+        raise ValueError("Nutrition suggestions included an invalid meal count.")
+    if type(result["snacks_per_day"]) is not int or not 0 <= result["snacks_per_day"] <= 3:
+        raise ValueError("Nutrition suggestions included an invalid snack count.")
+    times = result["preferred_meal_times"]
+    expected_times = {"breakfast", "lunch", "dinner", "snack_1", "snack_2", "snack_3"}
+    if not isinstance(times, dict) or set(times) != expected_times:
+        raise ValueError("Nutrition suggestions did not include the expected meal times.")
+    if any(not isinstance(value, str) or value and not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", value) for value in times.values()):
+        raise ValueError("Nutrition suggestions included a meal time outside 24-hour format.")
+    return result
 
 
 # Keep missing AI fields visible as null while retaining the required payload shape
@@ -686,16 +730,16 @@ def get_ai_restrictions(user_id):
 
 
 # Send provider-specific JSON requests and return a shared result shape
-def request_provider(name, api_key, url, model, payload, restrictions):
+def request_provider(name, api_key, url, model, payload, restrictions, system_prompt=SYSTEM_PROMPT, response_schema=AI_RESPONSE_SCHEMA, response_name="wellnessai_insights", response_validator=None):
     if name == "Gemini":
         request_body = {
             "model": model,
             "store": False,
-            "input": f"{SYSTEM_PROMPT}\n\nUser-approved health data (JSON):\n{json.dumps(payload, ensure_ascii=False)}",
+            "input": f"{system_prompt}\n\nUser-approved health data (JSON):\n{json.dumps(payload, ensure_ascii=False)}",
             "response_format": {
                 "type": "text",
                 "mime_type": "application/json",
-                "schema": AI_RESPONSE_SCHEMA,
+                "schema": response_schema,
             },
         }
         response = httpx.post(
@@ -708,15 +752,15 @@ def request_provider(name, api_key, url, model, payload, restrictions):
         request_body = {
             "model": model,
             "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "system", "content": system_prompt},
                 {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
             ],
             "response_format": {
                 "type": "json_schema",
                 "json_schema": {
-                    "name": "wellnessai_insights",
+                    "name": response_name,
                     "strict": True,
-                    "schema": AI_RESPONSE_SCHEMA,
+                    "schema": response_schema,
                 },
             },
             "temperature": 0.2,
@@ -756,6 +800,9 @@ def request_provider(name, api_key, url, model, payload, restrictions):
     if not isinstance(content, str):
         raise ValueError("The provider returned no JSON text.")
     parsed_response = parse_ai_response(content)
+    if response_validator:
+        parsed_response = response_validator(parsed_response)
+        return parsed_response, actual_model, tokens_used
     if isinstance(parsed_response, dict) and isinstance(parsed_response.get("recommendations"), dict):
         recommendations_by_topic = parsed_response["recommendations"]
         if set(recommendations_by_topic) != set(AI_GOAL_ORDER):
@@ -818,6 +865,14 @@ def safe_provider_failure(error):
         "AI summaries cannot include links or email addresses.",
         "AI recommendations cannot include links or email addresses.",
         "The lead recommendation did not mention the priority goal's current value and target.",
+        "Nutrition suggestions did not match the required fields.",
+        "Nutrition suggestions included an unsupported dietary preference.",
+        "Nutrition suggestions included an unsupported cuisine.",
+        "Nutrition suggestions included duplicate preferences.",
+        "Nutrition suggestions included an invalid meal count.",
+        "Nutrition suggestions included an invalid snack count.",
+        "Nutrition suggestions did not include the expected meal times.",
+        "Nutrition suggestions included a meal time outside 24-hour format.",
         "The provider returned no JSON text.",
         "Provider rejected the requested JSON schema.",
         "Provider rate limited the request or reached its quota.",
@@ -835,7 +890,7 @@ def safe_provider_failure(error):
 
 
 # Continue to the next provider when a request or its response fails
-def generate_ai_response(payload, restrictions=None):
+def generate_ai_response(payload, restrictions=None, system_prompt=SYSTEM_PROMPT, response_schema=AI_RESPONSE_SCHEMA, response_name="wellnessai_insights", response_validator=None):
     providers = [
         ("Groq", GROQ_API_KEY, "https://api.groq.com/openai/v1/chat/completions", GROQ_MODEL),
         ("OpenRouter", OPENROUTER_API_KEY, "https://openrouter.ai/api/v1/chat/completions", OPENROUTER_MODEL),
@@ -855,7 +910,7 @@ def generate_ai_response(payload, restrictions=None):
         if not api_key:
             continue
         try:
-            result, actual_model, tokens_used = request_provider(name, api_key, url, model, payload, restrictions or [])
+            result, actual_model, tokens_used = request_provider(name, api_key, url, model, payload, restrictions or [], system_prompt, response_schema, response_name, response_validator)
             metadata = {
                 "provider": name,
                 "model": actual_model,
@@ -865,27 +920,27 @@ def generate_ai_response(payload, restrictions=None):
             return result, metadata, None
         except InvalidAIJSONError:
             errors.append(f"{name}: invalid JSON")
-            print(f"AI provider {name} returned invalid JSON.", flush=True)
+            print(f"\033[1;33m[WellnessAI][AI][WARN]\033[0m {name} returned invalid JSON.", flush=True)
         except AIRestrictionConflictError as error:
             errors.append(f"{name}: restriction conflict")
-            print(f"AI provider {name} returned a recommendation that conflicted with a saved restriction.", flush=True)
+            print(f"\033[1;33m[WellnessAI][AI][WARN]\033[0m {name} returned a recommendation that conflicted with a saved restriction.", flush=True)
         except Exception as error:
             if isinstance(error, httpx.HTTPStatusError):
                 provider_message = safe_provider_error(error)
                 errors.append(f"{name}: HTTP {error.response.status_code} ({provider_message})")
-                print(f"AI provider {name} failed: HTTP {error.response.status_code} ({provider_message})", flush=True)
+                print(f"\033[1;31m[WellnessAI][AI][ERROR]\033[0m {name} failed: HTTP {error.response.status_code} ({provider_message})", flush=True)
             elif isinstance(error, httpx.TimeoutException):
                 provider_message = "Provider request timed out."
                 errors.append(f"{name}: {provider_message}")
-                print(f"AI provider {name} failed: {provider_message}", flush=True)
+                print(f"\033[1;31m[WellnessAI][AI][ERROR]\033[0m {name} failed: {provider_message}", flush=True)
             elif isinstance(error, httpx.TransportError):
                 provider_message = "Provider connection failed."
                 errors.append(f"{name}: {provider_message}")
-                print(f"AI provider {name} failed: {provider_message}", flush=True)
+                print(f"\033[1;31m[WellnessAI][AI][ERROR]\033[0m {name} failed: {provider_message}", flush=True)
             else:
                 provider_message = safe_provider_failure(error)
                 errors.append(f"{name}: {provider_message}")
-                print(f"AI provider {name} failed: {provider_message}", flush=True)
+                print(f"\033[1;31m[WellnessAI][AI][ERROR]\033[0m {name} failed: {provider_message}", flush=True)
 
     message = "AI providers are temporarily unavailable."
     if not any(provider[1] for provider in providers):
