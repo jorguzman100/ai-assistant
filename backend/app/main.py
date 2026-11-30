@@ -361,6 +361,22 @@ class MealPlanAddInput(BaseModel):
     servings: float = Field(default=1, gt=0, le=10)
 
 
+class ShoppingListCreateInput(BaseModel):
+    scope: Literal["plan", "meal"]
+    date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    meal_index: int | None = Field(default=None, ge=0, le=55)
+
+
+class ShoppingListItemUpdate(BaseModel):
+    id: str = Field(min_length=1, max_length=300)
+    quantity: float | None = Field(default=None, gt=0, le=1000000)
+    removed: bool = False
+
+
+class ShoppingListUpdateInput(BaseModel):
+    items: list[ShoppingListItemUpdate] = Field(max_length=1000)
+
+
 class WeightLogInput(BaseModel):
     weight_kg: float = Field(gt=0, le=500)
     recorded_at: datetime | None = None
@@ -2292,6 +2308,97 @@ def meal_plan_position(plan, date_value, meal_index):
     return day, day["meals"][meal_index]
 
 
+# Build shopping quantities from saved recipe lines and planned serving sizes
+def meal_plan_shopping_list_data(conn, plan, scope, date_value=None, meal_index=None):
+    if scope == "plan":
+        if date_value is not None or meal_index is not None:
+            raise HTTPException(status_code=422, detail="Choose either the whole plan or one specific meal.")
+        selected_meals = [
+            (day["date"], index, meal)
+            for day in plan.get("days", [])
+            for index, meal in enumerate(day.get("meals", []))
+        ]
+        scope_key = "plan"
+        source_label = f"{plan['duration'].title()} plan · {plan['start_date']} – {plan.get('end_date') or plan['start_date']}"
+    else:
+        if not date_value or meal_index is None:
+            raise HTTPException(status_code=422, detail="Choose a date and meal for a specific shopping list.")
+        day, meal = meal_plan_position(plan, date_value, meal_index)
+        selected_meals = [(date_value, meal_index, meal)]
+        scope_key = f"meal:{date_value}:{meal_index}"
+        source_label = f"{date_value} · {meal.get('slot', meal.get('meal_type', 'Meal'))} · {meal.get('title', 'Planned meal')}"
+
+    recipe_ids = list(dict.fromkeys(meal.get("recipe_id") for _, _, meal in selected_meals if meal.get("recipe_id")))
+    if not recipe_ids:
+        raise HTTPException(status_code=422, detail="This meal plan has no catalog ingredients to add to a shopping list.")
+
+    rows = conn.execute(
+        "SELECT ri.recipe_id, ri.ingredient_id, i.name, COALESCE(ri.shopping_category, i.shopping_category, 'pantry') AS shopping_category, "
+        "ri.quantity_metric, ri.unit_metric, r.servings AS recipe_servings "
+        "FROM recipe_ingredients ri JOIN ingredients i ON i.id = ri.ingredient_id JOIN recipes r ON r.id = ri.recipe_id "
+        "WHERE ri.recipe_id = ANY(%s) ORDER BY ri.recipe_id, ri.line_number",
+        (recipe_ids,),
+    ).fetchall()
+    lines_by_recipe = {}
+    for row in rows:
+        lines_by_recipe.setdefault(row["recipe_id"], []).append(dict(row))
+
+    category_labels = {
+        "protein": "Protein",
+        "vegetables": "Vegetables",
+        "grains": "Grains",
+        "fruits_berries": "Fruits & Berries",
+        "dairy": "Dairy",
+        "pantry": "Pantry",
+    }
+    items_by_key = {}
+    for _, _, meal in selected_meals:
+        recipe_id = meal.get("recipe_id")
+        if not recipe_id:
+            continue
+        servings = float(meal.get("servings") or 1)
+        for line in lines_by_recipe.get(recipe_id, []):
+            unit = line.get("unit_metric")
+            item_key = f"{line['ingredient_id']}|{unit or 'unknown'}"
+            category_key = str(line.get("shopping_category") or "pantry").casefold()
+            item = items_by_key.setdefault(item_key, {
+                "id": item_key,
+                "ingredient_id": line["ingredient_id"],
+                "name": line["name"],
+                "category": category_labels.get(category_key, "Pantry"),
+                "quantity": None,
+                "unit": unit,
+                "removed": False,
+            })
+            quantity = line.get("quantity_metric")
+            recipe_servings = float(line.get("recipe_servings") or 1)
+            if quantity is not None and unit in {"g", "ml"} and recipe_servings > 0:
+                scaled_quantity = float(quantity) * servings / recipe_servings
+                item["quantity"] = (item["quantity"] or 0) + scaled_quantity
+
+    items = sorted(items_by_key.values(), key=lambda item: (item["category"], item["name"].casefold(), item["unit"] or ""))
+    for item in items:
+        if item["quantity"] is not None:
+            item["quantity"] = round(item["quantity"], 2)
+    return {
+        "plan_id": plan["id"],
+        "scope": scope,
+        "scope_key": scope_key,
+        "source_label": source_label,
+        "items": items,
+    }
+
+
+# Keep ingredient quantities precise in API responses
+def meal_plan_shopping_list_response(list_data, list_id):
+    response = deepcopy(list_data)
+    response["id"] = str(list_id)
+    for item in response.get("items", []):
+        if item.get("quantity") is not None:
+            item["quantity"] = format(float(item["quantity"]), "g")
+    return jsonable_encoder(response)
+
+
 # Read the latest saved plan and the profile values used by the planner
 @app.get("/api/meal-plans/current")
 def get_current_meal_plan(authorization: str | None = Header(default=None)):
@@ -2324,6 +2431,58 @@ def get_current_meal_plan(authorization: str | None = Header(default=None)):
         "ready": targets is not None,
     }
     return {"settings": jsonable_encoder(settings), "plan": jsonable_encoder(plan)}
+
+
+# Create or load a database-backed list for one saved plan source
+@app.post("/api/meal-plans/{plan_id}/shopping-list")
+def create_meal_plan_shopping_list(plan_id: uuid.UUID, data: ShoppingListCreateInput, authorization: str | None = Header(default=None)):
+    user = get_authenticated_user(authorization)
+    with get_conn() as conn:
+        plan, _, _ = owned_meal_plan(conn, user["id"], plan_id)
+        list_data = meal_plan_shopping_list_data(conn, plan, data.scope, data.date, data.meal_index)
+        conn.execute(
+            "INSERT INTO meal_plan_shopping_lists (user_id, plan_id, scope, scope_key, list_data) VALUES (%s, %s, %s, %s, %s) "
+            "ON CONFLICT (user_id, plan_id, scope_key) DO NOTHING",
+            (user["id"], plan_id, data.scope, list_data["scope_key"], Jsonb(list_data)),
+        )
+        row = conn.execute(
+            "SELECT id, list_data FROM meal_plan_shopping_lists WHERE user_id = %s AND plan_id = %s AND scope_key = %s",
+            (user["id"], plan_id, list_data["scope_key"]),
+        ).fetchone()
+    return {"shopping_list": meal_plan_shopping_list_response(row["list_data"], row["id"])}
+
+
+# Save edited quantities and exclusions without changing the meal plan version
+@app.patch("/api/meal-plans/shopping-lists/{list_id}")
+def update_meal_plan_shopping_list(list_id: uuid.UUID, data: ShoppingListUpdateInput, authorization: str | None = Header(default=None)):
+    user = get_authenticated_user(authorization)
+    updates = {item.id: item for item in data.items}
+    if len(updates) != len(data.items):
+        raise HTTPException(status_code=422, detail="Shopping list changes contain a duplicate ingredient.")
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT list_data FROM meal_plan_shopping_lists WHERE id = %s AND user_id = %s",
+            (list_id, user["id"]),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="That shopping list was not found.")
+        list_data = deepcopy(dict(row["list_data"]))
+        saved_items = list_data.get("items") or []
+        saved_ids = {item["id"] for item in saved_items}
+        if set(updates) != saved_ids:
+            raise HTTPException(status_code=422, detail="Reload this shopping list before saving its changes.")
+        for item in saved_items:
+            change = updates[item["id"]]
+            if change.quantity is not None:
+                if not math.isfinite(change.quantity):
+                    raise HTTPException(status_code=422, detail="Enter a valid ingredient quantity.")
+                item["quantity"] = change.quantity
+            item["removed"] = change.removed
+        conn.execute(
+            "UPDATE meal_plan_shopping_lists SET list_data = %s, updated_at = now() WHERE id = %s AND user_id = %s",
+            (Jsonb(list_data), list_id, user["id"]),
+        )
+    return {"shopping_list": meal_plan_shopping_list_response(list_data, list_id)}
 
 
 # List real catalog recipes that fit the requested meal slot and saved restrictions

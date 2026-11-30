@@ -550,3 +550,16 @@ Table meal_plans {
     (user_id, created_at)
   }
 }
+
+Table meal_plan_shopping_lists {
+  id uuid [pk, default: `gen_random_uuid()`]
+  user_id uuid [not null, ref: > users.id]
+  plan_id uuid [not null, ref: > meal_plans.id]
+  scope text [not null, note: 'plan | meal']
+  scope_key text [not null, note: 'Unique list source within the saved plan']
+  list_data jsonb [not null, note: 'Catalog-derived ingredient quantities with user adjustments and exclusions']
+  updated_at timestamptz [not null, default: `now()`]
+  indexes {
+    (user_id, plan_id, scope_key) [unique]
+  }
+}

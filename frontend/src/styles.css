@@ -2284,6 +2284,23 @@ label { display: block; font-size: 13px; font-weight: 600; color: var(--text-mut
 .meal-plan-message { margin-top: 14px; padding: 12px 14px; background: var(--warning-soft); border-radius: var(--radius-sm); color: var(--text); font-size: 12px; }
 .meal-plan-error { background: var(--danger-soft); color: var(--danger); }
 .meal-plan-result { margin-bottom: 28px; }
+.meal-plan-shopping { margin-bottom: 28px; }
+.meal-plan-shopping-controls { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 18px; }
+.meal-plan-shopping-controls .field { margin-bottom: 0; }
+.meal-plan-shopping-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 18px; }
+.meal-plan-shopping-category { min-width: 0; padding: 14px; background: var(--surface-2); border-radius: var(--radius-sm); }
+.meal-plan-shopping-category h3 { margin: 0 0 10px; color: var(--text); font-size: 12px; }
+.meal-plan-shopping-item { display: grid; grid-template-columns: minmax(0, 1fr) 150px; align-items: center; gap: 10px; padding: 9px 0; border-top: 1px solid var(--border); }
+.meal-plan-shopping-item label { display: flex; align-items: center; gap: 8px; min-width: 0; color: var(--text); font-size: 12px; }
+.meal-plan-shopping-item label span { overflow-wrap: anywhere; }
+.meal-plan-shopping-quantity { display: flex; align-items: center; gap: 6px; color: var(--text-muted); font-size: 11px; }
+.meal-plan-shopping-quantity input { flex: 1 1 0; width: 0; min-width: 0; }
+.meal-plan-shopping-removed label span { color: var(--text-muted); text-decoration: line-through; }
+.meal-plan-shopping-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 16px; color: var(--text-muted); font-size: 11px; }
+.meal-plan-shopping-toolbar-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.meal-plan-shopping-removed-count { margin-top: 10px; color: var(--text-muted); font-size: 11px; }
+.meal-plan-shopping-removed-count summary { cursor: pointer; }
+.meal-plan-shopping-removed-list { margin-top: 12px; }
 .meal-plan-days { display: grid; gap: 8px; }
 .meal-plan-strategy { margin: 0 0 10px; color: var(--text-muted); font-size: 12px; line-height: 1.6; }
 .meal-plan-day { overflow: hidden; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-sm); }
@@ -2336,6 +2353,10 @@ label { display: block; font-size: 13px; font-weight: 600; color: var(--text-mut
   .meal-plan-profile-summary { grid-template-columns: 1fr; gap: 4px; }
   .meal-plan-profile-summary strong { margin-bottom: 8px; }
   .meal-plan-form-grid { grid-template-columns: 1fr; }
+  .meal-plan-shopping-controls,
+  .meal-plan-shopping-grid { grid-template-columns: 1fr; }
+  .meal-plan-shopping-toolbar { align-items: flex-start; flex-direction: column; }
+  .meal-plan-shopping-toolbar-actions { width: 100%; }
   .meal-plan-day-summary { align-items: flex-start; flex-direction: column; gap: 9px; }
   .meal-plan-day-macros { justify-content: flex-start; }
   .meal-plan-meal { grid-template-columns: 1fr; align-items: flex-start; }

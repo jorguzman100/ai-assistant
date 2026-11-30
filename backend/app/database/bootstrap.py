@@ -577,6 +577,19 @@ CREATE TABLE IF NOT EXISTS meal_plans (
 );
 
 CREATE INDEX IF NOT EXISTS meal_plans_user_created_idx ON meal_plans (user_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS meal_plan_shopping_lists (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    plan_id uuid NOT NULL REFERENCES meal_plans(id) ON DELETE CASCADE,
+    scope text NOT NULL CHECK (scope IN ('plan', 'meal')),
+    scope_key text NOT NULL,
+    list_data jsonb NOT NULL,
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (user_id, plan_id, scope_key)
+);
+
+CREATE INDEX IF NOT EXISTS meal_plan_shopping_lists_user_plan_idx ON meal_plan_shopping_lists (user_id, plan_id);
     """
 
 

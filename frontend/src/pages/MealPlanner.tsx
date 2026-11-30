@@ -55,9 +55,12 @@ type MealPlan = {
 type PlannerResponse = { settings: MealPlanSettings; plan: MealPlan | null }
 type PlanVersion = { id: string; duration: 'daily' | 'weekly'; start_date: string; created_at: string; meals_per_day: number; snacks_per_day: number }
 type RecipeOption = { id: string; title: string; cuisine: string | null; meal_type: string; total_minutes: number | null }
+type ShoppingItem = { id: string; ingredient_id: string; name: string; category: string; quantity: string | null; unit: string | null; removed: boolean }
+type ShoppingList = { id: string; plan_id: string; scope: 'plan' | 'meal'; scope_key: string; source_label: string; items: ShoppingItem[] }
 type MealType = 'breakfast' | 'lunch' | 'dinner' | 'snack'
 
 type MealPlannerProps = { onNavigate?: NavigateToPage }
+const shoppingCategories = ['Protein', 'Vegetables', 'Grains', 'Fruits & Berries', 'Dairy', 'Pantry']
 
 function dateInTimezone(timezone: string | null) {
   try {
@@ -116,6 +119,21 @@ export default function MealPlanner({ onNavigate }: MealPlannerProps) {
   const [selectedRecipeId, setSelectedRecipeId] = useState('')
   const [addServings, setAddServings] = useState('1')
   const [swapTargets, setSwapTargets] = useState<Record<string, string>>({})
+  const [shoppingScope, setShoppingScope] = useState<'plan' | 'meal'>('plan')
+  const [shoppingMealKey, setShoppingMealKey] = useState('')
+  const [shoppingList, setShoppingList] = useState<ShoppingList | null>(null)
+  const [shoppingLoading, setShoppingLoading] = useState(false)
+  const [shoppingSaving, setShoppingSaving] = useState(false)
+  const [shoppingError, setShoppingError] = useState('')
+  const [shoppingSelectedItems, setShoppingSelectedItems] = useState<string[]>([])
+
+  useEffect(() => {
+    setShoppingScope('plan')
+    setShoppingMealKey('')
+    setShoppingList(null)
+    setShoppingSelectedItems([])
+    setShoppingError('')
+  }, [plan?.id])
 
   useEffect(() => {
     let active = true
@@ -165,6 +183,70 @@ export default function MealPlanner({ onNavigate }: MealPlannerProps) {
     } finally {
       setSavingAction('')
     }
+  }
+
+  async function generateShoppingList() {
+    if (!plan) return
+    setShoppingError('')
+    setShoppingLoading(true)
+    try {
+      const request: { scope: 'plan' | 'meal'; date?: string; meal_index?: number } = { scope: shoppingScope }
+      if (shoppingScope === 'meal') {
+        const [date, mealIndex] = shoppingMealKey.split('|')
+        if (!date || mealIndex == null || mealIndex === '') {
+          setShoppingError('Choose a planned meal first.')
+          return
+        }
+        request.date = date
+        request.meal_index = Number(mealIndex)
+      }
+      const result = await api<{ shopping_list: ShoppingList }>(`/api/meal-plans/${encodeURIComponent(plan.id)}/shopping-list`, {
+        method: 'POST',
+        body: JSON.stringify(request),
+      })
+      setShoppingList(result.shopping_list)
+      setShoppingSelectedItems([])
+    } catch (error) {
+      setShoppingError(error instanceof Error ? error.message : 'Could not create the shopping list. Please try again.')
+    } finally {
+      setShoppingLoading(false)
+    }
+  }
+
+  async function persistShoppingItems(items: ShoppingItem[]) {
+    if (!shoppingList) return false
+    setShoppingError('')
+    setShoppingSaving(true)
+    try {
+      const result = await api<{ shopping_list: ShoppingList }>(`/api/meal-plans/shopping-lists/${encodeURIComponent(shoppingList.id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ items: items.map(({ id, quantity, removed }) => ({ id, quantity: quantity === null ? null : Number(quantity), removed })) }),
+      })
+      setShoppingList(result.shopping_list)
+      setShoppingSelectedItems([])
+      return true
+    } catch (error) {
+      setShoppingError(error instanceof Error ? error.message : 'Could not save shopping list changes. Please try again.')
+      return false
+    } finally {
+      setShoppingSaving(false)
+    }
+  }
+
+  async function saveShoppingChanges(removeSelected = false) {
+    if (!shoppingList) return
+    const selected = new Set(shoppingSelectedItems)
+    const items = shoppingList.items.map((item) => ({
+      ...item,
+      removed: item.removed || (removeSelected && selected.has(item.id)),
+    }))
+    await persistShoppingItems(items)
+  }
+
+  async function restoreShoppingItem(itemId: string) {
+    if (!shoppingList) return
+    const items = shoppingList.items.map((item) => item.id === itemId ? { ...item, removed: false } : item)
+    await persistShoppingItems(items)
   }
 
   async function searchRecipeOptions(mealType: MealType, query: string) {
@@ -421,6 +503,92 @@ export default function MealPlanner({ onNavigate }: MealPlannerProps) {
           </div>
         </details>)}
       </div>}
+    </section>
+
+    <section className="card meal-plan-shopping" id="shopping-list">
+      <div className="card-header">
+        <div>
+          <div className="card-title">Shopping list</div>
+          <div className="card-sub">Build a list from a saved meal plan or one planned meal.</div>
+        </div>
+      </div>
+      {!plan && <div className="meal-plan-empty"><strong>No saved meal plan yet</strong><span>Generate a plan before creating its shopping list.</span></div>}
+      {plan && <>
+        <div className="meal-plan-shopping-controls">
+          <div className="field">
+            <label htmlFor="shopping-scope">Shopping for</label>
+            <select id="shopping-scope" value={shoppingScope} onChange={(event) => { setShoppingScope(event.target.value as 'plan' | 'meal'); setShoppingList(null); setShoppingSelectedItems([]) }} disabled={shoppingLoading || shoppingSaving}>
+              <option value="plan">Whole {plan.duration === 'weekly' ? 'week' : 'day'}</option>
+              <option value="meal">Specific meal</option>
+            </select>
+          </div>
+          {shoppingScope === 'meal' && <div className="field">
+            <label htmlFor="shopping-meal">Choose a meal</label>
+            <select id="shopping-meal" value={shoppingMealKey} onChange={(event) => { setShoppingMealKey(event.target.value); setShoppingList(null); setShoppingSelectedItems([]) }} disabled={shoppingLoading || shoppingSaving}>
+              <option value="">Choose a planned meal</option>
+              {plan.days.flatMap((day) => day.meals.map((meal, mealIndex) => ({ day, meal, mealIndex }))).map(({ day, meal, mealIndex }) => {
+                const key = `${day.date}|${mealIndex}`
+                return <option key={key} value={key}>{day.date} · {meal.slot} · {meal.title}</option>
+              })}
+            </select>
+          </div>}
+        </div>
+        <div className="meal-plan-actions">
+          <button className="btn btn-primary" type="button" onClick={() => void generateShoppingList()} disabled={shoppingLoading || shoppingSaving || generating || savingAction !== '' || (shoppingScope === 'meal' && !shoppingMealKey)}>
+            {shoppingLoading ? 'Building list…' : shoppingList ? 'Refresh shopping list' : 'Generate shopping list'}
+          </button>
+        </div>
+        {shoppingError && <div className="meal-plan-message meal-plan-error" role="alert">{shoppingError}</div>}
+        {shoppingLoading && <div className="meal-plan-empty">Loading recipe ingredients…</div>}
+        {!shoppingList && !shoppingLoading && <div className="meal-plan-empty"><span>Choose a source to see its ingredients.</span></div>}
+        {shoppingList && <>
+          <div className="meal-plan-shopping-toolbar">
+            <span>{shoppingList.source_label} · {shoppingList.items.filter((item) => !item.removed).length} ingredients</span>
+            <div className="meal-plan-shopping-toolbar-actions">
+              <button className="btn btn-ghost btn-sm" type="button" onClick={() => void saveShoppingChanges()} disabled={shoppingSaving || shoppingLoading}>
+                {shoppingSaving ? 'Saving…' : 'Save quantity changes'}
+              </button>
+              <button className="btn btn-ghost btn-sm" type="button" onClick={() => void saveShoppingChanges(true)} disabled={shoppingSaving || shoppingLoading || shoppingSelectedItems.length === 0}>
+                Remove selected
+              </button>
+            </div>
+          </div>
+          <div className="meal-plan-shopping-grid">
+            {shoppingCategories.map((category) => {
+              const items = shoppingList.items.filter((item) => !item.removed && item.category === category)
+              if (items.length === 0) return null
+              return <section className="meal-plan-shopping-category" key={category}>
+                <h3>{category}</h3>
+                {items.map((item) => <div className="meal-plan-shopping-item" key={item.id}>
+                  <label>
+                    <input type="checkbox" aria-label={`Select ${item.name} to remove`} checked={shoppingSelectedItems.includes(item.id)} onChange={(event) => setShoppingSelectedItems((current) => event.target.checked ? [...current, item.id] : current.filter((id) => id !== item.id))} disabled={shoppingSaving} />
+                    <span>{item.name}</span>
+                  </label>
+                  <span className="meal-plan-shopping-quantity">
+                    {item.quantity === null || item.unit === null ? <span>Quantity unavailable</span> : <>
+                      <input type="number" min="0.01" step="0.01" aria-label={`${item.name} quantity in ${item.unit}`} value={item.quantity} onChange={(event) => {
+                        if (event.target.value === '') return
+                        const value = event.target.value
+                        setShoppingList((current) => current ? { ...current, items: current.items.map((currentItem) => currentItem.id === item.id ? { ...currentItem, quantity: value } : currentItem) } : current)
+                      }} disabled={shoppingSaving} />
+                      {item.unit}
+                    </>}
+                  </span>
+                </div>)}
+              </section>
+            })}
+          </div>
+          {shoppingList.items.length > 0 && shoppingList.items.every((item) => item.removed) && <div className="meal-plan-empty"><span>All ingredients in this list have been removed.</span></div>}
+          {shoppingList.items.length === 0 && <div className="meal-plan-empty"><span>No catalog ingredient lines are available for this source.</span></div>}
+          {shoppingList.items.some((item) => item.removed) && <details className="meal-plan-shopping-removed-count">
+            <summary>Removed ingredients ({shoppingList.items.filter((item) => item.removed).length})</summary>
+            <div className="meal-plan-version-list meal-plan-shopping-removed-list">{shoppingList.items.filter((item) => item.removed).map((item) => <div className="meal-plan-version" key={item.id}>
+              <div><strong>{item.name}</strong><span>{item.quantity === null ? 'Quantity unavailable' : `${item.quantity} ${item.unit || ''}`}</span></div>
+              <button className="btn btn-ghost btn-sm" type="button" onClick={() => void restoreShoppingItem(item.id)} disabled={shoppingSaving}>Restore</button>
+            </div>)}</div>
+          </details>}
+        </>}
+      </>}
     </section>
 
     <section className="card meal-plan-history">
