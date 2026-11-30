@@ -1606,6 +1606,7 @@ label { display: block; font-size: 13px; font-weight: 600; color: var(--text-mut
 .ht-goal-capsule.endurance { --gc: var(--t-activity); }
 .ht-goal-capsule.activity { --gc: var(--t-activity); }
 .ht-goal-capsule.habits { --gc: var(--t-lifestyle); }
+.ht-goal-capsule.nutrition { --gc: var(--t-nutrition); }
 .ht-metric-list { display: flex; flex-direction: column; gap: 3px; }
 .ht-metric-item { display: flex; align-items: baseline; gap: 6px; font-size: 12.5px; }
 .ht-metric-label { color: var(--text-muted); }
@@ -1997,6 +1998,7 @@ label { display: block; font-size: 13px; font-weight: 600; color: var(--text-mut
 .ai-rec { cursor: pointer; transition: all 0.2s ease; }
 .ai-rec.expanded { background: var(--surface); box-shadow: var(--shadow); }
 .ai-rec-header { display: flex; align-items: flex-start; gap: 14px; width: 100%; }
+button.ai-rec-header { padding: 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
 .ai-rec-content { flex: 1; min-width: 0; }
 .ai-rec-expand-icon { font-size: 12px; color: var(--text-muted); transition: transform 0.2s ease; margin-top: 4px; }
 .ai-rec.expanded .ai-rec-expand-icon { transform: rotate(180deg); }
@@ -2366,53 +2368,69 @@ label { display: block; font-size: 13px; font-weight: 600; color: var(--text-mut
   .meal-plan-version { align-items: flex-start; flex-direction: column; }
 }
 
-.dashboard-nutrition-card .card-header,
-.nutrition-progress-controls { align-items: center; }
-.dashboard-nutrition-summary { display: flex; align-items: center; gap: 16px; margin-bottom: 20px; padding: 16px; background: var(--surface-2); border-radius: var(--radius-sm); }
-.dashboard-nutrition-calories { display: flex; flex-direction: column; gap: 3px; min-width: 150px; }
-.dashboard-nutrition-calories strong { font-size: 28px; line-height: 1.1; color: var(--t-nutrition); }
-.dashboard-nutrition-calories span,
-.dashboard-nutrition-target span { color: var(--text-muted); font-size: 11px; }
-.dashboard-nutrition-target { display: flex; flex-direction: column; gap: 3px; padding-left: 16px; border-left: 1px solid var(--border); font-size: 12px; }
-.nutrition-bars { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px; margin-bottom: 20px; }
+.dashboard-nutrition-card .card-header { align-items: center; }
+.dashboard-nutrition-summary { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 16px; }
+.dashboard-nutrition-stat { display: grid; align-content: start; gap: 8px; min-width: 0; padding: 14px; background: var(--surface-2); border-radius: var(--radius-sm); }
+.dashboard-nutrition-stat > span { color: var(--text-muted); font-size: 11px; }
+.dashboard-nutrition-stat > strong { color: var(--text); font-size: 12px; }
+.dashboard-nutrition-stat .badge { width: fit-content; }
+.dashboard-meals-details { margin-top: 12px; border-top: 1px solid var(--border); }
+.dashboard-meals-details summary { padding: 12px 2px 4px; color: var(--text-muted); font-size: 12px; cursor: pointer; }
 .nutrition-progress-row { display: grid; gap: 7px; min-width: 0; }
 .nutrition-progress-label { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; color: var(--text-muted); font-size: 11px; }
 .nutrition-progress-label strong { color: var(--text); font-size: 11px; text-align: right; }
 .nutrition-progress-track { width: 100%; height: 7px; overflow: hidden; background: var(--surface-2); border-radius: 99px; }
 .nutrition-progress-fill { height: 100%; min-width: 0; background: var(--t-nutrition); border-radius: inherit; transition: width .2s ease; }
-.nutrition-progress-fill.micro { background: #a855f7; }
-.dashboard-micronutrients { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; padding: 14px; background: var(--surface-2); border-radius: var(--radius-sm); }
-.dashboard-micronutrient { display: grid; gap: 5px; min-width: 0; color: var(--text-muted); font-size: 10px; }
-.dashboard-micronutrient strong { color: var(--text); font-size: 12px; }
-.dashboard-micronutrient small { color: var(--text-muted); font-size: 10px; font-weight: 500; }
-.dashboard-micronutrient em,
-.nutrition-micro-row em { width: fit-content; padding: 2px 6px; color: var(--warning); background: var(--warning-soft); border-radius: 99px; font-size: 9px; font-style: normal; }
 .dashboard-meal-list { display: grid; gap: 0; margin-top: 16px; }
 .dashboard-meal-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 2px; border-top: 1px solid var(--border); font-size: 12px; }
 .dashboard-meal-row > div { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .dashboard-meal-row > div strong { overflow: hidden; color: var(--text); text-overflow: ellipsis; white-space: nowrap; }
 .dashboard-meal-row span,
 .dashboard-meal-row > strong { color: var(--text-muted); font-size: 10px; text-transform: capitalize; }
-.nutrition-empty { display: flex; flex-direction: column; align-items: center; gap: 7px; padding: 28px 16px; text-align: center; }
-.nutrition-empty .empty-icon { margin: 0; font-size: 28px; }
-.nutrition-empty strong { color: var(--text); font-size: 13px; }
-.nutrition-empty > span:not(.empty-icon) { max-width: 420px; color: var(--text-muted); font-size: 11px; }
-.nutrition-empty .btn { margin-top: 5px; }
-.nutrition-progress-card .card-header { flex-wrap: wrap; }
-.nutrition-progress-controls { display: flex; justify-content: flex-end; gap: 10px; flex-wrap: wrap; }
-.nutrition-period-summary { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-bottom: 20px; }
-.nutrition-period-summary > div { display: flex; flex-direction: column; gap: 5px; min-width: 0; padding: 13px; background: var(--surface-2); border-radius: var(--radius-sm); }
-.nutrition-period-summary span,
-.nutrition-period-summary small { color: var(--text-muted); font-size: 10px; }
-.nutrition-period-summary strong { color: var(--text); font-size: 17px; }
+.nutrition-empty { display: flex; min-height: 84px; align-items: center; justify-content: center; padding: 20px 16px; color: var(--text-muted); font-size: 13px; text-align: center; }
+.nutrition-compare-item > .nutrition-empty { grid-column: 1 / -1; }
+.nutrition-ai-empty { padding: 14px; color: var(--text-muted); font-size: 12px; }
+.nutrition-compare-item { display: grid; grid-column: 1 / -1; grid-template-columns: repeat(2, minmax(0, 1fr)); align-content: start; gap: 12px; min-width: 0; }
+.nutrition-compare-item > .ci-label,
+.nutrition-compare-item > .nutrition-period-legend { grid-column: 1 / -1; }
+.nutrition-comparison-section { min-width: 0; padding: 12px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-xs); }
+.nutrition-micro-heading { margin: 0 0 10px; color: var(--text); font-size: 12px; font-weight: 700; }
+.nutrition-period-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; padding: 4px 0; }
+.nutrition-period-item,
+.nutrition-micro-item { display: flex; flex-direction: column; align-items: center; gap: 6px; min-width: 0; }
+.nutrition-period-item .compare-bar-pair { height: 58px; }
+.nutrition-micro-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(68px, 1fr)); gap: 8px; }
+.nutrition-micro-item .compare-bar-pair { height: 52px; gap: 3px; }
+.nutrition-micro-item .compare-bar { width: 10px; }
+.nutrition-micro-item .compare-bar-value { font-size: 9px; line-height: 1.2; }
+.nutrition-micro-item .compare-bar-label { white-space: normal; overflow-wrap: anywhere; line-height: 1.25; }
+.nutrition-period-legend { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px 14px; margin-top: 2px; color: var(--text-muted); font-size: 11px; }
+.nutrition-period-legend span { display: inline-flex; align-items: center; gap: 6px; }
+.compare-period-swatch { display: inline-block; width: 10px; height: 10px; flex: 0 0 auto; border-radius: 3px; background: var(--t-nutrition); }
+.compare-period-swatch.previous { background: var(--surface-3); border: 1px solid var(--border-strong); }
+.compare-period-swatch.current { background: var(--t-nutrition); }
 .nutrition-progress-grid { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(260px, 1fr); gap: 24px; }
 .nutrition-progress-chart,
 .nutrition-progress-side { min-width: 0; }
 .nutrition-progress-chart .chart-wrap { height: 280px; }
+.nutrition-overview-grid { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(280px, .8fr); align-items: start; gap: 28px; }
+.nutrition-chart-column,
+.nutrition-summary-column { display: flex; flex-direction: column; min-width: 0; }
+.nutrition-chart-column { gap: 22px; }
+.nutrition-summary-column { gap: 12px; }
+.nutrition-chart-block { min-width: 0; }
+.nutrition-chart-legend { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; margin: 8px 0 12px; color: var(--text-muted); font-size: 11px; }
+.nutrition-chart-legend span { display: inline-flex; align-items: center; gap: 6px; }
+.nutrition-legend-swatch { display: inline-block; width: 10px; height: 10px; flex: 0 0 auto; border-radius: 3px; background: var(--t-nutrition); }
+.nutrition-legend-line { display: inline-block; width: 14px; flex: 0 0 auto; border-top: 2px dotted #3b82f6; }
+.nutrition-chart-line { display: inline-block; width: 14px; flex: 0 0 auto; border-top: 2px solid #3b82f6; }
+.nutrition-chart-targets { margin-top: -6px; }
+.nutrition-chart-title { margin: 0 0 4px; color: var(--text); font-size: 15px; font-weight: 700; }
+.nutrition-area-chart { height: 300px; }
+.nutrition-radar-wrap { height: 300px; max-width: 460px; margin: 0 auto; }
 .nutrition-section-title { margin: 0 0 12px; color: var(--text); font-size: 12px; font-weight: 700; }
 .nutrition-progress-side > .nutrition-progress-row { margin-bottom: 13px; }
 .micronutrient-title { margin-top: 22px; }
-.nutrition-reference-note { margin: -4px 0 12px; color: var(--text-muted); font-size: 10px; line-height: 1.5; }
 .nutrition-insight-panel { min-width: 0; margin-top: 22px; padding-top: 18px; border-top: 1px solid var(--border); }
 .nutrition-insight-grid { display: grid; gap: 12px; }
 .nutrition-insight-card { min-width: 0; }
@@ -2423,9 +2441,6 @@ label { display: block; font-size: 13px; font-weight: 600; color: var(--text-mut
 .nutrition-ai-card { margin-top: 12px; }
 .nutrition-ai-details { margin-top: 10px; }
 
-.nutrition-micro-row { display: grid; gap: 6px; margin-bottom: 11px; }
-.nutrition-micro-row .nutrition-progress-label { align-items: center; }
-.nutrition-micro-row .nutrition-progress-label > span { display: flex; align-items: center; gap: 5px; }
 .nutrition-log-modal { max-width: 600px; }
 .nutrition-log-selected { display: flex; flex-direction: column; gap: 4px; margin-bottom: 18px; padding: 12px 14px; background: var(--surface-2); border-radius: var(--radius-sm); }
 .nutrition-log-selected strong { color: var(--text); font-size: 13px; }
@@ -2440,15 +2455,14 @@ label { display: block; font-size: 13px; font-weight: 600; color: var(--text-mut
 .nutrition-log-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 14px; }
 
 @media (max-width: 720px) {
+  .nutrition-compare-item { grid-template-columns: 1fr; }
   .dashboard-nutrition-card .card-header { align-items: flex-start; }
-  .dashboard-nutrition-summary { align-items: flex-start; flex-direction: column; }
-  .dashboard-nutrition-target { padding: 10px 0 0; border-left: 0; border-top: 1px solid var(--border); }
-  .nutrition-bars { grid-template-columns: 1fr; gap: 13px; }
-  .dashboard-micronutrients { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .nutrition-period-summary { grid-template-columns: 1fr; }
+  .dashboard-nutrition-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .nutrition-progress-grid { grid-template-columns: 1fr; }
-  .nutrition-progress-controls { width: 100%; justify-content: space-between; }
+  .nutrition-overview-grid { grid-template-columns: 1fr; gap: 24px; }
   .nutrition-progress-chart .chart-wrap { height: 240px; }
+  .nutrition-area-chart,
+  .nutrition-radar-wrap { height: 250px; }
   .nutrition-recipe-option { align-items: flex-start; flex-direction: column; gap: 4px; }
   .nutrition-log-fields { grid-template-columns: 1fr; }
 }

@@ -536,6 +536,7 @@ Table nutrition_logs {
   servings numeric(6,2) [not null]
   logged_at timestamptz [not null]
   nutrition_data jsonb [not null, note: 'Python-calculated nutrient snapshot for the selected servings']
+  metric_snapshot jsonb [note: 'Nutrition score and goal progress deltas calculated by the backend']
   created_at timestamptz [not null, default: `now()`]
   indexes {
     (user_id, logged_at)

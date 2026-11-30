@@ -1,7 +1,7 @@
 # Seed the shared recipe catalog, then rebuild the demo account through live handlers
 import json
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 
 from psycopg.types.json import Jsonb
@@ -307,6 +307,8 @@ def clear_demo_data(conn, user_id):
         "goal_history",
         "health_profile_history",
         "health_metrics",
+        "meal_plans",
+        "nutrition_logs",
         "activity_logs",
         "habit_logs",
         "consent_records",
@@ -324,7 +326,7 @@ def clear_demo_data(conn, user_id):
 
 # Remember table rows so generated timestamps can match their simulated event dates
 def capture_seed_rows(user_id):
-    tables = ("health_metrics", "activity_logs", "habit_logs", "health_profile_history", "goal_history", "consent_records")
+    tables = ("health_metrics", "activity_logs", "habit_logs", "nutrition_logs", "health_profile_history", "goal_history", "consent_records")
     with get_conn() as conn:
         return {
             table: {row["id"] for row in conn.execute(f"SELECT id FROM {table} WHERE user_id = %s", (user_id,)).fetchall()}
@@ -338,6 +340,7 @@ def set_new_row_dates(conn, user_id, old_rows, event_time):
         "health_metrics": ("recorded_at", "created_at"),
         "activity_logs": ("performed_at", "created_at"),
         "habit_logs": ("logged_at", "created_at"),
+        "nutrition_logs": ("logged_at", "created_at"),
         "health_profile_history": ("recorded_at", "snapshot_at"),
         "goal_history": ("recorded_at", "snapshot_at"),
         "consent_records": ("granted_at",),
@@ -386,6 +389,16 @@ def onboarding_values(main):
         outdoor_walking_minutes=30,
         dietary_preferences=[],
         dietary_restrictions=[],
+        meals_per_day=3,
+        snacks_per_day=2,
+        timezone="Europe/Tallinn",
+        preferred_meal_times={
+            "breakfast": "08:00",
+            "snack_1": "10:30",
+            "lunch": "12:30",
+            "snack_2": "15:30",
+            "dinner": "19:00",
+        },
         health_limitations=[],
         unit_preference="metric",
     )
@@ -465,6 +478,77 @@ def demo_events():
     return sorted(events, key=lambda event: event[0])
 
 
+# Build Ana's plans from eligible catalog recipes and the backend nutrition calculator
+def seed_demo_meal_plans(main, user_id, authorization, today, timezone_name, meal_times):
+    profile_data = main.get_profile(authorization)
+    targets = main.meal_plan_targets(profile_data["profile"], profile_data["goals"], authorization)
+    with get_conn() as conn:
+        food_rules = main.meal_plan_food_rules(conn, user_id)
+    dietary_tags, active_allergens, disliked_ingredients = food_rules
+    candidates_by_type = {}
+    with get_conn() as conn:
+        for meal_type in ("breakfast", "lunch", "dinner", "snack"):
+            eligible_ids = main.eligible_recipe_ids(
+                conn,
+                active_allergens,
+                disliked_ingredients,
+                [tag for tag in dietary_tags if tag in main.RECIPE_DIET_TAGS],
+                meal=meal_type,
+            )
+            rows = conn.execute(
+                "SELECT id FROM recipes WHERE id = ANY(%s) "
+                "AND calculated_nutrition_per_serving->>'complete' = 'true' ORDER BY title",
+                (eligible_ids,),
+            ).fetchall()
+            candidates = []
+            for row in rows:
+                try:
+                    candidates.append(main.meal_plan_catalog_recipe(conn, row["id"], meal_type, food_rules))
+                except main.HTTPException:
+                    continue
+                if len(candidates) == 8:
+                    break
+            if not candidates:
+                raise RuntimeError(f"The demo meal plan needs eligible catalog recipes for {meal_type}")
+            candidates_by_type[meal_type] = candidates
+
+    def save_plan(duration, start_date):
+        meals_per_day = 3
+        snacks_per_day = 2
+        slots = main.meal_plan_slots(start_date, duration, meals_per_day, snacks_per_day, meal_times, timezone_name)
+        selections = []
+        slots_per_day = meals_per_day + snacks_per_day
+        for index, slot in enumerate(slots):
+            day_index, slot_index = divmod(index, slots_per_day)
+            candidates = candidates_by_type[slot["meal_type"]]
+            selected_index = (day_index + slot_index * 2) % len(candidates)
+            alternative_index = (selected_index + 1) % len(candidates)
+            alternative_ids = [candidates[alternative_index]["id"]] if len(candidates) > 1 else []
+            selections.append({
+                "slot_key": slot["slot_key"],
+                "recipe_id": candidates[selected_index]["id"],
+                "alternative_recipe_ids": alternative_ids,
+                "reason": "",
+            })
+        days = main.build_meal_plan_days({"slots": selections}, slots, candidates_by_type, targets)
+        plan = {
+            "duration": duration,
+            "start_date": start_date.isoformat(),
+            "end_date": (start_date + timedelta(days=6 if duration == "weekly" else 0)).isoformat(),
+            "timezone": timezone_name,
+            "meals_per_day": meals_per_day,
+            "snacks_per_day": snacks_per_day,
+            "daily_targets": {"calories": targets["calorie_target"], **targets["macronutrient_targets"]},
+            "strategy": "",
+            "days": days,
+        }
+        with get_conn() as conn:
+            main.save_meal_plan_snapshot(conn, user_id, plan, duration, start_date)
+
+    save_plan("daily", today - timedelta(days=1))
+    save_plan("weekly", today)
+
+
 # Recreate Ana's profile and timeline through the live endpoint handler functions
 def seed_demo_user():
     from app import main
@@ -489,7 +573,21 @@ def seed_demo_user():
     onboarding_time = datetime(2026, 10, 1, 8, tzinfo=timezone.utc)
     consent_rows = capture_seed_rows(user_id)["consent_records"]
     main.update_profile(
-        main.ProfileUpdateInput(consents=main.ConsentInput(terms_of_service=True, health_data=True, ai_processing=False)),
+        main.ProfileUpdateInput(consents=main.ConsentInput(terms_of_service=True, health_data=True, ai_processing=True)),
+        authorization,
+    )
+    settings = main.get_settings(authorization)
+    shared_fields = set(settings["ai_allowed_fields"])
+    shared_fields.update({"nutrition_history", "wellness_analytics"})
+    main.update_settings(
+        main.SettingsInput(
+            display_name="Ana Rivera",
+            allow_ai_processing=True,
+            allow_public_profile=settings["allow_public_profile"],
+            email_notifications=settings["email_notifications"],
+            allow_notes_in_ai=False,
+            ai_allowed_fields=sorted(shared_fields),
+        ),
         authorization,
     )
     with get_conn() as conn:
@@ -507,6 +605,43 @@ def seed_demo_user():
         conn.execute("UPDATE health_profiles SET created_at = %s, updated_at = %s WHERE user_id = %s", (onboarding_time, onboarding_time, user_id))
         conn.execute("UPDATE goals SET created_at = %s, started_at = %s WHERE user_id = %s", (onboarding_time, onboarding_time.date(), user_id))
 
+    # Use catalog recipes for Ana's nutrition history
+    nutrition_profile = main.get_profile(authorization).get("profile") or {}
+    _, nutrition_zone = main.nutrition_timezone(nutrition_profile)
+    local_now = datetime.now(nutrition_zone)
+    meal_times = [("breakfast", 8), ("lunch", 13), ("dinner", 19)]
+    nutrition_days = [*range(14), 20, 26, 29, 44, 58]
+    nutrition_menus = [
+        ("vitumbua", "ceviche", "nyama-choma"),
+        ("ackee-and-saltfish", "tom-yum-goong", "harira"),
+        ("ful-medames", "dal-tadka", "halaszle"),
+        ("syrniki", "skabu-putra", "fanesca"),
+        ("menemen", "qingzheng-yu", "olla-de-carne"),
+        ("masala-dosa", "gazpacho", "kak-ik"),
+        ("shakshuka", "sinigang", "garudhiya"),
+    ]
+    with get_conn() as conn:
+        catalog_recipes = conn.execute(
+            "SELECT id FROM recipes WHERE id = ANY(%s) AND calculated_nutrition_per_serving IS NOT NULL",
+            (list(dict.fromkeys(recipe_id for menu in nutrition_menus for recipe_id in menu)),),
+        ).fetchall()
+        available_recipe_ids = {recipe["id"] for recipe in catalog_recipes}
+        if any(recipe_id not in available_recipe_ids for menu in nutrition_menus for recipe_id in menu):
+            raise RuntimeError("The demo nutrition seed needs all selected catalog recipes")
+
+    nutrition_entries = []
+    for day_offset in sorted(nutrition_days, reverse=True):
+        log_date = local_now.date() - timedelta(days=day_offset)
+        menu = nutrition_menus[day_offset % len(nutrition_menus)]
+        day_entries = []
+        for (meal_type, hour), recipe_id in zip(meal_times, menu):
+            logged_at = datetime.combine(log_date, time(hour=hour), tzinfo=nutrition_zone)
+            if day_offset == 0 and logged_at > local_now:
+                continue
+            day_entries.append((logged_at, meal_type, recipe_id))
+        if day_offset == 0 and not day_entries:
+            day_entries.append((local_now - timedelta(minutes=2), "breakfast", menu[0]))
+        nutrition_entries.extend(day_entries)
     # Route each dated log through the exact function called by its live API endpoint
     for raw_time, kind, values in demo_events():
         event_time = datetime.fromisoformat(raw_time)
@@ -525,3 +660,15 @@ def seed_demo_user():
             main.create_habit_log(main.HabitLogInput(logged_at=event_time, **values), authorization)
         with get_conn() as conn:
             set_new_row_dates(conn, user_id, old_rows, event_time)
+    # Route each demo meal through the same Python calculator and history snapshot flow as a saved meal
+    for event_time, meal_type, recipe_id in sorted(nutrition_entries):
+        old_rows = capture_seed_rows(user_id)
+        main.create_nutrition_log(
+            main.NutritionLogInput(recipe_id=recipe_id, meal_type=meal_type, servings=1, logged_at=event_time),
+            authorization,
+        )
+        with get_conn() as conn:
+            set_new_row_dates(conn, user_id, old_rows, event_time)
+    with get_conn() as conn:
+        main.recalculate_wellness_score(conn, user_id, authorization=authorization)
+    seed_demo_meal_plans(main, user_id, authorization, local_now.date(), nutrition_zone.key, nutrition_profile.get("preferred_meal_times") or {})

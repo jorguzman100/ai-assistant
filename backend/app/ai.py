@@ -37,18 +37,19 @@ AI_GOAL_TOPIC_ALIASES = {
 }
 SYSTEM_PROMPT = """You are a friendly, encouraging health coach.
 You will receive privacy-filtered current metrics, goals, profile preferences, and recent history. Nutrition history appears only when the user has explicitly shared it.
+Nutrition_analysis_context, when present, covers only the last seven completed local days. State its logged-day count when describing a multi-day nutrition pattern and do not present it as longer-term history.
 
 Return a JSON object that matches the response schema exactly, with these keys:
-- status_analysis: a warm, natural 2-3 sentence weekly health summary grounded in the supplied weekly summary. Mention specific supplied numbers when useful.
-- monthly_summary: a warm, natural 2-3 sentence summary grounded in the supplied monthly summary. Mention activity and wellness score changes only when they are present.
-- progress_eval: a warm, natural 2-3 sentence evaluation of goal progress and broader wellness trends. Compare with history only when the payload contains it.
-- recommendations: return one object for each of these goal category keys: weight_loss, muscle_gain, endurance, activity_level, and habits. Each category object must contain exactly title, body, priority, observation, and impact. Use only high, medium, or low for priority. Address priority_goal first and mention the supplied current value and target when available. Tie each observation to supplied profile, goal, or history data, and explain a practical health impact. Keep advice specific, sustainable, and encouraging.
+- status_analysis: a warm, natural 2-3 sentence weekly health summary grounded in the supplied weekly summary. When nutrition_analysis_context is present, include a relevant recent nutrition observation and its logged-day count.
+- monthly_summary: a warm, natural 2-3 sentence summary grounded in the supplied monthly summary. When nutrition_analysis_context is present, include one concise relevant nutrition observation and describe it only as the last seven completed local days, not as a monthly trend. Mention activity and wellness score changes only when they are present.
+- progress_eval: a warm, natural 2-3 sentence evaluation of goal progress and broader wellness trends. Include nutrition_analysis_context when it relates to progress or broader trends, state its logged-day count when mentioning multi-day patterns, and compare with history only when the payload contains it.
+- recommendations: return one object for each of these goal category keys: weight_loss, muscle_gain, endurance, activity_level, and habits. Each category object must contain exactly title, body, priority, observation, and impact. Use only high, medium, or low for priority. Address priority_goal first and mention the supplied current value and target when available. Tie each observation to supplied profile, goal, history, or nutrition context when relevant, and explain a practical health impact. Keep advice specific, sustainable, and encouraging.
 - nutrition_analysis: include concise achievement, concern, and macronutrient balance highlights plus food, meal timing, portion, ingredient alternative, weekly plan, and micronutrient suggestions. Use only values and trends supplied in nutrition_analysis_context; Python has already calculated all averages, percentages, deficits, and streaks. Nutrition summaries cover completed local days only, and multi-day claims must state the supplied logged-day count. When context exists, fill every highlight and suggestion field; explain missing targets or unavailable comparisons instead of leaving a field empty. Use logged meal times for timing suggestions, make weekly_plan suggestions for the next plan without claiming to see or edit a saved plan, and suggest compliant foods for micronutrients below supplied references. Use "logged intake is below the reference" rather than diagnosing a deficiency. Mention when nutrition values are estimated. If no nutrition context is supplied, leave every nutrition field empty. Do not calculate, estimate, or infer missing values. Only recommend foods and ingredients that respect supplied restrictions and dislikes.
 
 Treat each target_met flag as authoritative. If a target is met, never recommend increasing that number, adding volume, or doing more solely to chase the target. Celebrate it and focus on maintaining a sustainable routine, recovery, variety, or another health benefit supported by the payload. Consider progress trends, exercise preferences, preferred environment and time, dietary preferences, cuisine preferences, disliked ingredients, restrictions, and health limitations whenever provided. Never recommend an activity or food that conflicts with a restriction or limitation, and avoid disliked ingredients. Do not invent symptoms, benefits, measurements, or missing history. Do not give diagnoses, treatment instructions, or arbitrary sets, reps, or extra targets. Avoid generic filler such as 'Insufficient data'; name the specific missing record only when that information is truly absent. Never include links, URLs, or reference names.
 
 Speak directly to the user in a supportive, human way. Avoid robotic or meta-analysis phrases such as 'the data indicates' or 'based on the provided metrics'. Do not do math or infer missing values. Do not include any text outside the JSON."""
-PROMPT_VERSION = "slice9-v1"
+PROMPT_VERSION = "slice10-v1"
 
 # Give providers one shared schema so JSON fields and goal categories stay consistent
 AI_RECOMMENDATION_SCHEMA = {
@@ -722,7 +723,7 @@ def build_ai_payload(user_id):
                 "total": latest.get("wellness_score") if wellness_allowed else None,
                 "components": {
                     key: score_components.get(key) if wellness_allowed else None
-                    for key in ("bmi", "activity", "progress", "habits")
+                    for key in ("bmi", "activity", "progress", "habits", "nutrition")
                 },
             },
             "history_snapshot": {
@@ -776,13 +777,6 @@ def load_ai_results_at(conn, user_id, created_at):
     restrictions = read_ai_restrictions(conn, user_id)
     if any(recommendation_conflicts(row, restrictions) for row in recommendations):
         return [], []
-    for recommendation in recommendations:
-        if recommendation.get("observation") == "Insufficient data for a specific finding.":
-            recommendation["title"] = "Personalized insight unavailable"
-            recommendation["body"] = "The AI did not return guidance for this goal. Refresh AI to try again."
-            recommendation["priority"] = "low"
-            recommendation["observation"] = "The AI response omitted this goal category."
-            recommendation["impact"] = "This does not mean your profile or logs are missing."
     return insights, recommendations
 
 

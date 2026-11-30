@@ -167,8 +167,8 @@ export default function App() {
           <a className={`nav-item ${page === 'health_profile' ? 'active' : ''}`} onClick={() => { setProfileSection(''); setPage('health_profile') }}><span className="ico">🩺</span>Health Profile</a>
           <a className={`nav-item ${page === 'history' ? 'active' : ''}`} onClick={() => setPage('history')}><span className="ico">🕘</span>History</a>
           <div className="nav-group">Nutrition</div>
-          <a className={`nav-item ${page === 'recipes' ? 'active' : ''}`} onClick={() => setPage('recipes')}><span className="ico">🍲</span>Recipes</a>
           <a className={`nav-item ${page === 'meal_planner' ? 'active' : ''}`} onClick={() => setPage('meal_planner')}><span className="ico">🗓️</span>Meal Planner</a>
+          <a className={`nav-item ${page === 'recipes' ? 'active' : ''}`} onClick={() => setPage('recipes')}><span className="ico">🍲</span>Recipes</a>
           <div className="nav-group">Account</div>
           <a className={`nav-item ${page === 'settings' ? 'active' : ''}`} onClick={() => setPage('settings')}><span className="ico">⚙️</span>Privacy &amp; Settings</a>
           <a className={`nav-item ${page === 'export' ? 'active' : ''}`} onClick={() => setPage('export')}><span className="ico">📥</span>Export Data</a>

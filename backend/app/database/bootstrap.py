@@ -542,8 +542,11 @@ CREATE TABLE IF NOT EXISTS nutrition_logs (
     servings numeric(6,2) NOT NULL CHECK (servings > 0),
     logged_at timestamptz NOT NULL,
     nutrition_data jsonb NOT NULL,
+    metric_snapshot text,
     created_at timestamptz NOT NULL DEFAULT now()
 );
+
+ALTER TABLE nutrition_logs ADD COLUMN IF NOT EXISTS metric_snapshot text;
 
 CREATE INDEX IF NOT EXISTS nutrition_logs_user_logged_at_idx ON nutrition_logs (user_id, logged_at);
 

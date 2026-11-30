@@ -467,7 +467,7 @@ export default function MealPlanner({ onNavigate }: MealPlannerProps) {
               <div className="meal-plan-meal-main">
                 <strong>{meal.title}</strong>
                 <span>{nutritionLine(meal.nutrition).join(' · ')}</span>
-                <small>{meal.reason} · {meal.servings.toFixed(2)} servings</small>
+                <small>{meal.reason ? `${meal.reason} · ` : ''}{meal.servings.toFixed(2)} servings</small>
               </div>
               <div className="meal-plan-meal-actions">
                 <button className="btn btn-ghost btn-sm" type="button" onClick={() => void regenerateMeal(day.date, mealIndex)} disabled={savingAction !== '' || generating}>

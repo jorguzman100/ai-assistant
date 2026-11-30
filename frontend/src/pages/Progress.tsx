@@ -42,6 +42,54 @@ function GoalProgressGroup({ goal, unit }: { goal: GoalProgress; unit: UnitPrefe
   </div>
 }
 
+// Compare saved nutrition averages for the selected current and previous periods
+function NutritionPeriodComparison({ current, previous, targets }: { current: ApiObject; previous: ApiObject; targets: ApiObject }) {
+  const macros = [
+    { key: 'calories', label: 'Calories', unit: 'kcal', current: current.averages?.calories, previous: previous.averages?.calories },
+    { key: 'protein', label: 'Protein', unit: 'g', current: current.averages?.protein, previous: previous.averages?.protein },
+    { key: 'carbs', label: 'Carbs', unit: 'g', current: current.averages?.carbs, previous: previous.averages?.carbs },
+    { key: 'fats', label: 'Fats', unit: 'g', current: current.averages?.fats, previous: previous.averages?.fats },
+  ]
+  const micros = (targets.micronutrients || []).filter((target: ApiObject) => target.target != null).map((target: ApiObject) => ({
+    key: target.key,
+    label: target.label,
+    unit: '%',
+    current: current.averages?.micronutrients?.[target.key]?.percent,
+    previous: previous.averages?.micronutrients?.[target.key]?.percent,
+  }))
+  const hasMacroData = Boolean(current.logged_days || previous.logged_days)
+  const hasMicroData = micros.some((item: ApiObject) => item.current != null || item.previous != null)
+  const formatValue = (value: number | string | null | undefined) => value == null ? '—' : Math.round(Number(value)).toLocaleString()
+  const comparisonItem = (item: ApiObject) => {
+    const max = Math.max(Number(item.previous) || 0, Number(item.current) || 0, 1)
+    return <div className={item.unit === '%' ? 'nutrition-micro-item' : 'nutrition-period-item'} key={item.key}>
+      <span className="compare-bar-value">{formatValue(item.previous)} · {formatValue(item.current)} {item.unit}</span>
+      <div className="compare-bar-pair">
+        {(['previous', 'current'] as const).map((period) => {
+          const value = item[period]
+          return <span className={`compare-bar ${period}`} key={period} title={value == null ? `No ${period} records` : `${period === 'previous' ? 'Previous' : 'Current'}: ${Math.round(Number(value))} ${item.unit}`} style={{ height: value == null ? 0 : `${Math.max(3, Number(value) / max * 48)}px`, visibility: value == null ? 'hidden' : 'visible' }} />
+        })}
+      </div>
+      <span className="compare-bar-label">{item.label}</span>
+    </div>
+  }
+
+  return <div className="compare-item-enhanced nutrition-compare-item" data-topic="nutrition">
+    <div className="ci-label">🥗 Nutrition</div>
+    {!hasMacroData ? <div className="nutrition-empty"><span>No nutrition data in these periods.</span></div> : <>
+      <section className="nutrition-comparison-section">
+        <div className="nutrition-micro-heading">Macros intake</div>
+        <div className="nutrition-period-grid">{macros.map(comparisonItem)}</div>
+      </section>
+      {hasMicroData && <section className="nutrition-comparison-section">
+        <div className="nutrition-micro-heading">Micros intake as percent of target value</div>
+        <div className="nutrition-micro-grid">{micros.map(comparisonItem)}</div>
+      </section>}
+      <div className="nutrition-period-legend"><span><i className="compare-period-swatch previous" />Previous period</span><span><i className="compare-period-swatch current" />Current period</span></div>
+    </>}
+  </div>
+}
+
 // Load the same Chart.js browser build used by the prototype
 
 function Progress({ dataVersion, onDataChanged }: ProgressProps) {
@@ -51,7 +99,6 @@ function Progress({ dataVersion, onDataChanged }: ProgressProps) {
   const [goalError, setGoalError] = useState('')
   const [error, setError] = useState('')
   const [range, setRange] = useState(30)
-  const [nutritionPeriod, setNutritionPeriod] = useState<'weekly' | 'monthly'>('weekly')
   const [compare, setCompare] = useState('weekly')
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [menuOpen, setMenuOpen] = useState(false)
@@ -64,6 +111,7 @@ function Progress({ dataVersion, onDataChanged }: ProgressProps) {
   const weightCanvas = useRef<HTMLCanvasElement | null>(null)
   const radarCanvas = useRef<HTMLCanvasElement | null>(null)
   const nutritionCanvas = useRef<HTMLCanvasElement | null>(null)
+  const nutritionMicroCanvas = useRef<HTMLCanvasElement | null>(null)
   const macroCanvas = useRef<HTMLCanvasElement | null>(null)
   const unit = data?.unit_preference || 'metric'
 
@@ -118,15 +166,20 @@ function Progress({ dataVersion, onDataChanged }: ProgressProps) {
   const [now] = useState(() => new Date())
   const progressEnd = now
   const nutrition = data?.nutrition || {}
+  const nutritionComparison = nutrition.periods?.[compare] || {}
+  const comparisonNutritionCurrent = nutritionComparison.current || {}
+  const comparisonNutritionPrevious = nutritionComparison.previous || {}
   const nutritionDays = useMemo(() => {
     const days = nutrition.daily || []
-    if (!range || !nutrition.today) return days
+    if (!nutrition.today) return days
+    const periodDays = compare === 'weekly' ? 7 : 30
     const start = new Date(`${nutrition.today}T00:00:00Z`)
-    start.setUTCDate(start.getUTCDate() - range + 1)
+    start.setUTCDate(start.getUTCDate() - periodDays + 1)
     const firstDate = start.toISOString().slice(0, 10)
     return days.filter((item: ApiObject) => item.date >= firstDate && item.date <= nutrition.today)
-  }, [nutrition.daily, nutrition.today, range])
-  const selectedNutritionPeriod = nutrition.periods?.[nutritionPeriod]?.current || {}
+  }, [nutrition.daily, nutrition.today, compare])
+  const selectedNutritionPeriod = nutrition.periods?.[compare]?.current || {}
+  const nutritionGoalProgress = selectedNutritionPeriod.goal_progress || null
   const nutritionAnalysis = data?.nutrition_analysis || null
   const nutritionHighlights = nutritionAnalysis ? [
     { label: 'Achievement', text: nutritionAnalysis.highlights?.achievement },
@@ -153,8 +206,8 @@ function Progress({ dataVersion, onDataChanged }: ProgressProps) {
   const wellnessGoal = goals.find((goal) => goal.status === 'active' && (goal.component_key || goal.metric) === 'wellness_score')
   const targetWeightRaw = weightGoal?.target_value ?? data?.profile?.target_weight_kg
   const periodLength = compare === 'weekly' ? 7 : 30
-  const currentStart = new Date(progressEnd.getTime() - periodLength * 86400000)
-  const previousStart = new Date(progressEnd.getTime() - periodLength * 2 * 86400000)
+  const currentStart = new Date(progressEnd.getTime() - (periodLength - 1) * 86400000)
+  const previousStart = new Date(progressEnd.getTime() - (periodLength * 2 - 1) * 86400000)
   const currentActivities = (data?.activities || []).filter((item) => asDate(item.performed_at) >= currentStart && asDate(item.performed_at) <= progressEnd)
   const previousActivities = (data?.activities || []).filter((item) => asDate(item.performed_at) >= previousStart && asDate(item.performed_at) < currentStart)
   const currentHabits = (data?.habits || []).filter((item) => asDate(item.logged_at) >= currentStart && asDate(item.logged_at) <= progressEnd)
@@ -275,7 +328,7 @@ function Progress({ dataVersion, onDataChanged }: ProgressProps) {
         </div>
       </div>
     }
-    return <div className="ai-rec" style={{ opacity: 0.6 }}><div className="ai-priority-dot low" /><div className="ai-rec-body"><div className="ai-rec-title">No insights yet<span className={`ai-goal-capsule ${topic.goal}`}>{topic.label}</span></div><div className="ai-rec-text">Keep logging to generate personalized insights.</div></div></div>
+    return null
   }
 
   // Keep the prototype's Chart.js chart types, labels, targets, and colors
@@ -291,10 +344,11 @@ function Progress({ dataVersion, onDataChanged }: ProgressProps) {
       data: {
         labels,
         datasets: [
-          { label: 'BMI (30%)', data: scoreMetrics.map((item) => Number(item.score_components.bmi || 0) * 0.3), borderColor: 'transparent', backgroundColor: 'rgba(59,130,246,.35)', fill: true, tension: 0, pointRadius: 0, stack: 'components' },
-          { label: 'Activity (30%)', data: scoreMetrics.map((item) => Number(item.score_components.activity || 0) * 0.3), borderColor: 'transparent', backgroundColor: 'rgba(16,185,129,.35)', fill: true, tension: 0, pointRadius: 0, stack: 'components' },
+          { label: 'BMI (20%)', data: scoreMetrics.map((item) => Number(item.score_components.bmi || 0) * 0.2), borderColor: 'transparent', backgroundColor: 'rgba(59,130,246,.35)', fill: true, tension: 0, pointRadius: 0, stack: 'components' },
+          { label: 'Activity (20%)', data: scoreMetrics.map((item) => Number(item.score_components.activity || 0) * 0.2), borderColor: 'transparent', backgroundColor: 'rgba(16,185,129,.35)', fill: true, tension: 0, pointRadius: 0, stack: 'components' },
           { label: 'Progress (20%)', data: scoreMetrics.map((item) => Number(item.score_components.progress || 0) * 0.2), borderColor: 'transparent', backgroundColor: 'rgba(245,158,11,.35)', fill: true, tension: 0, pointRadius: 0, stack: 'components' },
           { label: 'Habits (20%)', data: scoreMetrics.map((item) => Number(item.score_components.habits || 0) * 0.2), borderColor: 'transparent', backgroundColor: 'rgba(168,85,247,.35)', fill: true, tension: 0, pointRadius: 0, stack: 'components' },
+          { label: 'Nutrition (20%)', data: scoreMetrics.map((item) => Number(item.score_components.nutrition || 0) * 0.2), borderColor: 'transparent', backgroundColor: 'rgba(236,72,153,.35)', fill: true, tension: 0, pointRadius: 0, stack: 'components' },
           { label: 'Total', data: scoreMetrics.map((item) => item.wellness_score), borderColor: '#f1f5f9', borderWidth: 2.5, tension: 0, pointRadius: 3, pointBackgroundColor: '#f1f5f9', fill: false, stack: 'total' },
           { label: 'Target', data: scoreMetrics.map(() => wellnessGoal ? Number(wellnessGoal.target_value) : 80), borderColor: '#3b82f6', borderDash: [6, 4], pointRadius: 0, borderWidth: 1.5, stack: 'target' },
         ],
@@ -331,17 +385,38 @@ function Progress({ dataVersion, onDataChanged }: ProgressProps) {
     }
     if (radarCanvas.current) charts.push(new Chart(radarCanvas.current, radarChart))
 
-    const nutritionLabels = nutritionDays.map((item: ApiObject) => item.date)
+    const nutritionLabels = nutritionDays.map((item: ApiObject) => compare === 'weekly'
+      ? new Date(`${item.date}T00:00:00Z`).toLocaleDateString(undefined, { weekday: 'short', timeZone: 'UTC' })
+      : item.date)
+    const macroTargets = nutrition.targets?.macros || {}
     const nutritionChart = {
       type: 'line',
       data: { labels: nutritionLabels, datasets: [
-        { label: 'Calories logged (kcal)', data: nutritionDays.map((item: ApiObject) => item.calories), borderColor: '#10b981', backgroundColor: 'rgba(16,185,129,.14)', fill: true, tension: 0.3, pointRadius: 3, pointBackgroundColor: '#10b981', borderWidth: 2.3 },
-        { label: 'Daily target (kcal)', data: nutritionDays.map((item: ApiObject) => item.calorie_target), borderColor: '#f59e0b', borderDash: [6, 4], pointRadius: 0, borderWidth: 1.6 },
-        { label: 'Above/below target (kcal)', data: nutritionDays.map((item: ApiObject) => item.calorie_gap), borderColor: '#a855f7', backgroundColor: 'rgba(168,85,247,.08)', tension: 0.3, pointRadius: 2, pointBackgroundColor: '#a855f7', borderWidth: 1.7, yAxisID: 'y1' },
+        { label: 'Protein', data: nutritionDays.map((item: ApiObject) => item.protein), borderColor: '#ec4899', backgroundColor: 'rgba(236,72,153,.16)', fill: true, tension: 0.25, pointRadius: 0, borderWidth: 1.8 },
+        { label: 'Carbohydrates', data: nutritionDays.map((item: ApiObject) => item.carbs), borderColor: '#10b981', backgroundColor: 'rgba(16,185,129,.12)', fill: true, tension: 0.25, pointRadius: 0, borderWidth: 1.8 },
+        { label: 'Fat', data: nutritionDays.map((item: ApiObject) => item.fats), borderColor: '#f59e0b', backgroundColor: 'rgba(245,158,11,.12)', fill: true, tension: 0.25, pointRadius: 0, borderWidth: 1.8 },
+        { label: 'Calories · right axis', data: nutritionDays.map((item: ApiObject) => item.calories), borderColor: '#3b82f6', tension: 0.25, pointRadius: 0, borderWidth: 2.2, yAxisID: 'y1' },
+        { label: 'Protein target', data: nutritionDays.map(() => macroTargets.protein), borderColor: '#3b82f6', borderDash: [3, 5], pointRadius: 0, borderWidth: 1, fill: false },
+        { label: 'Carbohydrates target', data: nutritionDays.map(() => macroTargets.carbs), borderColor: '#3b82f6', borderDash: [3, 5], pointRadius: 0, borderWidth: 1, fill: false },
+        { label: 'Fat target', data: nutritionDays.map(() => macroTargets.fats), borderColor: '#3b82f6', borderDash: [3, 5], pointRadius: 0, borderWidth: 1, fill: false },
+        { label: 'Calories target', data: nutritionDays.map((item: ApiObject) => item.calorie_target), borderColor: '#3b82f6', borderDash: [6, 4], pointRadius: 0, borderWidth: 1.3, yAxisID: 'y1' },
+        { label: 'Calorie deficit/surplus', data: nutritionDays.map((item: ApiObject) => item.calorie_gap), borderColor: '#a855f7', tension: 0.25, pointRadius: 0, borderWidth: 1.6, yAxisID: 'y2' },
       ] },
-      options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: true, position: 'bottom', labels: { color: '#94a3b8', boxWidth: 12, font: { size: 11 }, usePointStyle: true } } }, scales: { y: { beginAtZero: true, title: { display: true, text: 'kcal intake', color: '#94a3b8' }, grid: { color: 'rgba(45,58,82,.5)' }, ticks: { color: '#94a3b8' } }, y1: { position: 'right', title: { display: true, text: 'target gap', color: '#a855f7' }, grid: { display: false }, ticks: { color: '#a855f7' } }, x: { grid: { color: 'rgba(45,58,82,.25)' }, ticks: { color: '#94a3b8' } } } },
+      options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { y: { beginAtZero: true, title: { display: true, text: 'grams', color: '#94a3b8' }, grid: { color: 'rgba(45,58,82,.5)' }, ticks: { color: '#94a3b8' } }, y1: { position: 'right', beginAtZero: true, title: { display: true, text: 'kcal', color: '#3b82f6' }, grid: { display: false }, ticks: { color: '#3b82f6' } }, y2: { display: false, suggestedMin: -1000, suggestedMax: 1000, grid: { display: false } }, x: { grid: { color: 'rgba(45,58,82,.25)' }, ticks: { color: '#94a3b8', autoSkip: true, maxTicksLimit: compare === 'weekly' ? 7 : 8, maxRotation: compare === 'weekly' ? 0 : 45, minRotation: compare === 'weekly' ? 0 : 45 } } } },
     }
     if (nutritionCanvas.current && nutritionDays.length) charts.push(new Chart(nutritionCanvas.current, nutritionChart))
+    const micronutrientTargets = (nutrition.targets?.micronutrients || []).filter((target: ApiObject) => target.target != null)
+    if (nutritionMicroCanvas.current && selectedNutritionPeriod.logged_days && micronutrientTargets.length) {
+      const microChart = {
+        type: 'radar',
+        data: { labels: micronutrientTargets.map((target: ApiObject) => target.label), datasets: [
+          { label: 'Average intake', data: micronutrientTargets.map((target: ApiObject) => Math.min(100, Number(selectedNutritionPeriod.averages?.micronutrients?.[target.key]?.percent || 0))), borderColor: '#ec4899', backgroundColor: 'rgba(236,72,153,.20)', pointBackgroundColor: '#ec4899', pointBorderColor: '#182235', pointRadius: 4, borderWidth: 2.5 },
+          { label: '100% reference', data: micronutrientTargets.map(() => 100), borderColor: '#3b82f6', borderDash: [2, 5], backgroundColor: 'transparent', pointRadius: 0, borderWidth: 1.3 },
+        ] },
+        options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { r: { min: 0, max: 100, ticks: { display: false, stepSize: 25 }, grid: { color: 'rgba(148,163,184,.2)' }, angleLines: { color: 'rgba(148,163,184,.2)' }, pointLabels: { color: '#94a3b8', font: { size: 10, weight: '600' } } } } },
+      }
+      charts.push(new Chart(nutritionMicroCanvas.current, microChart))
+    }
     if (macroCanvas.current && nutrition.meals?.length) {
       const macroChart = {
         type: 'doughnut',
@@ -351,13 +426,14 @@ function Progress({ dataVersion, onDataChanged }: ProgressProps) {
       charts.push(new Chart(macroCanvas.current, macroChart))
     }
     return () => charts.forEach((chart) => chart.destroy())
-  }, [chartReady, data, filteredMetrics, radar, targetWeightRaw, unit, wellnessGoal, range, nutritionDays, nutrition.meals, nutrition.macro_percentages])
+  }, [chartReady, data, filteredMetrics, radar, targetWeightRaw, unit, wellnessGoal, range, nutritionDays, nutrition.meals, nutrition.macro_percentages, compare, selectedNutritionPeriod])
 
   if (!data) return <>
     <header className="topbar">
       <button className="icon-btn" id="menu-toggle" aria-label="Toggle menu" onClick={() => { const open = !sidebarOpen; setSidebarOpen(open); document.getElementById('sidebar')?.classList.toggle('open', open) }}>☰</button>
       <div className="topbar-title">Progress</div>
       <div className="topbar-actions">
+        <button id="progress-ai-refresh" className={`progress-ai-refresh${aiLoading ? ' refreshing' : ''}`} onClick={refreshAi} disabled={!data || aiLoading} aria-busy={aiLoading}><span className="refresh-icon">↺</span> {aiLoading ? 'Refreshing…' : 'Refresh AI'}</button>
         <div className="add-menu">
           <button className="btn btn-primary btn-sm add-menu-trigger" onClick={() => setMenuOpen(!menuOpen)} aria-expanded={menuOpen}><span className="add-plus">+</span><span className="add-label">Add entry</span><span className="add-caret">▾</span></button>
           {menuOpen && <div className="add-menu-panel">
@@ -366,7 +442,6 @@ function Progress({ dataVersion, onDataChanged }: ProgressProps) {
             <button className="add-menu-item" onClick={() => { setModal('lifestyle'); setMenuOpen(false) }}><span className="add-ico" data-topic="lifestyle">💧</span><span><span className="add-title">Log lifestyle habit</span><span className="add-sub">Sleep, water, meditation…</span></span></button>
           </div>}
         </div>
-        <button id="progress-ai-refresh" className={`progress-ai-refresh${aiLoading ? ' refreshing' : ''}`} onClick={refreshAi} disabled={!data || aiLoading} aria-busy={aiLoading}><span className="refresh-icon">↺</span> {aiLoading ? 'Refreshing…' : 'Refresh AI'}</button>
       </div>
     </header>
     {sidebarOpen && <button className="drawer-backdrop" aria-label="Close menu" onClick={() => { setSidebarOpen(false); document.getElementById('sidebar')?.classList.remove('open') }} />}
@@ -381,60 +456,59 @@ function Progress({ dataVersion, onDataChanged }: ProgressProps) {
     <button className="icon-btn" id="menu-toggle" aria-label="Toggle menu" onClick={() => { const open = !sidebarOpen; setSidebarOpen(open); document.getElementById('sidebar')?.classList.toggle('open', open) }}>☰</button>
     <div className="topbar-title">Progress</div>
     <div className="topbar-actions">
+      <button id="progress-ai-refresh" className={`progress-ai-refresh${aiLoading ? ' refreshing' : ''}`} onClick={refreshAi} disabled={aiLoading} aria-busy={aiLoading}><span className="refresh-icon">↺</span> {aiLoading ? 'Refreshing…' : 'Refresh AI'}</button>
       <div className="add-menu">
         <button className="btn btn-primary btn-sm add-menu-trigger" onClick={() => setMenuOpen(!menuOpen)} aria-expanded={menuOpen}><span className="add-plus">+</span><span className="add-label">Add entry</span><span className="add-caret">▾</span></button>
         {menuOpen && <div className="add-menu-panel">
           <button className="add-menu-item" onClick={() => { setModal('weight'); setMenuOpen(false) }}><span className="add-ico" data-topic="bmi">⚖️</span><span><span className="add-title">Log weight</span><span className="add-sub">Track a measurement</span></span></button>
           <button className="add-menu-item" onClick={() => { setModal('activity'); setMenuOpen(false) }}><span className="add-ico" data-topic="activity">🏃</span><span><span className="add-title">Log activity</span><span className="add-sub">Session, strength &amp; endurance</span></span></button>
+          <button className="add-menu-item" onClick={() => { setModal('nutrition'); setMenuOpen(false) }}><span className="add-ico" data-topic="nutrition">🍽️</span><span><span className="add-title">Log a meal</span><span className="add-sub">Track calories and nutrients</span></span></button>
           <button className="add-menu-item" onClick={() => { setModal('lifestyle'); setMenuOpen(false) }}><span className="add-ico" data-topic="lifestyle">💧</span><span><span className="add-title">Log lifestyle habit</span><span className="add-sub">Sleep, water, meditation…</span></span></button>
         </div>}
       </div>
-      <button id="progress-ai-refresh" className={`progress-ai-refresh${aiLoading ? ' refreshing' : ''}`} onClick={refreshAi} disabled={aiLoading} aria-busy={aiLoading}><span className="refresh-icon">↺</span> {aiLoading ? 'Refreshing…' : 'Refresh AI'}</button>
     </div>
   </header>{sidebarOpen && <button className="drawer-backdrop" aria-label="Close menu" onClick={() => { setSidebarOpen(false); document.getElementById('sidebar')?.classList.remove('open') }} />}
     <main className="view">
       <div className="progress-header-controls" style={{ justifyContent: 'flex-start', marginBottom: 16 }}>
         <p className="muted" style={{ margin: 0 }}>Goals, charts, and AI insights for each topic — side by side.</p>
       </div>
-      <div className="card mb-24"><div className="card-header"><div className="card-title">📊 Goal comparison · this {compare === 'weekly' ? 'week' : 'month'} vs previous <span style={{ color: 'var(--text-muted)', fontSize: 11, fontWeight: 500 }}>· {dateLabel(currentStart)}–{dateLabel(progressEnd)} vs {dateLabel(previousStart)}–{dateLabel(currentStart)} · {filteredMetrics.filter((item) => item.weight_kg != null || item.wellness_score != null).length} entries</span></div><div className="compare-toggle"><button className={compare === 'weekly' ? 'active' : ''} onClick={() => setCompare('weekly')}>Weekly</button><button className={compare === 'monthly' ? 'active' : ''} onClick={() => setCompare('monthly')}>Monthly</button></div></div><div className="compare-cards-grid">{comparisonItems.map((item) => { const known = item.entries.filter((entry) => entry.current != null && entry.previous != null); const change = known.length ? delta(Number(known[0].current), Number(known[0].previous), item.down) : null; return <div className="compare-item-enhanced" data-topic={item.topic} key={item.title}><div className="ci-label">{item.title}</div>{item.entries.length ? <div className="compare-bars-chart">{item.entries.map((entry) => { const max = Math.max(entry.current || 0, entry.previous || 0, 1); return <div className="compare-bar-group" key={entry.label}><div className="compare-bar-pair" style={{ height: '72px' }}>{[{ type: 'previous', value: entry.previous }, { type: 'current', value: entry.current }].map((bar) => <div key={bar.type} style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'flex-end', height: '72px' }}><span className="compare-bar-value">{bar.value == null ? '—' : bar.value}</span><div className={`compare-bar ${bar.type}`} style={{ height: `${bar.value == null ? 0 : Math.max(6, bar.value / max * 52)}px`, width: '18px' }} title={bar.value == null ? `No ${bar.type} record` : `${bar.type === 'previous' ? 'Previous' : 'Current'}: ${bar.value}`} /></div>)}</div><div className="compare-bar-label">{entry.label}</div>{entry.current == null && <span className="hint">No current record</span>}{entry.current != null && entry.previous == null && <span className="hint">No previous record</span>}</div> })}</div> : <div className="empty" style={{ padding: 16 }}>No records yet</div>}{change && <div className="ci-delta"><span className={`ci-capsule ${change.className}`}>{change.value ? '↗' : '●'} {change.value}% · {change.label}</span></div>}</div> })}</div></div>
-      <div className="flex mb-16" style={{ justifyContent: 'flex-end' }}><div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 6 }}><span className="hint">Time range applies to charts and heatmap below</span><div className="segmented">{ranges.map((item) => <button className={`seg ${range === item.days ? 'active' : ''}`} onClick={() => setRange(item.days)} key={item.days}>{item.label}</button>)}</div></div></div>
-      <section className="card mb-24 nutrition-progress-card" data-topic="nutrition">
-        <div className="card-header"><div className="card-title"><span className="topic-dot" />Nutrition intake</div><div className="nutrition-progress-controls"><div className="compare-toggle"><button className={nutritionPeriod === 'weekly' ? 'active' : ''} aria-pressed={nutritionPeriod === 'weekly'} onClick={() => setNutritionPeriod('weekly')}>Weekly</button><button className={nutritionPeriod === 'monthly' ? 'active' : ''} aria-pressed={nutritionPeriod === 'monthly'} onClick={() => setNutritionPeriod('monthly')}>Monthly</button></div><button className="btn btn-primary btn-sm" onClick={() => setModal('nutrition')}>+ Log a meal</button></div></div>
-        {nutritionDays.length ? <>
-          <div className="nutrition-period-summary"><div><span>Logged-day average</span><strong>{selectedNutritionPeriod.averages?.calories == null ? '—' : `${Math.round(selectedNutritionPeriod.averages.calories)} kcal`}</strong><small>{selectedNutritionPeriod.logged_days || 0} logged day{selectedNutritionPeriod.logged_days === 1 ? '' : 's'} this {nutritionPeriod === 'weekly' ? 'week' : 'month'}</small></div><div><span>Daily target</span><strong>{nutrition.targets?.calories == null ? '—' : `${Math.round(nutrition.targets.calories)} kcal`}</strong><small className={selectedNutritionPeriod.calorie_gap == null ? '' : selectedNutritionPeriod.calorie_gap > 0 ? 'nutrition-gap-above' : 'nutrition-gap-below'}>{selectedNutritionPeriod.calorie_gap == null ? 'No target comparison available' : `${Math.abs(Math.round(selectedNutritionPeriod.calorie_gap))} kcal ${selectedNutritionPeriod.calorie_gap > 0 ? 'above' : 'below'} target on logged days`}</small></div><div><span>Previous period</span><strong>{nutrition.periods?.[nutritionPeriod]?.previous?.averages?.calories == null ? '—' : `${Math.round(nutrition.periods[nutritionPeriod].previous.averages.calories)} kcal`}</strong><small>{nutrition.periods?.[nutritionPeriod]?.previous?.logged_days || 0} logged day{nutrition.periods?.[nutritionPeriod]?.previous?.logged_days === 1 ? '' : 's'}</small></div></div>
-          <div className="nutrition-progress-grid"><div className="nutrition-progress-chart"><div className="nutrition-section-title">Calories by logged day</div>{chartReady ? <div className="chart-wrap"><canvas ref={nutritionCanvas} /></div> : <div className="empty">{error || 'Loading charts…'}</div>}<div className="hint">Shows intake against your daily target for days with recorded meals.</div></div><div className="nutrition-progress-side"><div className="nutrition-section-title">Average macros vs daily targets</div>{['protein', 'carbs', 'fats'].map((key) => { const target = nutrition.targets?.macros?.[key]; const amount = selectedNutritionPeriod.averages?.[key]; const percent = selectedNutritionPeriod.averages?.macro_percentages?.[key] || 0; const label = key === 'fats' ? 'Fat' : key[0].toUpperCase() + key.slice(1); return <div className="nutrition-progress-row" key={key}><div className="nutrition-progress-label"><span>{label}</span><strong>{amount == null ? '—' : `${Number(amount).toFixed(1)} / ${target == null ? '—' : Number(target).toFixed(0)} g`}</strong></div><div className="nutrition-progress-track"><div className="nutrition-progress-fill" style={{ width: `${percent}%` }} /></div></div> })}
-            {nutrition.meals?.length > 0 && <div className="nutrition-donut-block"><div className="nutrition-section-title">Today's macro split</div><div className="nutrition-donut-wrap"><canvas ref={macroCanvas} /></div></div>}
-            <div className="nutrition-section-title micronutrient-title">Micronutrients · average per logged day</div><div className="nutrition-reference-note">Reference values use age and gender already saved in your profile. Omega-3 target comparison is unavailable because catalog values are not ALA-specific.</div>{(nutrition.targets?.micronutrients || []).map((target: ApiObject) => { const item = selectedNutritionPeriod.averages?.micronutrients?.[target.key]; const amount = item?.amount; const percent = item?.percent || 0; return <div className="nutrition-micro-row" key={target.key}><div className="nutrition-progress-label"><span>{target.label}{item?.estimated && <em>Estimate / assumption</em>}</span><strong>{amount == null ? '—' : `${Number(amount).toFixed(target.unit === 'µg' ? 1 : 0)} / ${target.target == null ? '—' : Number(target.target).toFixed(0)} ${target.unit}`}</strong></div>{target.target == null ? <small className="muted">Reference unavailable</small> : <div className="nutrition-progress-track"><div className="nutrition-progress-fill micro" style={{ width: `${percent}%` }} /></div>}</div> })}
-            <div className="nutrition-insight-panel">
-              <div className="nutrition-section-title">AI insight</div>
-              {nutritionAnalysis ? <article className={`ai-rec${nutritionAiExpanded ? ' expanded' : ''}`} data-topic="nutrition">
-                <div className="ai-priority-dot medium" />
-                <div className="ai-rec-body">
-                  <button className="ai-rec-header" type="button" aria-expanded={nutritionAiExpanded} aria-controls="nutrition-ai-details-progress" onClick={() => setExpandedAiId(nutritionAiExpanded ? null : 'nutrition-analysis')}>
-                    <div className="ai-rec-content">
-                      <div className="ai-rec-title">AI-driven nutrition analysis <span className="badge badge-info">nutrition</span></div>
-                      <div className="ai-rec-text">{nutritionAnalysis.highlights?.macronutrient_balance || 'Nutrition insights from your logged meals are ready.'}</div>
+      <div className="card mb-24">
+        <div className="card-header">
+          <div>
+            <div className="card-title">📊 Goal comparison and nutrition · this {compare === 'weekly' ? 'week' : 'month'} vs previous</div>
+            <div className="card-sub">{dateLabel(currentStart)}–{dateLabel(progressEnd)} vs {dateLabel(previousStart)}–{dateLabel(currentStart)} · {filteredMetrics.filter((item) => item.weight_kg != null || item.wellness_score != null).length} entries</div>
+          </div>
+          <div className="compare-toggle"><button className={compare === 'weekly' ? 'active' : ''} onClick={() => setCompare('weekly')}>Weekly</button><button className={compare === 'monthly' ? 'active' : ''} onClick={() => setCompare('monthly')}>Monthly</button></div>
+        </div>
+        <div className="compare-cards-grid">
+          {comparisonItems.map((item) => {
+            const known = item.entries.filter((entry) => entry.current != null && entry.previous != null)
+            const change = known.length ? delta(Number(known[0].current), Number(known[0].previous), item.down) : null
+            return <div className="compare-item-enhanced" data-topic={item.topic} key={item.title}>
+              <div className="ci-label">{item.title}</div>
+              {item.entries.length ? <div className="compare-bars-chart">
+                {item.entries.map((entry) => {
+                  const max = Math.max(entry.current || 0, entry.previous || 0, 1)
+                  return <div className="compare-bar-group" key={entry.label}>
+                    <div className="compare-bar-pair" style={{ height: '72px' }}>
+                      {[{ type: 'previous', value: entry.previous }, { type: 'current', value: entry.current }].map((bar) => <div key={bar.type} style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'flex-end', height: '72px' }}>
+                        <span className="compare-bar-value">{bar.value == null ? '—' : bar.value}</span>
+                        <div className={`compare-bar ${bar.type}`} style={{ height: `${bar.value == null ? 0 : Math.max(6, bar.value / max * 52)}px`, width: '18px' }} title={bar.value == null ? `No ${bar.type} record` : `${bar.type === 'previous' ? 'Previous' : 'Current'}: ${bar.value}`} />
+                      </div>)}
                     </div>
-                    <span className="ai-rec-expand-icon">▼</span>
-                  </button>
-                  <div className="ai-rec-details" id="nutrition-ai-details-progress" aria-hidden={!nutritionAiExpanded}>
-                    <div className="nutrition-insight-grid">
-                      <section className="nutrition-insight-card" aria-label="Nutritional highlights">
-                        <h4>Nutritional highlights</h4>
-                        {nutritionHighlights.length ? <ul>{nutritionHighlights.map((item) => <li key={item.label}><strong>{item.label}:</strong> {item.text}</li>)}</ul> : <p>No notable highlight was available from the logged days.</p>}
-                      </section>
-                      <section className="nutrition-insight-card" aria-label="Improvement suggestions">
-                        <h4>Improvement suggestions</h4>
-                        {nutritionSuggestions.length ? <ul>{nutritionSuggestions.map((item) => <li key={item.label}><strong>{item.label}:</strong> {item.text}</li>)}</ul> : <p>No specific suggestion was available from the logged days.</p>}
-                      </section>
-                    </div>
+                    <div className="compare-bar-label">{entry.label}</div>
+                    {entry.current == null && <span className="hint">No current record</span>}
+                    {entry.current != null && entry.previous == null && <span className="hint">No previous record</span>}
                   </div>
-                </div>
-              </article> : <div className="nutrition-empty"><span>Share nutrition history in Privacy &amp; Settings, log meals, and refresh AI to receive personalized nutrition insights.</span></div>}
+                })}
+              </div> : <div className="empty" style={{ padding: 16 }}>No records yet</div>}
+              {change && <div className="ci-delta"><span className={`ci-capsule ${change.className}`}>{change.value ? '↗' : '●'} {change.value}% · {change.label}</span></div>}
             </div>
-          </div></div>
-        </> : <div className="nutrition-empty"><span className="empty-icon">📊</span><strong>No nutrition records in this range</strong><span>Log a meal made from a saved recipe to see intake and goal comparisons.</span><button className="btn btn-ghost btn-sm" onClick={() => setModal('nutrition')}>Choose a recipe</button></div>}
-      </section>
+          })}
+          <NutritionPeriodComparison current={comparisonNutritionCurrent} previous={comparisonNutritionPrevious} targets={nutrition.targets || {}} />
+        </div>
+      </div>
+      <div className="flex mb-16" style={{ justifyContent: 'flex-end' }}><div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 6 }}><span className="hint">Time range applies to charts and heatmap below</span><div className="segmented">{ranges.map((item) => <button className={`seg ${range === item.days ? 'active' : ''}`} onClick={() => setRange(item.days)} key={item.days}>{item.label}</button>)}</div></div></div>
       <div className="card mb-24" data-topic="general"><div className="card-header"><div className="card-title"><span className="topic-dot" />Wellness score</div>{statusCapsule(wellnessStatus)}</div>{filteredMetrics.some((item) => item.wellness_score != null && item.score_components) ? chartReady ? <div className="chart-wrap tall"><canvas ref={wellnessCanvas} /></div> : <div className="empty">Loading charts…</div> : <div className="empty"><div className="empty-icon">📭</div>No progress records yet.</div>}</div>
       <div className="card mb-24" data-topic="bmi"><div className="card-header"><div className="card-title"><span className="topic-dot" />BMI · Weight</div>{statusCapsule(bmiStatus)}</div><div className="topic-card"><div className="topic-main">{filteredMetrics.some((item) => item.weight_kg != null) && chartReady ? <div className="chart-wrap tall"><canvas ref={weightCanvas} /></div> : <div className="empty"><div className="empty-icon">📭</div>{filteredMetrics.some((item) => item.weight_kg != null) ? error || 'Loading charts…' : 'No weight records yet.'}</div>}</div><div className="topic-side">{goalError ? <div className="empty">{goalError}</div> : !goalProgressReady ? <div className="muted" style={{ fontSize: 13 }}>Loading goal progress…</div> : goalProgress.find((goal) => goal.key === 'weight_loss') ? <GoalProgressGroup goal={goalProgress.find((goal) => goal.key === 'weight_loss')!} unit={unit} /> : <div className="muted" style={{ fontSize: 13 }}>No weight goal set.</div>}<div className="progress-side-section"><div className="progress-side-label"><span className="icon">✨</span> AI insight</div>{insightFor(topics[0])}</div></div></div></div>
       <div className="card mb-24" data-topic="activity">
@@ -459,7 +533,62 @@ function Progress({ dataVersion, onDataChanged }: ProgressProps) {
         </div>
       </div>
       <div className="card mb-24" data-topic="lifestyle"><div className="card-header"><div className="card-title"><span className="topic-dot" />Lifestyle habits</div>{statusCapsule(lifestyleStatus)}</div><div className="topic-card"><div className="topic-main">{selectedRangeHabits.length || selectedRangeActivities.length ? chartReady ? <div className="chart-wrap tall"><canvas ref={radarCanvas} /></div> : <div className="empty">{error || 'Loading charts…'}</div> : <div className="empty"><div className="empty-icon">📭</div>No lifestyle or activity records in this range.</div>}<div className="hint mt-8">Radar uses average logged habit values and activity days within the selected range.</div></div><div className="topic-side">{goalError ? <div className="empty">{goalError}</div> : !goalProgressReady ? <div className="muted" style={{ fontSize: 13 }}>Loading goal progress…</div> : goalProgress.find((goal) => goal.key === 'habits') ? <GoalProgressGroup goal={goalProgress.find((goal) => goal.key === 'habits')!} unit={unit} /> : <div className="muted" style={{ fontSize: 13 }}>No habits goal set.</div>}<div className="progress-side-section"><div className="progress-side-label"><span className="icon">✨</span> AI insight</div>{insightFor(topics[4])}</div></div></div></div>
+      <section className="card mb-24 nutrition-progress-card" data-topic="nutrition">
+        <div className="card-header"><div><div className="card-title"><span className="topic-dot" />Nutrition progress</div>{selectedNutritionPeriod.logged_days > 0 && <div className="card-sub">Macronutrients and calories over time, plus average micronutrient intake compared with targets.</div>}</div>{selectedNutritionPeriod.logged_days > 0 && <span className="badge badge-muted">{compare === 'weekly' ? 'This week' : 'This month'}</span>}</div>
+        {selectedNutritionPeriod.logged_days ? <>
+          <div className="nutrition-overview-grid"><div className="nutrition-chart-column">
+            <section className="nutrition-chart-block nutrition-macro-panel">
+              <h3 className="nutrition-chart-title">Macronutrient intake</h3><p className="card-sub">Daily grams and calories {compare === 'weekly' ? 'across the week.' : 'across the month.'}</p>
+              {nutritionDays.length ? <>
+                <div className="nutrition-chart-legend"><span><i className="nutrition-legend-swatch" style={{ background: '#ec4899' }} />Protein</span><span><i className="nutrition-legend-swatch" style={{ background: '#10b981' }} />Carbohydrates</span><span><i className="nutrition-legend-swatch" style={{ background: '#f59e0b' }} />Fat</span><span><i className="nutrition-chart-line" style={{ borderColor: '#3b82f6' }} />Calories · right axis</span><span><i className="nutrition-chart-line" style={{ borderColor: '#a855f7' }} />Deficit/surplus</span></div>
+                <div className="nutrition-chart-legend nutrition-chart-targets"><span><i className="nutrition-legend-line" />Daily targets: protein {nutrition.targets?.macros?.protein ?? '—'} g · carbs {nutrition.targets?.macros?.carbs ?? '—'} g · fat {nutrition.targets?.macros?.fats ?? '—'} g · calories {nutrition.targets?.calories ?? '—'} kcal</span></div>
+                {chartReady ? <div className="chart-wrap short nutrition-area-chart"><canvas ref={nutritionCanvas} /></div> : <div className="empty">{error || 'Loading charts…'}</div>}
+              </> : <div className="nutrition-empty"><span>No nutrition data in this range.</span></div>}
+            </section>
+            <section className="nutrition-chart-block nutrition-micro-panel">
+              <h3 className="nutrition-chart-title">Micronutrients</h3><p className="card-sub">Average intake compared with reference values.</p>
+              {(nutrition.targets?.micronutrients || []).some((target: ApiObject) => target.target != null) ? chartReady ? <><div className="nutrition-chart-legend"><span><i className="nutrition-legend-swatch" />Intake</span><span><i className="nutrition-legend-line" />100% target</span></div><div className="chart-wrap nutrition-radar-wrap"><canvas ref={nutritionMicroCanvas} /></div></> : <div className="empty">{error || 'Loading charts…'}</div> : <div className="nutrition-empty"><span>No micronutrient target data.</span></div>}
+            </section>
+          </div><div className="nutrition-summary-column">
+            {nutritionGoalProgress ? <div className="goal-progress-item" data-topic="nutrition">
+              <div className="goal-progress-header"><span className="goal-progress-label">Nutrition</span><span className="goal-progress-pct" style={{ color: 'var(--t-nutrition)' }}>{nutritionGoalProgress.percent}%</span></div>
+              <div className="goal-segmented-bar">{nutritionGoalProgress.segments.map((width: number, segment: number) => <span className="goal-segment" key={segment}><span className="goal-segment-fill" style={{ display: 'block', width: `${width}%`, background: 'var(--t-nutrition)' }} /></span>)}</div>
+              <div className="goal-progress-meta"><span>Average of calories, macros &amp; micros</span><span>Milestones {nutritionGoalProgress.milestones_reached}/{nutritionGoalProgress.milestones_total}</span></div>
+              <div className="goal-fitness-metrics"><span className="goal-fitness-metric">CALORIES <b className="goal-fitness-metric-value">{nutritionGoalProgress.calories_percent == null ? '—' : `${nutritionGoalProgress.calories_percent}%`}</b></span><span className="goal-fitness-metric">MACROS <b className="goal-fitness-metric-value">{nutritionGoalProgress.macros_percent == null ? '—' : `${nutritionGoalProgress.macros_percent}%`}</b></span><span className="goal-fitness-metric">MICROS <b className="goal-fitness-metric-value">{nutritionGoalProgress.micronutrients_percent == null ? '—' : `${nutritionGoalProgress.micronutrients_percent}%`}</b></span></div>
+            </div> : <div className="nutrition-empty"><span>No nutrition targets.</span></div>}
+            {nutrition.meals?.length > 0 && <div className="nutrition-donut-block"><div className="nutrition-section-title">Today's macro split</div><div className="nutrition-donut-wrap"><canvas ref={macroCanvas} /></div></div>}
+            <div className="nutrition-insight-panel">
+              <div className="nutrition-section-title">AI insight</div>
+              {aiLoading ? <article className="ai-rec" data-topic="nutrition"><div className="ai-priority-dot medium" /><div className="ai-rec-body"><div className="ai-skeleton-line" /><div className="ai-skeleton-line medium" /></div></article> : nutritionAnalysis ? <article className={`ai-rec${nutritionAiExpanded ? ' expanded' : ''}`} data-topic="nutrition">
+                <div className="ai-priority-dot medium" />
+                <div className="ai-rec-body">
+                  <button className="ai-rec-header" type="button" aria-expanded={nutritionAiExpanded} aria-controls="nutrition-ai-details-progress" onClick={() => setExpandedAiId(nutritionAiExpanded ? null : 'nutrition-analysis')}>
+                    <div className="ai-rec-content">
+                      <div className="ai-rec-title">AI-driven nutrition analysis <span className="badge badge-info">nutrition</span></div>
+                      <div className="ai-rec-text">{nutritionAnalysis.highlights?.macronutrient_balance || ''}</div>
+                    </div>
+                    <span className="ai-rec-expand-icon">▼</span>
+                  </button>
+                  <div className="ai-rec-details" id="nutrition-ai-details-progress" aria-hidden={!nutritionAiExpanded}>
+                    <div className="nutrition-insight-grid">
+                      <section className="nutrition-insight-card" aria-label="Nutritional highlights">
+                        <h4>Nutritional highlights</h4>
+                        {nutritionHighlights.length > 0 && <ul>{nutritionHighlights.map((item) => <li key={item.label}><strong>{item.label}:</strong> {item.text}</li>)}</ul>}
+                      </section>
+                      <section className="nutrition-insight-card" aria-label="Improvement suggestions">
+                        <h4>Improvement suggestions</h4>
+                        {nutritionSuggestions.length > 0 && <ul>{nutritionSuggestions.map((item) => <li key={item.label}><strong>{item.label}:</strong> {item.text}</li>)}</ul>}
+                      </section>
+                    </div>
+                  </div>
+                </div>
+              </article> : <div className="nutrition-ai-empty">No nutrition insights yet.</div>}
+            </div>
+          </div></div>
+        </> : <div className="nutrition-empty"><span>No nutrition data in this period.</span></div>}
+      </section>
     </main>
+    <footer className="footer"><span>WellnessAI</span></footer>
     <ActivityLogModal open={modal === 'activity'} onClose={() => setModal('')} onSave={(body) => saveEntry('/api/activity-logs', body)} />
     <WeightLogModal key={`weight-${modal}`} open={modal === 'weight'} unit={unit} onClose={() => setModal('')} onSave={(body) => saveEntry('/api/health-metrics', body)} />
     <LifestyleLogModal open={modal === 'lifestyle'} onClose={() => setModal('')} onSave={(body) => saveEntry('/api/habit-logs', body)} />

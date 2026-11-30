@@ -55,6 +55,7 @@ AI_FIELD_ALIASES = {
     "fitness_profile": ("fitness_assessment",),
 }
 AI_BLOCKED_FIELDS = {"age", "gender", "notes"}
+WELLNESS_SCORE_WEIGHTS = {"bmi": 0.2, "activity": 0.2, "progress": 0.2, "habits": 0.2, "nutrition": 0.2}
 
 
 # Limit one user's AI refresh attempts within the configured time window
@@ -3335,25 +3336,29 @@ def record_goal_history(conn, user_id, goal_id, event_type):
 def read_dashboard_history_snapshot(authorization, as_of=None):
     data = dashboard(authorization, as_of)
     metric = data.get("latest_metric") or {}
+    goal_progress = data.get("goal_progress") or []
+    nutrition_progress = (((data.get("nutrition") or {}).get("periods") or {}).get("weekly") or {}).get("current", {}).get("goal_progress")
+    if nutrition_progress:
+        goal_progress.append({"key": "nutrition", "label": "Nutrition", "progress": nutrition_progress["percent"]})
     return {
         "wellness_score": metric.get("wellness_score"),
         "score_components": metric.get("score_components") or {},
-        "goal_progress": data.get("goal_progress") or [],
+        "goal_progress": goal_progress,
     }
 
 
 # Save changed score and goal values, or their initial onboarding values
-def history_snapshot_changes(before, after, include_baseline=False, include_habit_metric=False, include_goal_keys=(), include_progress_metric=False):
+def history_snapshot_changes(before, after, include_baseline=False, include_habit_metric=False, include_goal_keys=(), include_progress_metric=False, include_nutrition_metric=False):
     old_components = before.get("score_components") or {}
     new_components = after.get("score_components") or {}
     metrics = []
-    metric_labels = {"bmi": "BMI", "activity": "Activity", "progress": "Progress", "habits": "Habits"}
+    metric_labels = {"bmi": "BMI", "activity": "Activity", "progress": "Progress", "habits": "Habits", "nutrition": "Nutrition"}
     for key, label in metric_labels.items():
         old_value, new_value = old_components.get(key), new_components.get(key)
         include_metric = old_value != new_value
         if include_baseline and old_value is None:
             include_metric = True
-        if (include_habit_metric and key == "habits") or (include_progress_metric and key == "progress"):
+        if (include_habit_metric and key == "habits") or (include_progress_metric and key == "progress") or (include_nutrition_metric and key == "nutrition"):
             include_metric = True
         if new_value is not None and include_metric:
             delta = 0 if old_value is None else new_value - old_value
@@ -3408,6 +3413,10 @@ def history(authorization: str | None = Header(default=None)):
             "SELECT activity_type, intensity, duration_minutes, performed_at, created_at, note, metric_snapshot FROM activity_logs WHERE user_id = %s ORDER BY performed_at, created_at",
             (user["id"],),
         ).fetchall()
+        nutrition_logs = conn.execute(
+            "SELECT nl.meal_type, nl.servings, nl.logged_at, nl.created_at, nl.nutrition_data, nl.metric_snapshot, r.title FROM nutrition_logs nl JOIN recipes r ON r.id = nl.recipe_id WHERE nl.user_id = %s ORDER BY nl.logged_at, nl.created_at",
+            (user["id"],),
+        ).fetchall()
         habits = conn.execute(
             "SELECT habit_type, value, unit, logged_at, created_at, note, metric_snapshot FROM habit_logs WHERE user_id = %s ORDER BY logged_at, created_at",
             (user["id"],),
@@ -3436,6 +3445,7 @@ def history(authorization: str | None = Header(default=None)):
 
     metrics = [decrypt_row(row, METRIC_ENCRYPTED_FIELDS, ("weight_kg", "height_cm", "activity_sessions", "session_minutes", "bmi", "wellness_score"), ("score_components", "goal_progress_snapshot", "change_snapshot")) for row in metrics]
     activities = [decrypt_row(row, ("activity_type", "intensity", "duration_minutes", "note", "metric_snapshot"), ("duration_minutes",), ("metric_snapshot",)) for row in activities]
+    nutrition_logs = [decrypt_row(row, ("metric_snapshot",), json_fields=("metric_snapshot",)) for row in nutrition_logs]
     habits = [decrypt_row(row, ("habit_type", "value", "unit", "note", "metric_snapshot"), ("value",), ("metric_snapshot",)) for row in habits]
     profile_history = [decrypt_row(row, ("change_snapshot",), json_fields=("change_snapshot",)) for row in profile_history]
     goal_history = [decrypt_row(row, ("goal_snapshot", "change_snapshot"), json_fields=("goal_snapshot", "change_snapshot")) for row in goal_history]
@@ -3479,6 +3489,21 @@ def history(authorization: str | None = Header(default=None)):
             "changes": [{"label": habit["habit_type"].replace("_", " ").title(), "value": f"{habit['value']} {habit['unit']}", "note": habit["note"] or ""}],
             "goal": {"label": "Habits", "goalType": "habits", "value": float(habit_goal["target_value"])} if habit_goal else None,
             "metrics": [], "snapshotAt": habit["created_at"], "changeSnapshot": habit["metric_snapshot"] if habit["metric_snapshot"] else None,
+        })
+
+    for meal in nutrition_logs:
+        totals = (meal["nutrition_data"] or {}).get("totals") or {}
+        events.append({
+            "when": meal["logged_at"], "type": "Nutrition", "typeKey": "nutrition", "icon": "🥗",
+            "changes": [
+                {"label": meal["meal_type"].title(), "value": f"{meal['title']} · {float(meal['servings']):g} serving(s)"},
+                {"label": "Calories", "value": f"{float(totals.get('calories') or 0):.0f} kcal"},
+                {"label": "Protein", "value": f"{float(totals.get('protein') or 0):.1f} g"},
+                {"label": "Carbohydrates", "value": f"{float(totals.get('carbs') or 0):.1f} g"},
+                {"label": "Fat", "value": f"{float(totals.get('fats') or 0):.1f} g"},
+            ],
+            "goal": None, "metrics": [], "snapshotAt": meal["created_at"],
+            "changeSnapshot": meal["metric_snapshot"] if meal["metric_snapshot"] else None,
         })
 
     consent_labels = {"terms_of_service": "Terms of Service", "health_data": "Health Data Processing", "ai_processing": "AI Processing", "data_sharing": "Data Sharing", "marketing_email": "Marketing Email"}
@@ -3585,7 +3610,7 @@ def history(authorization: str | None = Header(default=None)):
                 previous_snapshot = snapshot
             continue
         if previous_snapshot:
-            score_labels = {"bmi": "BMI", "activity": "Activity", "progress": "Progress", "habits": "Habits"}
+            score_labels = {"bmi": "BMI", "activity": "Activity", "progress": "Progress", "habits": "Habits", "nutrition": "Nutrition"}
             old_components = previous_snapshot.get("score_components") or {}
             new_components = snapshot.get("score_components") or {}
             score_changes = []
@@ -3618,9 +3643,10 @@ def history(authorization: str | None = Header(default=None)):
         "activity_level": "Activity level",
         "activity": "Activity level",
         "habits": "Habits",
+        "nutrition": "Nutrition",
     }
-    allowed_goal_labels = {"Weight loss", "Muscle gain", "Endurance", "Activity level", "Habits"}
-    metric_labels = {"BMI score": "BMI", "BMI": "BMI", "Activity": "Activity", "Progress": "Progress", "Habits": "Habits"}
+    allowed_goal_labels = {"Weight loss", "Muscle gain", "Endurance", "Activity level", "Habits", "Nutrition"}
+    metric_labels = {"BMI score": "BMI", "BMI": "BMI", "Activity": "Activity", "Progress": "Progress", "Habits": "Habits", "Nutrition": "Nutrition"}
     for event in events:
         for change in event.get("changes", []):
             for field in ("value", "previous_value", "goalTarget"):
@@ -3678,7 +3704,7 @@ def history(authorization: str | None = Header(default=None)):
 
 
 # Calculate current dashboard metrics from the saved profile, logs, and goals
-def recalculate_wellness_score(conn, user_id, persist=True, as_of=None):
+def recalculate_wellness_score(conn, user_id, persist=True, as_of=None, authorization=None):
     profile_row = conn.execute("SELECT * FROM health_profiles WHERE user_id = %s", (user_id,)).fetchone()
     profile = decrypt_row(profile_row, PROFILE_ENCRYPTED_FIELDS, PROFILE_NUMBER_FIELDS, PROFILE_JSON_FIELDS) or {}
     if as_of:
@@ -3716,9 +3742,50 @@ def recalculate_wellness_score(conn, user_id, persist=True, as_of=None):
             habit_targets[name] = float(row["target_value"])
     habit_percentages = [min(100, habit_values.get(key, 0) / target * 100) for key, target in habit_targets.items()]
     habits_score = round(sum(habit_percentages) / 4)
+    nutrition_score = 0
+    nutrition_details = {"logged_days": 0, "averages": None, "targets": None}
+    if authorization:
+        _, nutrition_zone = nutrition_timezone(profile)
+        local_today = cutoff.astimezone(nutrition_zone).date()
+        local_start = local_today - timedelta(days=6)
+        nutrition_start = datetime.combine(local_start, datetime.min.time(), tzinfo=nutrition_zone).astimezone(timezone.utc)
+        nutrition_end = datetime.combine(local_today + timedelta(days=1), datetime.min.time(), tzinfo=nutrition_zone).astimezone(timezone.utc)
+        nutrition_rows = conn.execute(
+            "SELECT logged_at, nutrition_data FROM nutrition_logs WHERE user_id = %s AND logged_at >= %s AND logged_at < %s AND logged_at <= %s ORDER BY logged_at",
+            (user_id, nutrition_start, nutrition_end, cutoff),
+        ).fetchall()
+        nutrition_daily_totals = {}
+        for nutrition_row in nutrition_rows:
+            logged_at = nutrition_row["logged_at"]
+            if logged_at.tzinfo is None:
+                logged_at = logged_at.replace(tzinfo=timezone.utc)
+            day_key = logged_at.astimezone(nutrition_zone).date().isoformat()
+            day_totals = nutrition_daily_totals.setdefault(day_key, {"calories": 0.0, "protein": 0.0, "carbs": 0.0, "fats": 0.0})
+            totals = (nutrition_row["nutrition_data"] or {}).get("totals") or {}
+            for key in day_totals:
+                day_totals[key] += float(totals.get(key) or 0)
+        nutrition_targets_data = nutrition_targets(profile, all_goals, authorization)
+        target_values = {"calories": nutrition_targets_data["calories"], **nutrition_targets_data["macros"]}
+        has_all_targets = all(target_values[key] is not None and float(target_values[key]) > 0 for key in target_values)
+        nutrition_details = {"logged_days": len(nutrition_daily_totals), "averages": None, "targets": target_values}
+        if nutrition_daily_totals:
+            averages = {
+                key: sum(day[key] for day in nutrition_daily_totals.values()) / len(nutrition_daily_totals)
+                for key in target_values
+            }
+            nutrition_details["averages"] = {key: round(value, 1) for key, value in averages.items()}
+            if has_all_targets:
+                target_scores = [
+                    max(0, 100 - abs(averages[key] - float(target_values[key])) / float(target_values[key]) * 100)
+                    for key in target_values
+                ]
+                average_score = sum(target_scores) / len(target_scores)
+                exactly_on_target = all(averages[key] == float(target_values[key]) for key in target_values)
+                nutrition_score = 100 if exactly_on_target else min(99, round(average_score))
     current_wellness_score = float((previous or {}).get("wellness_score") or 0)
     score = current_wellness_score
-    score_components = {"bmi": bmi_score, "activity": activity_score, "progress": 50, "habits": habits_score}
+    score_weights = WELLNESS_SCORE_WEIGHTS
+    score_components = {"bmi": bmi_score, "activity": activity_score, "progress": 50, "habits": habits_score, "nutrition": nutrition_score}
     for _ in range(10):
         progress_values = []
         for goal in active_goals:
@@ -3739,8 +3806,8 @@ def recalculate_wellness_score(conn, user_id, persist=True, as_of=None):
             progress = (start - current) / span * 100 if goal["direction"] == "decrease" and span else (current - start) / span * 100 if span else 100
             progress_values.append(max(0, min(100, progress)))
         progress_score = round(sum(progress_values) / len(progress_values)) if progress_values else 50
-        score_components = {"bmi": bmi_score, "activity": activity_score, "progress": progress_score, "habits": habits_score}
-        next_score = round((bmi_score * 0.3) + (activity_score * 0.3) + (progress_score * 0.2) + (habits_score * 0.2))
+        score_components = {"bmi": bmi_score, "activity": activity_score, "progress": progress_score, "habits": habits_score, "nutrition": nutrition_score}
+        next_score = round(sum(score_components[key] * weight for key, weight in score_weights.items()))
         if next_score == current_wellness_score:
             score = next_score
             break
@@ -3750,7 +3817,7 @@ def recalculate_wellness_score(conn, user_id, persist=True, as_of=None):
     session_minutes = round(activity_minutes / max(1, activity_sessions))
     if persist:
         conn.execute("INSERT INTO health_metrics (user_id, recorded_at, weight_kg, height_cm, activity_sessions, session_minutes, bmi, bmi_class, wellness_score, score_components, source_type, note, is_milestone) VALUES (%s, now(), %s, %s, %s, %s, %s, %s, %s, %s, 'calculation', %s, %s)", (user_id, encrypt_value(weight), encrypt_value(height_cm or None), encrypt_value(activity_sessions), encrypt_value(session_minutes), encrypt_value(bmi), encrypt_value(bmi_class), encrypt_value(score), encrypt_value(json.dumps(score_components)), None, encrypt_value(False)))
-    return {"weight_kg": weight, "height_cm": height_cm or None, "activity_sessions": activity_sessions, "session_minutes": session_minutes, "bmi": bmi, "bmi_class": bmi_class, "wellness_score": score, "score_components": score_components}
+    return {"weight_kg": weight, "height_cm": height_cm or None, "activity_sessions": activity_sessions, "session_minutes": session_minutes, "bmi": bmi, "bmi_class": bmi_class, "wellness_score": score, "score_components": score_components, "nutrition_details": nutrition_details}
 
 
 # Use the saved timezone to group food logs by the user's calendar day
@@ -3838,12 +3905,15 @@ def nutrition_targets(profile, goals, authorization):
 
 
 # Add logged recipe snapshots into the user's local days and calculate period averages in Python
-def nutrition_tracking_data(log_rows, profile, goals, authorization):
+def nutrition_tracking_data(log_rows, profile, goals, authorization, as_of=None):
     from app.nutrition import NUTRIENTS
 
     timezone_name, zone = nutrition_timezone(profile)
     targets = nutrition_targets(profile, goals, authorization)
-    today = datetime.now(zone).date()
+    cutoff = as_of or datetime.now(timezone.utc)
+    if cutoff.tzinfo is None:
+        cutoff = cutoff.replace(tzinfo=timezone.utc)
+    today = cutoff.astimezone(zone).date()
     grouped = {}
     meals_today = []
     for row in log_rows:
@@ -3894,6 +3964,13 @@ def nutrition_tracking_data(log_rows, profile, goals, authorization):
     macro_percentages = {key: value / macro_energy_total * 100 if macro_energy_total else 0 for key, value in macro_energy.items()}
     micronutrient_rows = [{"key": item["key"], "label": item["label"], "unit": item["unit"], "amount": today_totals[item["key"]], "target": item["target"], "percent": today_totals[item["key"]] / item["target"] * 100 if item["target"] else None, "estimated": item["key"] in grouped.get(today.isoformat(), {}).get("estimated", set())} for item in targets["micronutrients"]]
 
+    def target_closeness(value, target):
+        if target is None or float(target) <= 0:
+            return None
+        target_value = float(target)
+        score = max(0, 100 - abs(float(value) - target_value) / target_value * 100)
+        return 100 if float(value) == target_value else min(99, round(score))
+
     def period_summary(days, end_date):
         current_start = end_date - timedelta(days=days - 1)
         previous_end = current_start - timedelta(days=1)
@@ -3914,7 +3991,33 @@ def nutrition_tracking_data(log_rows, profile, goals, authorization):
                 for item in targets["micronutrients"]
             }
             gaps = [row["calorie_gap"] for row in rows if row["calorie_gap"] is not None]
-            return {"logged_days": len(rows), "averages": averages, "calorie_gap": sum(gaps) / len(gaps) if gaps else None}
+            calorie_percent = target_closeness(averages["calories"], targets["calories"])
+            macro_scores = [target_closeness(averages[key], target) for key, target in targets["macros"].items()]
+            macro_scores = [score for score in macro_scores if score is not None]
+            macro_percent = 100 if macro_scores and all(score == 100 for score in macro_scores) else min(99, round(sum(macro_scores) / len(macro_scores))) if macro_scores else None
+            micro_scores = []
+            for target in targets["micronutrients"]:
+                average = averages["micronutrients"].get(target["key"])
+                if average:
+                    score = target_closeness(average["amount"], target["target"])
+                    if score is not None:
+                        micro_scores.append(score)
+            micro_percent = 100 if micro_scores and all(score == 100 for score in micro_scores) else min(99, round(sum(micro_scores) / len(micro_scores))) if micro_scores else None
+            category_scores = [value for value in (calorie_percent, macro_percent, micro_percent) if value is not None]
+            goal_percent = 100 if category_scores and all(score == 100 for score in category_scores) else min(99, round(sum(category_scores) / len(category_scores))) if category_scores else None
+            goal_progress = None
+            if goal_percent is not None:
+                milestones_reached = min(4, goal_percent // 25)
+                goal_progress = {
+                    "percent": goal_percent,
+                    "calories_percent": round(calorie_percent) if calorie_percent is not None else None,
+                    "macros_percent": round(macro_percent) if macro_percent is not None else None,
+                    "micronutrients_percent": round(micro_percent) if micro_percent is not None else None,
+                    "milestones_reached": milestones_reached,
+                    "milestones_total": 4,
+                    "segments": [min(100, max(0, (goal_percent - index * 25) * 4)) for index in range(4)],
+                }
+            return {"logged_days": len(rows), "averages": averages, "calorie_gap": sum(gaps) / len(gaps) if gaps else None, "goal_progress": goal_progress}
 
         return {"current": summarize(current_start, end_date), "previous": summarize(previous_start, previous_end)}
 
@@ -3954,6 +4057,7 @@ def create_nutrition_log(data: NutritionLogInput, authorization: str | None = He
     from app.nutrition import NutritionDataIncomplete, calculate_ingredient_nutrition
 
     user = get_authenticated_user(authorization)
+    ensure_history_baseline(authorization, user["id"])
     with get_conn() as conn:
         profile = decrypt_row(conn.execute("SELECT * FROM health_profiles WHERE user_id = %s", (user["id"],)).fetchone(), PROFILE_ENCRYPTED_FIELDS, PROFILE_NUMBER_FIELDS, PROFILE_JSON_FIELDS) or {}
         _, zone = nutrition_timezone(profile)
@@ -3981,11 +4085,24 @@ def create_nutrition_log(data: NutritionLogInput, authorization: str | None = He
             "assumed_quantity_lines": calculated["assumed_quantity_lines"],
             "nutrition_method": calculated["nutrition_method"],
         }
+    before_snapshot = read_dashboard_history_snapshot(authorization, event_time)
+    with get_conn() as conn:
         row = conn.execute(
             "INSERT INTO nutrition_logs (user_id, recipe_id, meal_type, servings, logged_at, nutrition_data) "
             "VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
             (user["id"], data.recipe_id, data.meal_type, data.servings, event_time, Jsonb(nutrition_data)),
         ).fetchone()
+        recalculate_wellness_score(conn, user["id"], authorization=authorization)
+    after_snapshot = read_dashboard_history_snapshot(authorization, event_time)
+    changes = history_snapshot_changes(
+        before_snapshot,
+        after_snapshot,
+        include_goal_keys=("nutrition",),
+        include_nutrition_metric=True,
+    )
+    changes["includeZeroGoalChanges"] = True
+    with get_conn() as conn:
+        conn.execute("UPDATE nutrition_logs SET metric_snapshot = %s WHERE id = %s", (encrypted_json(changes), row["id"]))
     return {"saved": True, "id": str(row["id"]), "logged_at": event_time.isoformat()}
 
 
@@ -3995,7 +4112,7 @@ def dashboard(authorization: str | None = Header(default=None), as_of: datetime 
     user = get_authenticated_user(authorization)
     user_id = user["id"]
     with get_conn() as conn:
-        calculated_metric = recalculate_wellness_score(conn, user_id, persist=False, as_of=as_of)
+        calculated_metric = recalculate_wellness_score(conn, user_id, persist=False, as_of=as_of, authorization=authorization)
         metrics = [decrypt_row(row, METRIC_ENCRYPTED_FIELDS, ("weight_kg", "height_cm", "activity_sessions", "session_minutes", "bmi", "wellness_score"), ("score_components", "goal_progress_snapshot", "change_snapshot")) for row in conn.execute("SELECT * FROM health_metrics WHERE user_id = %s ORDER BY recorded_at DESC", (user_id,)).fetchall()]
         if as_of:
             metrics = [row for row in metrics if row["recorded_at"] <= as_of]
@@ -4012,10 +4129,10 @@ def dashboard(authorization: str | None = Header(default=None), as_of: datetime 
         habits = [{"habit_type": key, "average": sum(float(row["value"]) for row in rows) / len(rows), "entries": len(rows), "last_logged_at": max(row["logged_at"] for row in rows)} for key, rows in habit_groups.items()]
         goals = [decrypt_row(row, GOAL_ENCRYPTED_FIELDS, ("start_value", "target_value")) for row in conn.execute("SELECT * FROM goals WHERE user_id = %s ORDER BY created_at", (user_id,)).fetchall()]
         _, nutrition_zone = nutrition_timezone(profile)
-        local_today = datetime.now(nutrition_zone).date()
-        local_day_start = datetime.combine(local_today, datetime.min.time(), tzinfo=nutrition_zone).astimezone(timezone.utc)
+        local_today = cutoff.astimezone(nutrition_zone).date()
+        local_history_start = datetime.combine(local_today - timedelta(days=29), datetime.min.time(), tzinfo=nutrition_zone).astimezone(timezone.utc)
         local_next_day = datetime.combine(local_today + timedelta(days=1), datetime.min.time(), tzinfo=nutrition_zone).astimezone(timezone.utc)
-        nutrition_rows = conn.execute("SELECT nl.id, nl.recipe_id, nl.meal_type, nl.servings, nl.logged_at, nl.nutrition_data, r.title FROM nutrition_logs nl JOIN recipes r ON r.id = nl.recipe_id WHERE nl.user_id = %s AND nl.logged_at >= %s AND nl.logged_at < %s ORDER BY nl.logged_at", (user_id, local_day_start, local_next_day)).fetchall()
+        nutrition_rows = conn.execute("SELECT nl.id, nl.recipe_id, nl.meal_type, nl.servings, nl.logged_at, nl.nutrition_data, r.title FROM nutrition_logs nl JOIN recipes r ON r.id = nl.recipe_id WHERE nl.user_id = %s AND nl.logged_at >= %s AND nl.logged_at < %s AND nl.logged_at <= %s ORDER BY nl.logged_at", (user_id, local_history_start, local_next_day, cutoff)).fetchall()
         recent_metrics = metrics[:8]
         hydration_days = len({row["logged_at"].date() for row in all_habits if row["habit_type"] == "water_glasses" and float(row["value"]) >= 8})
         sleep_days = len({row["logged_at"].date() for row in all_habits if row["habit_type"] == "sleep_hours" and float(row["value"]) >= 8})
@@ -4055,7 +4172,7 @@ def dashboard(authorization: str | None = Header(default=None), as_of: datetime 
             nutrition_analysis = None
         weekly_totals = {"sessions": len(activities), "minutes": sum(float(row["duration_minutes"]) for row in activities)}
         account = decrypt_user(conn.execute("SELECT unit_preference, display_name, email FROM users WHERE id = %s", (user_id,)).fetchone())
-    nutrition_data = nutrition_tracking_data(nutrition_rows, profile, goals, authorization)
+    nutrition_data = nutrition_tracking_data(nutrition_rows, profile, goals, authorization, as_of=cutoff)
     latest = dict(metrics[0]) if metrics else calculated_metric
     if latest and calculated_metric:
         latest.update(calculated_metric)
@@ -4175,6 +4292,13 @@ def progress(authorization: str | None = Header(default=None)):
     profile = decrypt_row(profile, PROFILE_ENCRYPTED_FIELDS, PROFILE_NUMBER_FIELDS, PROFILE_JSON_FIELDS) or {}
     profile_history = [decrypt_row(row, ("profile_snapshot",), json_fields=("profile_snapshot",)) for row in profile_history]
     metrics = [decrypt_row(row, METRIC_ENCRYPTED_FIELDS, ("weight_kg", "height_cm", "activity_sessions", "session_minutes", "bmi", "wellness_score"), ("score_components", "goal_progress_snapshot", "change_snapshot")) for row in metrics]
+    for metric in metrics:
+        components = metric.get("score_components")
+        if metric.get("wellness_score") is None or not isinstance(components, dict):
+            continue
+        components = {key: float(components.get(key) or 0) for key in WELLNESS_SCORE_WEIGHTS}
+        metric["score_components"] = components
+        metric["wellness_score"] = round(sum(components[key] * weight for key, weight in WELLNESS_SCORE_WEIGHTS.items()))
     activities = [decrypt_row(row, ("activity_type", "intensity", "duration_minutes", "note", "metric_snapshot"), ("duration_minutes",), ("metric_snapshot",)) for row in activities]
     habits = [decrypt_row(row, ("habit_type", "value", "unit", "note", "metric_snapshot"), ("value",), ("metric_snapshot",)) for row in habits]
     goals = [decrypt_row(row, GOAL_ENCRYPTED_FIELDS, ("start_value", "target_value")) for row in goals]
@@ -4203,7 +4327,7 @@ def create_health_metric(data: WeightLogInput, authorization: str | None = Heade
         bmi = round(data.weight_kg / ((height / 100) ** 2), 1)
         weight_row = conn.execute("INSERT INTO health_metrics (user_id, recorded_at, weight_kg, height_cm, bmi, bmi_class, source_type, note, is_milestone) VALUES (%s, %s, %s, %s, %s, %s, 'weight', %s, %s) RETURNING id", (user["id"], event_time, encrypt_value(data.weight_kg), encrypt_value(height), encrypt_value(bmi), encrypt_value("underweight" if bmi < 18.5 else "normal" if bmi < 25 else "overweight" if bmi < 30 else "obese"), encrypt_value(data.note), encrypt_value(False))).fetchone()
         conn.execute("UPDATE health_profiles SET weight_kg = %s, updated_at = now() WHERE user_id = %s", (encrypt_value(data.weight_kg), user["id"]))
-        calculated = recalculate_wellness_score(conn, user["id"])
+        calculated = recalculate_wellness_score(conn, user["id"], authorization=authorization)
         conn.execute("UPDATE health_metrics SET score_components = %s, wellness_score = %s WHERE id = %s", (encrypted_json(calculated["score_components"]), encrypt_value(calculated["wellness_score"]), weight_row["id"]))
     after_snapshot = read_dashboard_history_snapshot(authorization, event_time)
     changes = history_snapshot_changes(before_snapshot, after_snapshot)
@@ -4249,7 +4373,7 @@ def create_activity_log(data: ActivityLogInput, authorization: str | None = Head
         note = data.note
         activity_row = conn.execute("INSERT INTO activity_logs (user_id, activity_type, intensity, duration_minutes, performed_at, note) VALUES (%s, %s, %s, %s, %s, %s) RETURNING id", (user["id"], encrypt_value(data.activity_type), encrypt_value(data.intensity), encrypt_value(data.duration_minutes), event_time, encrypt_value(note))).fetchone()
     with get_conn() as conn:
-        recalculate_wellness_score(conn, user["id"])
+        recalculate_wellness_score(conn, user["id"], authorization=authorization)
     after_snapshot = read_dashboard_history_snapshot(authorization, event_time)
     changes = history_snapshot_changes(before_snapshot, after_snapshot)
     with get_conn() as conn:
@@ -4267,7 +4391,7 @@ def create_habit_log(data: HabitLogInput, authorization: str | None = Header(def
     before_snapshot = read_dashboard_history_snapshot(authorization, event_time)
     with get_conn() as conn:
         habit_row = conn.execute("INSERT INTO habit_logs (user_id, habit_type, value, unit, logged_at, note) VALUES (%s, %s, %s, %s, %s, %s) RETURNING id", (user["id"], encrypt_value(data.habit_type), encrypt_value(data.value), encrypt_value(data.unit), event_time, encrypt_value(data.note))).fetchone()
-        recalculate_wellness_score(conn, user["id"])
+        recalculate_wellness_score(conn, user["id"], authorization=authorization)
     after_snapshot = read_dashboard_history_snapshot(authorization, event_time)
     changes = history_snapshot_changes(before_snapshot, after_snapshot, include_habit_metric=True)
     with get_conn() as conn:
@@ -4290,7 +4414,7 @@ def get_profile(authorization: str | None = Header(default=None)):
             (user["id"],),
         ).fetchall()
         account = conn.execute("SELECT unit_preference FROM users WHERE id = %s", (user["id"],)).fetchone()
-        metric = recalculate_wellness_score(conn, user["id"], persist=False)
+        metric = recalculate_wellness_score(conn, user["id"], persist=False, authorization=authorization)
         activity_rows = conn.execute("SELECT * FROM activity_logs WHERE user_id = %s ORDER BY performed_at DESC", (user["id"],)).fetchall()
         habit_log_rows = conn.execute("SELECT * FROM habit_logs WHERE user_id = %s ORDER BY logged_at DESC", (user["id"],)).fetchall()
         metric_history = conn.execute("SELECT * FROM health_metrics WHERE user_id = %s ORDER BY recorded_at DESC LIMIT 1", (user["id"],)).fetchone()
@@ -4415,8 +4539,9 @@ def get_profile(authorization: str | None = Header(default=None)):
         profile_answer = habit_profile_answers[name]
         habit_details.append({"metric": name, "profile_answer": float(profile_answer) if profile_answer is not None else None, "current": current, "target": target, "entries": int(row["entries"]) if row else 0, "last_logged_at": row["last_logged_at"] if row else None, "score": round(min(100, current / target * 100)) if target else 0})
     bmi_class = (metric or {}).get("bmi_class") or ("underweight" if bmi < 18.5 else "normal" if bmi < 25 else "overweight" if bmi < 30 else "obese")
-    score_components = (metric or {}).get("score_components", {"bmi": 0, "activity": 0, "progress": 0, "habits": 0})
-    score_weights = {"bmi": 0.30, "activity": 0.30, "progress": 0.20, "habits": 0.20}
+    score_components = (metric or {}).get("score_components") or {"bmi": 0, "activity": 0, "progress": 0, "habits": 0, "nutrition": 0}
+    score_components = {key: float(score_components.get(key) or 0) for key in WELLNESS_SCORE_WEIGHTS}
+    score_weights = WELLNESS_SCORE_WEIGHTS
     goal_labels = {
         "weight_kg": "Weight", "strength_pushups": "Push-ups", "strength_squats": "Squats",
         "endurance_run_minutes": "Continuous run", "endurance_walk_minutes": "Continuous walk",
@@ -4444,6 +4569,22 @@ def get_profile(authorization: str | None = Header(default=None)):
         {"key": "progress", "label": "Goal progress", "score": score_components.get("progress", 0), "weight": score_weights["progress"], "contribution": round(score_components.get("progress", 0) * score_weights["progress"], 1), "calculation": f"Increase: (current − baseline) ÷ (target − baseline). Decrease: (baseline − current) ÷ (baseline − target). Average active goal progress = {score_components.get('progress', 0)} / 100.", "inputs": [f"{goal_category_labels.get(goal['topic'], goal['topic'].replace('_', ' ').title())} · {goal_labels.get(goal['metric'], goal['metric'].replace('_', ' ').title())}: {goal['start']:.1f} → {goal['score_current']:.1f} → {goal['target']:.1f} ({goal['score_progress']:.1f}% progress)" for goal in goal_details] or ["No active goals; the existing progress component starts at 50"]},
         {"key": "habits", "label": "Health habits", "score": score_components.get("habits", 0), "weight": score_weights["habits"], "contribution": round(score_components.get("habits", 0) * score_weights["habits"], 1), "calculation": f"Each habit: min(100, average ÷ target × 100); average of four habit scores = {score_components.get('habits', 0)}. Averages use logged values only.", "inputs": habit_input_lines},
     ]
+    nutrition_details = (metric or {}).get("nutrition_details") or {}
+    nutrition_averages = nutrition_details.get("averages") or {}
+    nutrition_targets = nutrition_details.get("targets") or {}
+    if nutrition_averages and all(nutrition_targets.get(key) for key in ("calories", "protein", "carbs", "fats")):
+        nutrition_inputs = [f"Daily averages across {nutrition_details.get('logged_days', 0)} logged local days in the last seven days"]
+        nutrition_inputs.extend([
+            f"Average calories: {nutrition_averages['calories']:.1f} kcal; target {float(nutrition_targets['calories']):.1f} kcal",
+            f"Average protein: {nutrition_averages['protein']:.1f} g; target {float(nutrition_targets['protein']):.1f} g",
+            f"Average carbohydrates: {nutrition_averages['carbs']:.1f} g; target {float(nutrition_targets['carbs']):.1f} g",
+            f"Average fat: {nutrition_averages['fats']:.1f} g; target {float(nutrition_targets['fats']):.1f} g",
+        ])
+    elif nutrition_details.get("logged_days"):
+        nutrition_inputs = ["Nutrition targets unavailable; score is 0"]
+    else:
+        nutrition_inputs = ["No nutrition logs in the last seven days; score is 0"]
+    component_breakdown.append({"key": "nutrition", "label": "Nutrition", "score": score_components["nutrition"], "weight": score_weights["nutrition"], "contribution": round(score_components["nutrition"] * score_weights["nutrition"], 1), "calculation": "Average calorie and macronutrient target closeness across logged days; missing data scores 0.", "inputs": nutrition_inputs})
     wellness_score = (metric or {}).get("wellness_score", 0)
     final_calculation = " + ".join(f"({item['score']} × {item['weight']:.2f})" for item in component_breakdown) + f" = {wellness_score}"
     return {
@@ -4461,6 +4602,7 @@ def get_profile(authorization: str | None = Header(default=None)):
             "progress_score": (metric or {}).get("score_components", {}).get("progress", 0),
             "habits": [{**habit, "logs": [{"value": float(entry["value"]), "unit": entry["unit"], "logged_at": entry["logged_at"]} for entry in habit_entries if entry["habit_type"] == habit["metric"]]} for habit in habit_details],
             "habits_score": (metric or {}).get("score_components", {}).get("habits", 0),
+            "nutrition": (metric or {}).get("nutrition_details"),
             "wellness_score": (metric or {}).get("wellness_score", 0),
             "score_components": score_components,
             "component_breakdown": component_breakdown,
@@ -4620,7 +4762,7 @@ def update_profile(data: ProfileUpdateInput, authorization: str | None = Header(
                     goal_history_ids.append(record_goal_history(conn, user["id"], existing_goal["id"], "abandoned"))
     if data.profile is not None or data.goals is not None:
         with get_conn() as conn:
-            recalculate_wellness_score(conn, user["id"])
+            recalculate_wellness_score(conn, user["id"], authorization=authorization)
     if profile_history_id or goal_history_ids:
         after_snapshot = read_dashboard_history_snapshot(authorization)
         changes = history_snapshot_changes(
