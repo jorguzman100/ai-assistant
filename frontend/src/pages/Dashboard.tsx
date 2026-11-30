@@ -35,7 +35,7 @@ function Dashboard({ user, dataVersion, onDataChanged, onNavigate }: DashboardPr
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [toast, setToast] = useState('')
   const [aiLoading, setAiLoading] = useState(false)
-  const [expandedAiId, setExpandedAiId] = useState(null)
+  const [expandedAiId, setExpandedAiId] = useState<string | null>(null)
   const [summaryPeriod, setSummaryPeriod] = useState('weekly')
   const loadVersion = useRef(0)
   const unit = data?.unit_preference || 'metric'
@@ -50,7 +50,7 @@ function Dashboard({ user, dataVersion, onDataChanged, onNavigate }: DashboardPr
     setAiLoading(true)
     try {
       const result = await api<ApiObject>('/api/ai/refresh', { method: 'POST', timeout: 65000 })
-      setData((current) => current ? { ...current, insights: result.insights || [], recommendations: result.recommendations || [], ai_metadata: result.metadata || null } : current)
+      setData((current) => current ? { ...current, insights: result.insights || [], recommendations: result.recommendations || [], ai_metadata: result.metadata || null, nutrition_analysis: result.nutrition_analysis || null } : current)
       setToast(result.available ? 'AI insights refreshed' : 'AI is temporarily unavailable. Showing cached insights.')
     } catch (error) {
       setToast(errorStatus(error) === 403 || errorStatus(error) === 429 ? errorMessage(error) : 'AI is temporarily unavailable. Showing cached insights.')
@@ -130,6 +130,22 @@ function Dashboard({ user, dataVersion, onDataChanged, onNavigate }: DashboardPr
   const aiMetadata = data.ai_metadata || {}
   const aiLatency = aiMetadata.latency_ms == null ? '—' : `${(aiMetadata.latency_ms / 1000).toFixed(2)}s`
   const nutrition = data.nutrition || {}
+  const nutritionAnalysis = data.nutrition_analysis || null
+  const nutritionHighlights = nutritionAnalysis ? [
+    { label: 'Achievement', text: nutritionAnalysis.highlights?.achievement },
+    { label: 'Potential concern', text: nutritionAnalysis.highlights?.concern },
+    { label: 'Macronutrient balance', text: nutritionAnalysis.highlights?.macronutrient_balance },
+  ].filter((item) => item.text) : []
+  const nutritionSuggestions = nutritionAnalysis ? [
+    { label: 'Food', text: nutritionAnalysis.suggestions?.food },
+    { label: 'Meal timing', text: nutritionAnalysis.suggestions?.meal_timing },
+    { label: 'Portions', text: nutritionAnalysis.suggestions?.portions },
+    { label: 'Ingredient alternatives', text: nutritionAnalysis.suggestions?.ingredient_alternative },
+    { label: 'Weekly plan', text: nutritionAnalysis.suggestions?.weekly_plan },
+    { label: 'Micronutrients', text: nutritionAnalysis.suggestions?.micronutrients },
+  ].filter((item) => item.text) : []
+  const nutritionAiExpanded = expandedAiId === 'nutrition-analysis'
+
 
   return <>
     <header className="topbar">
@@ -235,6 +251,30 @@ function Dashboard({ user, dataVersion, onDataChanged, onNavigate }: DashboardPr
               </div>
             </div>
           }) : <div className="ai-rec" style={{ opacity: 0.6 }}><div className="ai-priority-dot low" /><div className="ai-rec-body"><div className="ai-rec-title">No insights yet</div><div className="ai-rec-text">Keep logging to generate personalized insights.</div></div></div>}
+        <article className={`ai-rec nutrition-ai-card${nutritionAiExpanded ? ' expanded' : ''}`} data-topic="nutrition">
+          <div className="ai-priority-dot medium" />
+          <div className="ai-rec-body">
+            <button className="ai-rec-header" type="button" aria-expanded={nutritionAnalysis ? nutritionAiExpanded : false} aria-controls="nutrition-ai-details-dashboard" disabled={!nutritionAnalysis} onClick={() => setExpandedAiId(nutritionAiExpanded ? null : 'nutrition-analysis')}>
+              <div className="ai-rec-content">
+                <div className="ai-rec-title">AI-driven nutrition analysis <span className="badge badge-info">nutrition</span></div>
+                <div className="ai-rec-text">{nutritionAnalysis ? nutritionAnalysis.highlights?.macronutrient_balance || 'Nutrition insights from your logged meals are ready.' : 'Share nutrition history in Privacy & Settings, log meals, and refresh AI to receive personalized nutrition insights.'}</div>
+              </div>
+              {nutritionAnalysis && <span className="ai-rec-expand-icon">▼</span>}
+            </button>
+            {nutritionAnalysis && <div className="ai-rec-details" id="nutrition-ai-details-dashboard" aria-hidden={!nutritionAiExpanded}>
+              <div className="nutrition-insight-grid">
+                <section className="nutrition-insight-card" aria-label="Nutritional highlights">
+                  <h4>Nutritional highlights</h4>
+                  {nutritionHighlights.length ? <ul>{nutritionHighlights.map((item) => <li key={item.label}><strong>{item.label}:</strong> {item.text}</li>)}</ul> : <p>No notable highlight was available from the logged days.</p>}
+                </section>
+                <section className="nutrition-insight-card" aria-label="Improvement suggestions">
+                  <h4>Improvement suggestions</h4>
+                  {nutritionSuggestions.length ? <ul>{nutritionSuggestions.map((item) => <li key={item.label}><strong>{item.label}:</strong> {item.text}</li>)}</ul> : <p>No specific suggestion was available from the logged days.</p>}
+                </section>
+              </div>
+            </div>}
+          </div>
+        </article>
         </div>
       </div>
     </main>

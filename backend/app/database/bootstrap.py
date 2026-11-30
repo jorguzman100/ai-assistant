@@ -187,6 +187,7 @@ INSERT INTO ai_field_catalog (field_name, description, is_pii) VALUES
     ('activity_history', 'Timestamped activity types, intensity, and duration', false),
     ('habit_history', 'Timestamped sleep, water, meditation, outdoor, walking, and calm logs', false),
     ('wellness_analytics', 'BMI classification, wellness scores, components, and goal proximity', false),
+    ('nutrition_history', 'Nutrition logs, calorie and macronutrient targets, and micronutrient intake', true),
     ('notes', 'Free-text notes; never shared with AI', true)
 ON CONFLICT (field_name) DO UPDATE SET description = EXCLUDED.description, is_pii = EXCLUDED.is_pii;
 

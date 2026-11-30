@@ -1132,7 +1132,7 @@ def get_ai_payload(authorization: str | None = Header(default=None)):
 @app.post("/api/ai/refresh")
 def refresh_ai(authorization: str | None = Header(default=None)):
     user = get_authenticated_user(authorization)
-    from app.ai import build_ai_payload, generate_ai_response, get_ai_restrictions, load_latest_ai_metadata, load_latest_ai_results, save_ai_response
+    from app.ai import build_ai_payload, generate_ai_response, get_ai_restrictions, load_latest_ai_metadata, load_latest_ai_nutrition_analysis, load_latest_ai_results, save_ai_response
 
     with get_conn() as conn:
         privacy = conn.execute(
@@ -1150,6 +1150,7 @@ def refresh_ai(authorization: str | None = Header(default=None)):
         with get_conn() as conn:
             insights, recommendations = load_latest_ai_results(conn, user["id"])
             cached_metadata = load_latest_ai_metadata(conn, user["id"])
+            nutrition_analysis = load_latest_ai_nutrition_analysis(conn, user["id"])
         return {
             "available": False,
             "cached": bool(insights),
@@ -1157,11 +1158,13 @@ def refresh_ai(authorization: str | None = Header(default=None)):
             "insights": [dict(row) for row in insights],
             "recommendations": [dict(row) for row in recommendations],
             "metadata": cached_metadata,
+            "nutrition_analysis": nutrition_analysis,
         }
 
     save_ai_response(user["id"], payload, result, metadata)
     with get_conn() as conn:
         insights, recommendations = load_latest_ai_results(conn, user["id"])
+        nutrition_analysis = load_latest_ai_nutrition_analysis(conn, user["id"])
     return {
         "available": True,
         "cached": False,
@@ -1169,6 +1172,7 @@ def refresh_ai(authorization: str | None = Header(default=None)):
         "insights": [dict(row) for row in insights],
         "recommendations": [dict(row) for row in recommendations],
         "metadata": metadata,
+        "nutrition_analysis": nutrition_analysis,
     }
 
 
@@ -3862,7 +3866,7 @@ def nutrition_tracking_data(log_rows, profile, goals, authorization):
         meal = {
             "id": str(item["id"]), "recipe_id": item["recipe_id"], "title": item["title"],
             "meal_type": item["meal_type"], "servings": float(item["servings"]),
-            "logged_at": logged_at.isoformat(), "nutrition": values,
+            "logged_at": logged_at.isoformat(), "local_time": logged_at.astimezone(zone).strftime("%H:%M"), "nutrition": values,
             "estimated_nutrients": sorted(estimated_nutrients),
         }
         day["meals"].append(meal)
@@ -3874,7 +3878,13 @@ def nutrition_tracking_data(log_rows, profile, goals, authorization):
         calories = day["totals"]["calories"]
         calorie_gap = calories - targets["calories"] if targets["calories"] is not None else None
         micros = {item["key"]: {"amount": day["totals"][item["key"]], "estimated": item["key"] in day["estimated"]} for item in targets["micronutrients"]}
-        daily.append({"date": date_key, "calories": calories, "protein": day["totals"]["protein"], "carbs": day["totals"]["carbs"], "fats": day["totals"]["fats"], "micronutrients": micros, "calorie_target": targets["calories"], "calorie_gap": calorie_gap, "estimated_nutrients": sorted(day["estimated"])})
+        daily.append({
+            "date": date_key, "calories": calories,
+            "protein": day["totals"]["protein"], "carbs": day["totals"]["carbs"], "fats": day["totals"]["fats"],
+            "micronutrients": micros, "calorie_target": targets["calories"], "calorie_gap": calorie_gap,
+            "estimated_nutrients": sorted(day["estimated"]),
+            "meals": sorted(day["meals"], key=lambda item: item["logged_at"]),
+        })
 
     zero_totals = {key: 0.0 for key in NUTRIENTS}
     today_totals = grouped.get(today.isoformat(), {}).get("totals", zero_totals)
@@ -4033,14 +4043,16 @@ def dashboard(authorization: str | None = Header(default=None), as_of: datetime 
         achievement_checks["consistent_2w"] = longest_log_streak >= 14
         privacy = conn.execute("SELECT allow_ai_processing FROM privacy_settings WHERE user_id = %s", (user_id,)).fetchone()
         if privacy and privacy["allow_ai_processing"]:
-            from app.ai import load_latest_ai_metadata, load_latest_ai_results
+            from app.ai import load_latest_ai_metadata, load_latest_ai_nutrition_analysis, load_latest_ai_results
 
             insights, recommendations = load_latest_ai_results(conn, user_id)
             ai_metadata = load_latest_ai_metadata(conn, user_id)
+            nutrition_analysis = load_latest_ai_nutrition_analysis(conn, user_id)
         else:
             insights = []
             recommendations = []
             ai_metadata = None
+            nutrition_analysis = None
         weekly_totals = {"sessions": len(activities), "minutes": sum(float(row["duration_minutes"]) for row in activities)}
         account = decrypt_user(conn.execute("SELECT unit_preference, display_name, email FROM users WHERE id = %s", (user_id,)).fetchone())
     nutrition_data = nutrition_tracking_data(nutrition_rows, profile, goals, authorization)
@@ -4134,7 +4146,7 @@ def dashboard(authorization: str | None = Header(default=None), as_of: datetime 
                 conn.execute("INSERT INTO user_achievements (user_id, achievement_id) VALUES (%s, %s) ON CONFLICT (user_id, achievement_id) DO NOTHING", (user_id, achievement["id"]))
         achievements = conn.execute("SELECT a.id, a.code, a.title, a.description, a.icon, a.topic, ua.achieved_at, (ua.id IS NOT NULL) AS reached FROM achievements a LEFT JOIN user_achievements ua ON ua.achievement_id = a.id AND ua.user_id = %s ORDER BY a.created_at", (user_id,)).fetchall()
     habit_targets = {name: float(next((goal["target_value"] for goal in goals_by_metric.get(name, []) if goal["topic"] == "habits"), target)) for name, target in habit_target_map.items()}
-    return {"user": account, "profile": profile, "unit_preference": account["unit_preference"] if account else "metric", "latest_metric": latest, "previous_metric": previous, "recent_metrics": [dict(row) for row in reversed(recent_metrics)], "activity_logs": [dict(row) for row in activities], "habit_averages": {row["habit_type"]: float(row["average"]) for row in habits}, "habit_targets": habit_targets, "goals": [dict(row) for row in goals], "goal_progress": goal_progress, "goal_milestone_statuses": goal_milestone_statuses, "achievements": [dict(row) for row in achievements], "insights": [dict(row) for row in insights], "recommendations": [dict(row) for row in recommendations], "ai_metadata": ai_metadata, "nutrition": nutrition_data}
+    return {"user": account, "profile": profile, "unit_preference": account["unit_preference"] if account else "metric", "latest_metric": latest, "previous_metric": previous, "recent_metrics": [dict(row) for row in reversed(recent_metrics)], "activity_logs": [dict(row) for row in activities], "habit_averages": {row["habit_type"]: float(row["average"]) for row in habits}, "habit_targets": habit_targets, "goals": [dict(row) for row in goals], "goal_progress": goal_progress, "goal_milestone_statuses": goal_milestone_statuses, "achievements": [dict(row) for row in achievements], "insights": [dict(row) for row in insights], "recommendations": [dict(row) for row in recommendations], "ai_metadata": ai_metadata, "nutrition": nutrition_data, "nutrition_analysis": nutrition_analysis}
 
 
 # Return the authenticated user's real progress history and current targets
@@ -4151,12 +4163,14 @@ def progress(authorization: str | None = Header(default=None)):
         nutrition_rows = conn.execute("SELECT nl.id, nl.recipe_id, nl.meal_type, nl.servings, nl.logged_at, nl.nutrition_data, r.title FROM nutrition_logs nl JOIN recipes r ON r.id = nl.recipe_id WHERE nl.user_id = %s ORDER BY nl.logged_at", (user["id"],)).fetchall()
         privacy = conn.execute("SELECT allow_ai_processing FROM privacy_settings WHERE user_id = %s", (user["id"],)).fetchone()
         if privacy and privacy["allow_ai_processing"]:
-            from app.ai import load_latest_ai_results
+            from app.ai import load_latest_ai_nutrition_analysis, load_latest_ai_results
 
             insights, recommendations = load_latest_ai_results(conn, user["id"])
+            nutrition_analysis = load_latest_ai_nutrition_analysis(conn, user["id"])
         else:
             insights = []
             recommendations = []
+            nutrition_analysis = None
         account = conn.execute("SELECT unit_preference FROM users WHERE id = %s", (user["id"],)).fetchone()
     profile = decrypt_row(profile, PROFILE_ENCRYPTED_FIELDS, PROFILE_NUMBER_FIELDS, PROFILE_JSON_FIELDS) or {}
     profile_history = [decrypt_row(row, ("profile_snapshot",), json_fields=("profile_snapshot",)) for row in profile_history]
@@ -4165,7 +4179,7 @@ def progress(authorization: str | None = Header(default=None)):
     habits = [decrypt_row(row, ("habit_type", "value", "unit", "note", "metric_snapshot"), ("value",), ("metric_snapshot",)) for row in habits]
     goals = [decrypt_row(row, GOAL_ENCRYPTED_FIELDS, ("start_value", "target_value")) for row in goals]
     nutrition_data = nutrition_tracking_data(nutrition_rows, profile, goals, authorization)
-    return {"unit_preference": account["unit_preference"] if account else "metric", "profile": profile, "profile_history": [dict(row) for row in profile_history], "metrics": [dict(row) for row in metrics], "activities": [dict(row) for row in activities], "habits": [dict(row) for row in habits], "goals": [dict(row) for row in goals], "insights": [dict(row) for row in insights], "recommendations": [dict(row) for row in recommendations], "nutrition": nutrition_data}
+    return {"unit_preference": account["unit_preference"] if account else "metric", "profile": profile, "profile_history": [dict(row) for row in profile_history], "metrics": [dict(row) for row in metrics], "activities": [dict(row) for row in activities], "habits": [dict(row) for row in habits], "goals": [dict(row) for row in goals], "insights": [dict(row) for row in insights], "recommendations": [dict(row) for row in recommendations], "nutrition": nutrition_data, "nutrition_analysis": nutrition_analysis}
 
 
 # Store a normalized weight and write the recalculated wellness score

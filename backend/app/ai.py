@@ -36,18 +36,19 @@ AI_GOAL_TOPIC_ALIASES = {
     "lifestyle": "habits",
 }
 SYSTEM_PROMPT = """You are a friendly, encouraging health coach.
-You will receive privacy-filtered current metrics, goals, profile preferences, and recent history.
+You will receive privacy-filtered current metrics, goals, profile preferences, and recent history. Nutrition history appears only when the user has explicitly shared it.
 
 Return a JSON object that matches the response schema exactly, with these keys:
 - status_analysis: a warm, natural 2-3 sentence weekly health summary grounded in the supplied weekly summary. Mention specific supplied numbers when useful.
 - monthly_summary: a warm, natural 2-3 sentence summary grounded in the supplied monthly summary. Mention activity and wellness score changes only when they are present.
 - progress_eval: a warm, natural 2-3 sentence evaluation of goal progress and broader wellness trends. Compare with history only when the payload contains it.
 - recommendations: return one object for each of these goal category keys: weight_loss, muscle_gain, endurance, activity_level, and habits. Each category object must contain exactly title, body, priority, observation, and impact. Use only high, medium, or low for priority. Address priority_goal first and mention the supplied current value and target when available. Tie each observation to supplied profile, goal, or history data, and explain a practical health impact. Keep advice specific, sustainable, and encouraging.
+- nutrition_analysis: include concise achievement, concern, and macronutrient balance highlights plus food, meal timing, portion, ingredient alternative, weekly plan, and micronutrient suggestions. Use only values and trends supplied in nutrition_analysis_context; Python has already calculated all averages, percentages, deficits, and streaks. Nutrition summaries cover completed local days only, and multi-day claims must state the supplied logged-day count. When context exists, fill every highlight and suggestion field; explain missing targets or unavailable comparisons instead of leaving a field empty. Use logged meal times for timing suggestions, make weekly_plan suggestions for the next plan without claiming to see or edit a saved plan, and suggest compliant foods for micronutrients below supplied references. Use "logged intake is below the reference" rather than diagnosing a deficiency. Mention when nutrition values are estimated. If no nutrition context is supplied, leave every nutrition field empty. Do not calculate, estimate, or infer missing values. Only recommend foods and ingredients that respect supplied restrictions and dislikes.
 
 Treat each target_met flag as authoritative. If a target is met, never recommend increasing that number, adding volume, or doing more solely to chase the target. Celebrate it and focus on maintaining a sustainable routine, recovery, variety, or another health benefit supported by the payload. Consider progress trends, exercise preferences, preferred environment and time, dietary preferences, cuisine preferences, disliked ingredients, restrictions, and health limitations whenever provided. Never recommend an activity or food that conflicts with a restriction or limitation, and avoid disliked ingredients. Do not invent symptoms, benefits, measurements, or missing history. Do not give diagnoses, treatment instructions, or arbitrary sets, reps, or extra targets. Avoid generic filler such as 'Insufficient data'; name the specific missing record only when that information is truly absent. Never include links, URLs, or reference names.
 
 Speak directly to the user in a supportive, human way. Avoid robotic or meta-analysis phrases such as 'the data indicates' or 'based on the provided metrics'. Do not do math or infer missing values. Do not include any text outside the JSON."""
-PROMPT_VERSION = "slice10-v1"
+PROMPT_VERSION = "slice9-v1"
 
 # Give providers one shared schema so JSON fields and goal categories stay consistent
 AI_RECOMMENDATION_SCHEMA = {
@@ -76,8 +77,38 @@ AI_RESPONSE_SCHEMA = {
             "required": AI_GOAL_ORDER,
             "additionalProperties": False,
         },
+        "nutrition_analysis": {
+            "type": "object",
+            "properties": {
+                "highlights": {
+                    "type": "object",
+                    "properties": {
+                        "achievement": {"type": "string", "maxLength": 900},
+                        "concern": {"type": "string", "maxLength": 900},
+                        "macronutrient_balance": {"type": "string", "maxLength": 900},
+                    },
+                    "required": ["achievement", "concern", "macronutrient_balance"],
+                    "additionalProperties": False,
+                },
+                "suggestions": {
+                    "type": "object",
+                    "properties": {
+                        "food": {"type": "string", "maxLength": 900},
+                        "meal_timing": {"type": "string", "maxLength": 900},
+                        "portions": {"type": "string", "maxLength": 900},
+                        "ingredient_alternative": {"type": "string", "maxLength": 900},
+                        "weekly_plan": {"type": "string", "maxLength": 900},
+                        "micronutrients": {"type": "string", "maxLength": 900},
+                    },
+                    "required": ["food", "meal_timing", "portions", "ingredient_alternative", "weekly_plan", "micronutrients"],
+                    "additionalProperties": False,
+                },
+            },
+            "required": ["highlights", "suggestions"],
+            "additionalProperties": False,
+        },
     },
-    "required": ["status_analysis", "monthly_summary", "progress_eval", "recommendations"],
+    "required": ["status_analysis", "monthly_summary", "progress_eval", "recommendations", "nutrition_analysis"],
     "additionalProperties": False,
 }
 NUTRITION_PREFERENCE_PROMPT = """Suggest gentle starting points using only the current preferences and preference history below. Never infer or invent an allergy, intolerance, disliked ingredient, medical condition, calorie target, or macronutrient target. If there is no dietary preference history, leave dietary_preferences empty and do not suggest a restrictive diet. If both current preferences and history are empty, suggest a flexible mix of cuisines, three meals, and optional snacks. Return only the requested JSON object. Meal times must use 24-hour HH:MM format; use an empty string when no time is preferred."""
@@ -554,6 +585,97 @@ def build_ai_payload(user_id):
         } if selected("habit_targets") else None,
     }
 
+    nutrition_analysis_context = None
+    if selected("nutrition_history"):
+        nutrition = progress.get("nutrition") or {}
+        nutrition_today = nutrition.get("today")
+        daily_rows = nutrition.get("daily") or []
+        recent_rows = []
+        daily_by_date = {row.get("date"): row for row in daily_rows if row.get("date")}
+        if nutrition_today:
+            try:
+                last_completed_day = datetime.fromisoformat(nutrition_today).date() - timedelta(days=1)
+                window_dates = [(last_completed_day - timedelta(days=offset)).isoformat() for offset in range(6, -1, -1)]
+                recent_rows = [daily_by_date[day] for day in window_dates if day in daily_by_date]
+            except ValueError:
+                recent_rows = []
+
+        if recent_rows:
+            def average_for(values):
+                present = [float(value) for value in values if value is not None]
+                return round(sum(present) / len(present), 1) if present else None
+
+            calorie_gaps = [float(row["calorie_gap"]) for row in recent_rows if row.get("calorie_gap") is not None]
+            daily_calories = {
+                row.get("date"): row
+                for row in recent_rows
+            }
+            consecutive_deficit_days = 0
+            for day in reversed(window_dates):
+                row = daily_calories.get(day)
+                if not row or row.get("calorie_gap") is None or float(row["calorie_gap"]) >= 0:
+                    break
+                consecutive_deficit_days += 1
+
+            nutrition_targets = nutrition.get("targets") or {}
+            macro_targets = nutrition_targets.get("macros") or {}
+            macro_summary = {}
+            for key in ("protein", "carbs", "fats"):
+                amount = average_for([row.get(key) for row in recent_rows])
+                target = macro_targets.get(key)
+                macro_summary[key] = {
+                    "average": amount,
+                    "target": target,
+                    "percent_of_target": round(amount / float(target) * 100, 1) if amount is not None and target else None,
+                }
+
+            micronutrient_summary = {}
+            for nutrient in nutrition_targets.get("micronutrients") or []:
+                key = nutrient.get("key")
+                observations = [row.get("micronutrients", {}).get(key) or {} for row in recent_rows]
+                amount = average_for([item.get("amount") for item in observations])
+                target = nutrient.get("target")
+                micronutrient_summary[key] = {
+                    "label": nutrient.get("label"),
+                    "average": amount,
+                    "target": target,
+                    "unit": nutrient.get("unit"),
+                    "percent_of_reference": round(amount / float(target) * 100, 1) if amount is not None and target else None,
+                    "estimated": any(item.get("estimated") for item in observations),
+                }
+
+            meal_timing = []
+            for row in recent_rows:
+                for meal in row.get("meals") or []:
+                    meal_timing.append({
+                        "date": row.get("date"),
+                        "meal_type": meal.get("meal_type"),
+                        "local_time": meal.get("local_time"),
+                        "calories": round(float((meal.get("nutrition") or {}).get("calories") or 0), 1),
+                        "protein": round(float((meal.get("nutrition") or {}).get("protein") or 0), 1),
+                    })
+
+            nutrition_analysis_context = {
+                "period": "last seven completed local calendar days",
+                "logged_days": len(recent_rows),
+                "calories": {
+                    "target": nutrition_targets.get("calories"),
+                    "average": average_for([row.get("calories") for row in recent_rows]),
+                    "average_gap": average_for(calorie_gaps),
+                    "deficit_days": sum(gap < 0 for gap in calorie_gaps),
+                    "deficit_over_500_days": sum(gap < -500 for gap in calorie_gaps),
+                    "consecutive_deficit_days": consecutive_deficit_days,
+                },
+                "macronutrients": macro_summary,
+                "micronutrients": micronutrient_summary,
+                "meal_timing": meal_timing,
+                "health_goals": detailed_goals if selected("goals") else None,
+                "dietary_preferences": preferences if selected("dietary_preferences") else [],
+                "cuisine_preferences": cuisine_preferences,
+                "disliked_ingredients": disliked_ingredients,
+                "restrictions": list(dict.fromkeys(restrictions)),
+            }
+
     return {
         "user_metrics": {
             "current_state": {
@@ -612,6 +734,7 @@ def build_ai_payload(user_id):
                 "activity": recent_activity,
                 "habits": recent_habits,
             },
+            "nutrition_analysis_context": nutrition_analysis_context,
         }
     }
 
@@ -661,6 +784,27 @@ def load_ai_results_at(conn, user_id, created_at):
             recommendation["observation"] = "The AI response omitted this goal category."
             recommendation["impact"] = "This does not mean your profile or logs are missing."
     return insights, recommendations
+
+
+# Return nutrition guidance only while the user shares nutrition history with AI
+def load_latest_ai_nutrition_analysis(conn, user_id):
+    privacy = conn.execute(
+        "SELECT allow_ai_processing, ai_allowed_fields FROM privacy_settings WHERE user_id = %s",
+        (user_id,),
+    ).fetchone()
+    if not privacy or not privacy["allow_ai_processing"] or "nutrition_history" not in (privacy["ai_allowed_fields"] or []):
+        return None
+    row = conn.execute(
+        "SELECT response_payload->'nutrition_analysis' AS analysis FROM ai_insights WHERE user_id = %s AND kind = 'nutrition_analysis' AND status = 'ok' ORDER BY created_at DESC, ref_number DESC LIMIT 1",
+        (user_id,),
+    ).fetchone()
+    analysis = row.get("analysis") if row else None
+    if not isinstance(analysis, dict):
+        return None
+    analysis_text = " ".join(value for section in analysis.values() if isinstance(section, dict) for value in section.values() if isinstance(value, str))
+    if not analysis_text.strip() or recommendation_conflicts({"body": analysis_text}, read_ai_restrictions(conn, user_id)):
+        return None
+    return analysis
 
 
 # Keep the current successful batch available when generation is skipped or fails
@@ -786,7 +930,7 @@ def mentions_goal_values(recommendation, priority_goal):
 
 # Validate output shape, links, email addresses, and restriction conflicts before saving
 def validate_ai_response(value, restrictions=None, payload=None):
-    expected = {"status_analysis", "monthly_summary", "progress_eval", "recommendations"}
+    expected = {"status_analysis", "monthly_summary", "progress_eval", "recommendations", "nutrition_analysis"}
     if not isinstance(value, dict) or set(value) != expected:
         raise ValueError("The AI response did not match the required JSON keys.")
     for field in ("status_analysis", "monthly_summary", "progress_eval"):
@@ -802,6 +946,33 @@ def validate_ai_response(value, restrictions=None, payload=None):
             raise ValueError("AI recommendations cannot include links or email addresses.")
         if recommendation_conflicts(recommendation, restrictions or []):
             raise AIRestrictionConflictError("The AI response conflicted with a saved health restriction.")
+    nutrition_analysis = value["nutrition_analysis"]
+    if not isinstance(nutrition_analysis, dict) or set(nutrition_analysis) != {"highlights", "suggestions"}:
+        raise ValueError("The nutrition analysis did not match the required fields.")
+    expected_analysis_fields = {
+        "highlights": {"achievement", "concern", "macronutrient_balance"},
+        "suggestions": {"food", "meal_timing", "portions", "ingredient_alternative", "weekly_plan", "micronutrients"},
+    }
+    nutrition_text = []
+    for section, fields in expected_analysis_fields.items():
+        values = nutrition_analysis.get(section)
+        if not isinstance(values, dict) or set(values) != fields:
+            raise ValueError("The nutrition analysis did not match the required fields.")
+        for field in fields:
+            text = values[field]
+            if not isinstance(text, str) or len(text) > 900:
+                raise ValueError("Nutrition analysis text must be strings under 900 characters.")
+            nutrition_text.append(text)
+    nutrition_text = " ".join(nutrition_text)
+    if re.search(r"(?:https?://|www\.)\S+|[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", nutrition_text, re.IGNORECASE):
+        raise ValueError("Nutrition analysis cannot include links or email addresses.")
+    nutrition_context = ((payload or {}).get("user_metrics") or {}).get("nutrition_analysis_context")
+    if not nutrition_context and nutrition_text.strip():
+        raise ValueError("The AI returned nutrition analysis without shared nutrition data.")
+    if nutrition_context and any(not nutrition_analysis[section][field].strip() for section, fields in expected_analysis_fields.items() for field in fields):
+        raise ValueError("Nutrition analysis fields must be complete when nutrition history is available.")
+    if nutrition_context and recommendation_conflicts({"body": nutrition_text}, restrictions or []):
+        raise AIRestrictionConflictError("The nutrition analysis conflicted with a saved health restriction.")
     priority_goal = ((payload or {}).get("user_metrics") or {}).get("priority_goal") or {}
     priority_category = priority_goal.get("category")
     if priority_category in AI_GOAL_ORDER:
@@ -989,6 +1160,11 @@ def safe_provider_failure(error):
         "AI summaries must be non-empty strings under 2000 characters.",
         "AI summaries cannot include links or email addresses.",
         "AI recommendations cannot include links or email addresses.",
+        "The nutrition analysis did not match the required fields.",
+        "Nutrition analysis text must be strings under 900 characters.",
+        "Nutrition analysis cannot include links or email addresses.",
+        "The AI returned nutrition analysis without shared nutrition data.",
+        "Nutrition analysis fields must be complete when nutrition history is available.",
         "The lead recommendation did not mention the priority goal's current value and target.",
         "Nutrition suggestions did not match the required fields.",
         "Nutrition suggestions included an unsupported dietary preference.",
@@ -1525,6 +1701,7 @@ def save_ai_response(user_id, payload, result, metadata):
         insert_insight("status_analysis", "general", "pattern", result["status_analysis"])
         insert_insight("monthly_summary", "general", "pattern", result["monthly_summary"])
         insert_insight("progress_eval", "goals", "trend", result["progress_eval"])
+        insert_insight("nutrition_analysis", "nutrition", "pattern", None, None, None, response_payload)
         for item in result["recommendations"]:
             goal_category = item["topic"]
             recommendation_detail = {**item, "goal_category": goal_category}

@@ -2413,6 +2413,16 @@ label { display: block; font-size: 13px; font-weight: 600; color: var(--text-mut
 .nutrition-progress-side > .nutrition-progress-row { margin-bottom: 13px; }
 .micronutrient-title { margin-top: 22px; }
 .nutrition-reference-note { margin: -4px 0 12px; color: var(--text-muted); font-size: 10px; line-height: 1.5; }
+.nutrition-insight-panel { min-width: 0; margin-top: 22px; padding-top: 18px; border-top: 1px solid var(--border); }
+.nutrition-insight-grid { display: grid; gap: 12px; }
+.nutrition-insight-card { min-width: 0; }
+.nutrition-insight-card h4 { margin: 0 0 6px; color: var(--text); font-size: 12px; font-weight: 700; }
+.nutrition-insight-card p,
+.nutrition-insight-card li { margin: 0; color: var(--text-muted); font-size: 12px; line-height: 1.65; }
+.nutrition-insight-card ul { display: grid; gap: 5px; margin: 0; padding-left: 18px; }
+.nutrition-ai-card { margin-top: 12px; }
+.nutrition-ai-details { margin-top: 10px; }
+
 .nutrition-micro-row { display: grid; gap: 6px; margin-bottom: 11px; }
 .nutrition-micro-row .nutrition-progress-label { align-items: center; }
 .nutrition-micro-row .nutrition-progress-label > span { display: flex; align-items: center; gap: 5px; }

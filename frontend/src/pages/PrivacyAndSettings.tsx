@@ -16,7 +16,7 @@ const aiFieldSections = [
   { title: 'Personal details', fields: ['age', 'gender'] },
   { title: 'Sensitive details', fields: ['notes'] },
   { title: 'Profile', fields: ['height_cm', 'weight_kg', 'occupation_type', 'activity_level', 'weekly_activity_frequency', 'fitness_assessment', 'habit_targets'] },
-  { title: 'Goals and nutrition', fields: ['goals', 'dietary_preferences', 'dietary_restrictions', 'health_limitations'] },
+  { title: 'Goals and nutrition', fields: ['goals', 'dietary_preferences', 'dietary_restrictions', 'health_limitations', 'nutrition_history'] },
   { title: 'History and wellness', fields: ['metric_history', 'activity_history', 'habit_history', 'wellness_analytics'] },
 ]
 
@@ -38,6 +38,7 @@ const aiFieldLabels: Record<string, string> = {
   activity_history: 'Activity history',
   habit_history: 'Habit history',
   wellness_analytics: 'BMI and wellness analytics',
+  nutrition_history: 'Nutrition logs and targets',
   notes: 'Free-text notes',
 }
 

@@ -85,7 +85,7 @@ function Progress({ dataVersion, onDataChanged }: ProgressProps) {
     setAiLoading(true)
     try {
       const result = await api<ApiObject>('/api/ai/refresh', { method: 'POST', timeout: 65000 })
-      setData((current) => current ? { ...current, insights: result.insights || [], recommendations: result.recommendations || [] } : current)
+      setData((current) => current ? { ...current, insights: result.insights || [], recommendations: result.recommendations || [], nutrition_analysis: result.nutrition_analysis || null } : current)
       setToast(result.available ? 'AI insights refreshed' : 'AI is temporarily unavailable. Showing cached insights.')
     } catch (requestError) {
       setToast(errorStatus(requestError) === 403 || errorStatus(requestError) === 429 ? errorMessage(requestError) : 'AI is temporarily unavailable. Showing cached insights.')
@@ -127,6 +127,22 @@ function Progress({ dataVersion, onDataChanged }: ProgressProps) {
     return days.filter((item: ApiObject) => item.date >= firstDate && item.date <= nutrition.today)
   }, [nutrition.daily, nutrition.today, range])
   const selectedNutritionPeriod = nutrition.periods?.[nutritionPeriod]?.current || {}
+  const nutritionAnalysis = data?.nutrition_analysis || null
+  const nutritionHighlights = nutritionAnalysis ? [
+    { label: 'Achievement', text: nutritionAnalysis.highlights?.achievement },
+    { label: 'Potential concern', text: nutritionAnalysis.highlights?.concern },
+    { label: 'Macronutrient balance', text: nutritionAnalysis.highlights?.macronutrient_balance },
+  ].filter((item) => item.text) : []
+  const nutritionSuggestions = nutritionAnalysis ? [
+    { label: 'Food', text: nutritionAnalysis.suggestions?.food },
+    { label: 'Meal timing', text: nutritionAnalysis.suggestions?.meal_timing },
+    { label: 'Portions', text: nutritionAnalysis.suggestions?.portions },
+    { label: 'Ingredient alternatives', text: nutritionAnalysis.suggestions?.ingredient_alternative },
+    { label: 'Weekly plan', text: nutritionAnalysis.suggestions?.weekly_plan },
+    { label: 'Micronutrients', text: nutritionAnalysis.suggestions?.micronutrients },
+  ].filter((item) => item.text) : []
+  const nutritionAiExpanded = expandedAiId === 'nutrition-analysis'
+
   const filteredMetrics = useMemo(() => {
     if (!data) return []
     const earliest = range === 0 ? null : new Date(progressEnd.getTime() - range * 86400000)
@@ -389,6 +405,33 @@ function Progress({ dataVersion, onDataChanged }: ProgressProps) {
           <div className="nutrition-progress-grid"><div className="nutrition-progress-chart"><div className="nutrition-section-title">Calories by logged day</div>{chartReady ? <div className="chart-wrap"><canvas ref={nutritionCanvas} /></div> : <div className="empty">{error || 'Loading charts…'}</div>}<div className="hint">Shows intake against your daily target for days with recorded meals.</div></div><div className="nutrition-progress-side"><div className="nutrition-section-title">Average macros vs daily targets</div>{['protein', 'carbs', 'fats'].map((key) => { const target = nutrition.targets?.macros?.[key]; const amount = selectedNutritionPeriod.averages?.[key]; const percent = selectedNutritionPeriod.averages?.macro_percentages?.[key] || 0; const label = key === 'fats' ? 'Fat' : key[0].toUpperCase() + key.slice(1); return <div className="nutrition-progress-row" key={key}><div className="nutrition-progress-label"><span>{label}</span><strong>{amount == null ? '—' : `${Number(amount).toFixed(1)} / ${target == null ? '—' : Number(target).toFixed(0)} g`}</strong></div><div className="nutrition-progress-track"><div className="nutrition-progress-fill" style={{ width: `${percent}%` }} /></div></div> })}
             {nutrition.meals?.length > 0 && <div className="nutrition-donut-block"><div className="nutrition-section-title">Today's macro split</div><div className="nutrition-donut-wrap"><canvas ref={macroCanvas} /></div></div>}
             <div className="nutrition-section-title micronutrient-title">Micronutrients · average per logged day</div><div className="nutrition-reference-note">Reference values use age and gender already saved in your profile. Omega-3 target comparison is unavailable because catalog values are not ALA-specific.</div>{(nutrition.targets?.micronutrients || []).map((target: ApiObject) => { const item = selectedNutritionPeriod.averages?.micronutrients?.[target.key]; const amount = item?.amount; const percent = item?.percent || 0; return <div className="nutrition-micro-row" key={target.key}><div className="nutrition-progress-label"><span>{target.label}{item?.estimated && <em>Estimate / assumption</em>}</span><strong>{amount == null ? '—' : `${Number(amount).toFixed(target.unit === 'µg' ? 1 : 0)} / ${target.target == null ? '—' : Number(target.target).toFixed(0)} ${target.unit}`}</strong></div>{target.target == null ? <small className="muted">Reference unavailable</small> : <div className="nutrition-progress-track"><div className="nutrition-progress-fill micro" style={{ width: `${percent}%` }} /></div>}</div> })}
+            <div className="nutrition-insight-panel">
+              <div className="nutrition-section-title">AI insight</div>
+              {nutritionAnalysis ? <article className={`ai-rec${nutritionAiExpanded ? ' expanded' : ''}`} data-topic="nutrition">
+                <div className="ai-priority-dot medium" />
+                <div className="ai-rec-body">
+                  <button className="ai-rec-header" type="button" aria-expanded={nutritionAiExpanded} aria-controls="nutrition-ai-details-progress" onClick={() => setExpandedAiId(nutritionAiExpanded ? null : 'nutrition-analysis')}>
+                    <div className="ai-rec-content">
+                      <div className="ai-rec-title">AI-driven nutrition analysis <span className="badge badge-info">nutrition</span></div>
+                      <div className="ai-rec-text">{nutritionAnalysis.highlights?.macronutrient_balance || 'Nutrition insights from your logged meals are ready.'}</div>
+                    </div>
+                    <span className="ai-rec-expand-icon">▼</span>
+                  </button>
+                  <div className="ai-rec-details" id="nutrition-ai-details-progress" aria-hidden={!nutritionAiExpanded}>
+                    <div className="nutrition-insight-grid">
+                      <section className="nutrition-insight-card" aria-label="Nutritional highlights">
+                        <h4>Nutritional highlights</h4>
+                        {nutritionHighlights.length ? <ul>{nutritionHighlights.map((item) => <li key={item.label}><strong>{item.label}:</strong> {item.text}</li>)}</ul> : <p>No notable highlight was available from the logged days.</p>}
+                      </section>
+                      <section className="nutrition-insight-card" aria-label="Improvement suggestions">
+                        <h4>Improvement suggestions</h4>
+                        {nutritionSuggestions.length ? <ul>{nutritionSuggestions.map((item) => <li key={item.label}><strong>{item.label}:</strong> {item.text}</li>)}</ul> : <p>No specific suggestion was available from the logged days.</p>}
+                      </section>
+                    </div>
+                  </div>
+                </div>
+              </article> : <div className="nutrition-empty"><span>Share nutrition history in Privacy &amp; Settings, log meals, and refresh AI to receive personalized nutrition insights.</span></div>}
+            </div>
           </div></div>
         </> : <div className="nutrition-empty"><span className="empty-icon">📊</span><strong>No nutrition records in this range</strong><span>Log a meal made from a saved recipe to see intake and goal comparisons.</span><button className="btn btn-ghost btn-sm" onClick={() => setModal('nutrition')}>Choose a recipe</button></div>}
       </section>
