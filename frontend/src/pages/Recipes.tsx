@@ -29,6 +29,7 @@ type RecipeResult = {
   difficulty: string | null
   dietary_tags: string[]
   per_serving: Record<string, number> | null
+  community: { average_rating: number | null; review_count: number; is_verified: boolean }
 }
 
 export default function Recipes() {
@@ -67,6 +68,14 @@ export default function Recipes() {
   const [substitutionPreference, setSubstitutionPreference] = useState('')
   const [substitutionStatus, setSubstitutionStatus] = useState('idle')
   const [substitutionError, setSubstitutionError] = useState('')
+  const [reviewRating, setReviewRating] = useState('')
+  const [reviewText, setReviewText] = useState('')
+  const [reviewStatus, setReviewStatus] = useState('idle')
+  const [reviewError, setReviewError] = useState('')
+  const [moderationQueue, setModerationQueue] = useState<ApiObject[]>([])
+  const [moderationStatus, setModerationStatus] = useState('loading')
+  const [moderationError, setModerationError] = useState('')
+  const [moderatingId, setModeratingId] = useState('')
 
   // Search ingredient names already stored in the catalog while the user types
   useEffect(() => {
@@ -121,6 +130,23 @@ export default function Recipes() {
     return () => { cancelled = true; window.clearTimeout(timer) }
   }, [availableSearch])
 
+  // Load real pending reviews from other community members
+  useEffect(() => {
+    let cancelled = false
+    api('/api/community/recipes/moderation')
+      .then((result) => {
+        if (cancelled) return
+        setModerationQueue(result.reviews || [])
+        setModerationStatus('ready')
+      })
+      .catch((error) => {
+        if (cancelled) return
+        setModerationStatus('error')
+        setModerationError(error instanceof Error ? error.message : 'Community moderation is unavailable.')
+      })
+    return () => { cancelled = true }
+  }, [])
+
   function toggleValue(values: string[], value: string, update: (next: string[]) => void) {
     update(values.includes(value) ? values.filter((item) => item !== value) : [...values, value])
   }
@@ -174,6 +200,10 @@ export default function Recipes() {
       const result = await api(`/api/recipes/${encodeURIComponent(recipeId)}`)
       setSelectedRecipe(result)
       setServingsInput(String(result.recipe?.servings || 2))
+      setReviewRating(String(result.community?.my_review?.rating || ''))
+      setReviewText(result.community?.my_review?.review_text || '')
+      setReviewStatus('idle')
+      setReviewError('')
       setSubstitutionIngredient('')
       setDetailStatus('ready')
     } catch (error) {
@@ -191,6 +221,10 @@ export default function Recipes() {
   function showRecipe(result: ApiObject) {
     setSelectedRecipe(result)
     setServingsInput(String(result.recipe?.servings || 2))
+    setReviewRating(String(result.community?.my_review?.rating || ''))
+    setReviewText(result.community?.my_review?.review_text || '')
+    setReviewStatus('idle')
+    setReviewError('')
     setSubstitutionIngredient('')
     setDetailStatus('ready')
     setDetailError('')
@@ -263,7 +297,45 @@ export default function Recipes() {
     }
   }
 
+  // Save the current user's review and show its moderation state
+  async function submitReview(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!detail?.id || !selectedRecipe?.community || !reviewRating) return
+    setReviewStatus('loading')
+    setReviewError('')
+    try {
+      const result = await api(`/api/recipes/${encodeURIComponent(detail.id)}/reviews`, {
+        method: 'POST',
+        body: JSON.stringify({ rating: Number(reviewRating), review_text: reviewText.trim() }),
+      })
+      setSelectedRecipe((current) => current ? { ...current, community: result.community } : current)
+      setReviewStatus('ready')
+    } catch (error) {
+      setReviewStatus('error')
+      setReviewError(error instanceof Error ? error.message : 'Could not save your review.')
+    }
+  }
+
+  // Apply a moderator decision and refresh the selected recipe
+  async function moderateReview(reviewId: string, action: 'approve' | 'reject') {
+    setModeratingId(reviewId)
+    setModerationError('')
+    try {
+      const result = await api(`/api/community/recipes/reviews/${encodeURIComponent(reviewId)}/moderation`, {
+        method: 'POST',
+        body: JSON.stringify({ action }),
+      })
+      setModerationQueue((current) => current.filter((review) => review.id !== reviewId))
+      if (detail?.id === result.recipe_id) await openRecipe(detail.id)
+    } catch (error) {
+      setModerationError(error instanceof Error ? error.message : 'Could not update this review.')
+    } finally {
+      setModeratingId('')
+    }
+  }
+
   const detail = selectedRecipe?.recipe
+  const community = selectedRecipe?.community
   const nutrition = selectedRecipe?.nutrition
   const perServing = nutrition?.per_serving
   const percentages = selectedRecipe?.macro_percentages
@@ -338,6 +410,7 @@ export default function Recipes() {
               {searchStatus === 'ready' && recipes.length > 0 && <div className="recipe-result-list">{recipes.map((recipe) => <article className="recipe-result" key={recipe.id}>
                 <div className="recipe-result-copy"><h3>{recipe.title}</h3><p>{[recipe.cuisine, recipe.meal_type, recipe.total_minutes == null ? null : `${recipe.total_minutes} min`, recipe.difficulty].filter(Boolean).join(' · ')}</p>
                   {recipe.per_serving ? <p className="recipe-result-nutrition"><strong>{Math.round(recipe.per_serving.calories)} kcal</strong> per serving · Protein {Math.round(recipe.per_serving.protein)} g · Carbs {Math.round(recipe.per_serving.carbs)} g · Fat {Math.round(recipe.per_serving.fats)} g</p> : <p className="recipe-result-nutrition">Nutrition summary unavailable</p>}
+                  <p className="recipe-community-line">{recipe.community?.review_count ? `★ ${Number(recipe.community.average_rating).toFixed(1)} · ${recipe.community.review_count} ratings` : 'No community ratings'}{recipe.community?.is_verified && <span className="recipe-verified"> · Verified</span>}</p>
                   {recipe.dietary_tags?.length > 0 && <div className="recipe-result-tags">{recipe.dietary_tags.map((tag) => <span key={tag}>{tag.replace(/-/g, ' ')}</span>)}</div>}
                   {recipe.summary && <p className="recipe-result-summary">{recipe.summary}</p>}
                 </div><button className="btn btn-ghost btn-sm" type="button" onClick={() => openRecipe(recipe.id)}>View recipe</button>
@@ -371,12 +444,12 @@ export default function Recipes() {
         </form>
       </section>
 
-
       {detailStatus === 'loading' && <section className="card recipe-detail-card" id="recipe-detail" aria-live="polite">Loading recipe details…</section>}
       {detailStatus === 'error' && <section className="card recipe-detail-card recipe-message-error" id="recipe-detail" role="alert">{detailError}</section>}
       {detail && <section className="card recipe-detail-card" id="recipe-detail">
         <div className="recipe-detail-heading"><div><h2>{detail.title}</h2><p className="card-sub">{[detail.cuisine, detail.meal_type, detail.total_minutes == null ? null : `${detail.total_minutes} min`, detail.servings == null ? null : `${detail.servings} servings`, detail.difficulty].filter(Boolean).join(' · ')}</p></div><button className="btn btn-ghost btn-sm" type="button" onClick={() => { setSelectedRecipe(null); setDetailStatus('idle') }}>Close</button></div>
         {detail.summary && <p className="recipe-detail-summary">{detail.summary}</p>}
+        {community && <p className="recipe-community-line">{community.review_count ? `★ ${Number(community.average_rating).toFixed(1)} · ${community.review_count} ratings` : 'No community ratings'}{community.is_verified && <span className="recipe-verified"> · Verified</span>}</p>}
         <div className="recipe-detail-tools">
           <div className="recipe-serving-control"><div className="field"><label htmlFor="recipe-serving-count">Servings</label><input id="recipe-serving-count" type="number" min="1" max="20" value={servingsInput} onChange={(event) => setServingsInput(event.target.value)} /></div><button className="btn btn-ghost btn-sm" type="button" onClick={updateServings}>Update portions</button></div>
           <button className="btn btn-ghost btn-sm" type="button" disabled={generationStatus === 'loading'} onClick={() => generateRecipe(undefined, detail.id)}>Generate variation</button>
@@ -407,6 +480,43 @@ export default function Recipes() {
         </section>
         {detail.source_attribution && <p className="recipe-source">Source: {detail.source_attribution}{detail.source_url && <> · <a href={detail.source_url} target="_blank" rel="noreferrer">View source</a></>}</p>}
       </section>}
+      <details className="card recipe-community-card" id="community-moderation">
+        <summary>Ratings, reviews &amp; moderation</summary>
+        <div className="recipe-community-content">
+          {community && detail && <section className="recipe-community-section">
+            <div className="recipe-community-heading">
+              <h2 className="card-title">Community reviews</h2>
+              <div>{community.review_count ? `★ ${Number(community.average_rating).toFixed(1)} · ${community.review_count} ratings` : 'No reviews yet'}{community.is_verified && <span className="recipe-verified"> · Verified recipe</span>}</div>
+            </div>
+            {community.reviews?.length ? <div className="recipe-review-list">{community.reviews.map((review: ApiObject, index: number) => <article className="recipe-review" key={`${review.created_at}-${index}`}>
+              <strong aria-label={`${review.rating} out of 5 stars`}>{'★'.repeat(review.rating)}{'☆'.repeat(5 - review.rating)}</strong>
+              {review.review_text && <p>{review.review_text}</p>}
+            </article>)}</div> : <p className="recipe-community-empty">No reviews yet.</p>}
+            {community.my_review?.status === 'pending' && <p className="recipe-community-note">Your review is waiting for moderation.</p>}
+            {community.my_review?.status === 'approved' && <p className="recipe-community-note">Your review is published.</p>}
+            {community.my_review?.status === 'rejected' && <p className="recipe-community-note">Your review was declined. You can update it and submit it again.</p>}
+            <form className="recipe-review-form" onSubmit={submitReview}>
+              <div className="field"><label htmlFor="recipe-rating">Your rating</label><select id="recipe-rating" value={reviewRating} onChange={(event) => setReviewRating(event.target.value)} required><option value="">Choose a rating</option><option value="5">5 · Loved it</option><option value="4">4 · Really good</option><option value="3">3 · It was okay</option><option value="2">2 · Needs work</option><option value="1">1 · Not for me</option></select></div>
+              <div className="field"><label htmlFor="recipe-review">Review</label><textarea id="recipe-review" rows={3} maxLength={1000} value={reviewText} onChange={(event) => setReviewText(event.target.value)} placeholder="Add a note (optional)" /></div>
+              {reviewError && <p className="recipe-message recipe-message-error" role="alert">{reviewError}</p>}
+              <button className="btn btn-primary" type="submit" disabled={reviewStatus === 'loading'}>{reviewStatus === 'loading' ? 'Saving…' : community.my_review ? 'Update review' : 'Submit review'}</button>
+            </form>
+          </section>}
+          {!community && <p className="recipe-community-empty">{detail ? 'Community reviews are available for shared catalog recipes.' : 'Open a catalog recipe to leave a rating or review.'}</p>}
+          {moderationStatus === 'error' && <p className="recipe-message recipe-message-error" role="alert">{moderationError}</p>}
+          <section className="recipe-community-section">
+            <div className="recipe-community-heading"><h2 className="card-title">Community moderation</h2></div>
+            {moderationStatus === 'loading' && <p className="recipe-community-empty" role="status">Loading pending reviews…</p>}
+            {moderationStatus === 'ready' && moderationQueue.length === 0 && <p className="recipe-community-empty">No reviews to moderate.</p>}
+            {moderationQueue.length > 0 && <div className="recipe-review-list">{moderationQueue.map((review) => <article className="recipe-review recipe-moderation-review" key={review.id}>
+              <div><h3>{review.title}</h3><strong aria-label={`${review.rating} out of 5 stars`}>{'★'.repeat(review.rating)}{'☆'.repeat(5 - review.rating)}</strong>{review.review_text && <p>{review.review_text}</p>}
+                {review.nutrition && <p className="recipe-community-note">{Math.round(review.nutrition.calories)} kcal · Protein {Number(review.nutrition.protein).toFixed(1)} g · Carbs {Number(review.nutrition.carbs).toFixed(1)} g · Fat {Number(review.nutrition.fats).toFixed(1)} g per serving</p>}
+              </div>
+              <div className="recipe-moderation-actions"><button className="btn btn-ghost btn-sm" type="button" onClick={() => openRecipe(review.recipe_id)}>View recipe</button><button className="btn btn-ghost btn-sm" type="button" disabled={moderatingId !== ''} onClick={() => void moderateReview(review.id, 'approve')}>{moderatingId === review.id ? 'Saving…' : 'Approve'}</button><button className="btn btn-ghost btn-sm" type="button" disabled={moderatingId !== ''} onClick={() => void moderateReview(review.id, 'reject')}>Decline</button></div>
+            </article>)}</div>}
+          </section>
+        </div>
+      </details>
     </main>
   </>
 }

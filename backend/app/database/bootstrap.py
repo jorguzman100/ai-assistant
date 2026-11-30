@@ -573,6 +573,25 @@ CREATE TABLE IF NOT EXISTS recipe_steps (
     PRIMARY KEY (recipe_id, step_number)
 );
 
+CREATE TABLE IF NOT EXISTS community_recipe_reviews (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    recipe_id text NOT NULL REFERENCES recipes(id) ON DELETE CASCADE,
+    user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    rating smallint NOT NULL CHECK (rating BETWEEN 1 AND 5),
+    review_text text NOT NULL DEFAULT '',
+    status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected')),
+    moderated_by uuid REFERENCES users(id) ON DELETE SET NULL,
+    moderated_at timestamptz,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (recipe_id, user_id)
+);
+
+CREATE INDEX IF NOT EXISTS community_recipe_reviews_pending_idx
+    ON community_recipe_reviews (created_at) WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS community_recipe_reviews_approved_idx
+    ON community_recipe_reviews (recipe_id, rating) WHERE status = 'approved';
+
 CREATE TABLE IF NOT EXISTS user_generated_recipes (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,

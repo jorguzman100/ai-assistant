@@ -58,6 +58,15 @@ AI_BLOCKED_FIELDS = {"age", "gender", "notes"}
 WELLNESS_SCORE_WEIGHTS = {"bmi": 0.2, "activity": 0.2, "progress": 0.2, "habits": 0.2, "nutrition": 0.2}
 
 
+class CommunityReviewInput(BaseModel):
+    rating: int = Field(ge=1, le=5)
+    review_text: str = Field(default="", max_length=1000)
+
+
+class CommunityModerationInput(BaseModel):
+    action: Literal["approve", "reject"]
+
+
 # Limit one user's AI refresh attempts within the configured time window
 def check_ai_refresh_limit(user_id):
     now = time.monotonic()
@@ -1701,6 +1710,49 @@ def substitute_recipe_ingredient(recipe_id: str, data: RecipeSubstitutionInput, 
     )
 
 
+# Calculate public ratings from approved community reviews only
+def community_recipe_stats(conn, recipe_ids):
+    ids = list(dict.fromkeys(recipe_ids))
+    if not ids:
+        return {}
+    rows = conn.execute(
+        "SELECT recipe_id, AVG(rating)::float8 AS average_rating, COUNT(*)::int AS review_count "
+        "FROM community_recipe_reviews WHERE status = 'approved' AND recipe_id = ANY(%s) GROUP BY recipe_id",
+        (ids,),
+    ).fetchall()
+    return {
+        row["recipe_id"]: {
+            "average_rating": row["average_rating"],
+            "review_count": row["review_count"],
+            "is_verified": row["review_count"] > 0,
+        }
+        for row in rows
+    }
+
+
+def community_recipe_data(conn, user, recipe_id):
+    stats = community_recipe_stats(conn, [recipe_id]).get(recipe_id, {
+        "average_rating": None, "review_count": 0, "is_verified": False,
+    })
+    reviews = conn.execute(
+        "SELECT rating, review_text, created_at FROM community_recipe_reviews "
+        "WHERE recipe_id = %s AND status = 'approved' ORDER BY created_at DESC LIMIT 20",
+        (recipe_id,),
+    ).fetchall()
+    my_review = conn.execute(
+        "SELECT rating, review_text, status FROM community_recipe_reviews WHERE recipe_id = %s AND user_id = %s",
+        (recipe_id, user["id"]),
+    ).fetchone()
+    return {
+        **stats,
+        "reviews": [
+            {"rating": row["rating"], "review_text": row["review_text"], "created_at": row["created_at"].isoformat()}
+            for row in reviews
+        ],
+        "my_review": dict(my_review) if my_review else None,
+    }
+
+
 # Apply health and numeric filters before ranking recipes by their stored vectors
 @app.get("/api/recipes")
 def search_recipes(
@@ -1824,9 +1876,18 @@ def search_recipes(
                 raise HTTPException(status_code=503, detail=str(error)) from None
             ordered_ids = [row["id"] for row in ranked]
             similarity_by_id = {row["id"]: float(row["similarity"]) for row in ranked}
+            community_by_id = {
+                row["id"]: {
+                    "average_rating": row["average_rating"],
+                    "review_count": row["review_count"],
+                    "is_verified": row["is_verified"],
+                }
+                for row in ranked
+            }
         else:
             ordered_ids = eligible_ids[:12]
             similarity_by_id = {}
+            community_by_id = community_recipe_stats(conn, ordered_ids)
 
         if not ordered_ids:
             return {"recipes": [], "total_eligible": len(eligible_ids)}
@@ -1848,6 +1909,9 @@ def search_recipes(
                 "total_minutes": row["total_minutes"], "difficulty": row["difficulty"],
                 "dietary_tags": row["dietary_tags"], "per_serving": nutrition.get("per_serving"),
                 "similarity": similarity_by_id.get(recipe_id),
+                "community": community_by_id.get(recipe_id, {
+                    "average_rating": None, "review_count": 0, "is_verified": False,
+                }),
             })
     return {"recipes": results, "total_eligible": len(eligible_ids)}
 
@@ -1866,6 +1930,7 @@ def get_recipe_details(recipe_id: str, servings: int | None = None, authorizatio
             "SELECT recipe_data FROM user_generated_recipes WHERE id::text = %s AND user_id = %s",
             (recipe_id, user["id"]),
         ).fetchone()
+        community_data = None
         if generated:
             recipe = dict(generated["recipe_data"])
             base_servings = float(recipe["servings"])
@@ -1920,6 +1985,7 @@ def get_recipe_details(recipe_id: str, servings: int | None = None, authorizatio
             ).fetchone()
             if catalog_recipe is None:
                 raise HTTPException(status_code=404, detail="Recipe was not found.")
+            community_data = community_recipe_data(conn, user, recipe_id)
             target_servings = catalog_recipe["servings"] if servings is None else servings
             ingredient_rows = conn.execute(
                 "SELECT line_number, ingredient_id, name, quantity_metric, unit_metric, quantity_status, note "
@@ -1964,7 +2030,69 @@ def get_recipe_details(recipe_id: str, servings: int | None = None, authorizatio
         "nutrition": nutrition,
         "macro_percentages": macro_percentages,
         "macro_grams_total": macro_grams_total,
+        "community": community_data,
     }
+
+
+# Save one catalog review per account and send it for moderation
+@app.post("/api/recipes/{recipe_id}/reviews")
+def submit_community_recipe_review(recipe_id: str, data: CommunityReviewInput, authorization: str | None = Header(default=None)):
+    user = get_authenticated_user(authorization)
+    with get_conn() as conn:
+        exists = conn.execute("SELECT 1 FROM recipes WHERE id = %s", (recipe_id,)).fetchone()
+        if not exists:
+            raise HTTPException(status_code=404, detail="Recipe was not found in the shared catalog.")
+        conn.execute(
+            "INSERT INTO community_recipe_reviews (recipe_id, user_id, rating, review_text) VALUES (%s, %s, %s, %s) "
+            "ON CONFLICT (recipe_id, user_id) DO UPDATE SET rating = EXCLUDED.rating, review_text = EXCLUDED.review_text, "
+            "status = 'pending', moderated_by = NULL, moderated_at = NULL, updated_at = now()",
+            (recipe_id, user["id"], data.rating, data.review_text.strip()),
+        )
+        community = community_recipe_data(conn, user, recipe_id)
+    return {"community": community}
+
+
+# Show pending reviews from other community members
+@app.get("/api/community/recipes/moderation")
+def get_community_recipe_moderation_queue(authorization: str | None = Header(default=None)):
+    user = get_authenticated_user(authorization)
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT cr.id, cr.recipe_id, r.title, cr.rating, cr.review_text, cr.created_at, "
+            "r.calculated_nutrition_per_serving->'per_serving' AS nutrition "
+            "FROM community_recipe_reviews cr JOIN recipes r ON r.id = cr.recipe_id "
+            "WHERE cr.status = 'pending' AND cr.user_id <> %s ORDER BY cr.created_at LIMIT 50",
+            (user["id"],),
+        ).fetchall()
+    return {
+        "reviews": [
+            {
+                "id": str(row["id"]), "recipe_id": row["recipe_id"], "title": row["title"],
+                "rating": row["rating"], "review_text": row["review_text"],
+                "created_at": row["created_at"].isoformat(), "nutrition": row["nutrition"],
+            }
+            for row in rows
+        ],
+    }
+
+
+# Let community members approve or reject someone else's pending review
+@app.post("/api/community/recipes/reviews/{review_id}/moderation")
+def moderate_community_recipe_review(review_id: uuid.UUID, data: CommunityModerationInput, authorization: str | None = Header(default=None)):
+    user = get_authenticated_user(authorization)
+    with get_conn() as conn:
+        review = conn.execute(
+            "SELECT recipe_id FROM community_recipe_reviews WHERE id = %s AND status = 'pending' AND user_id <> %s FOR UPDATE",
+            (review_id, user["id"]),
+        ).fetchone()
+        if not review:
+            raise HTTPException(status_code=404, detail="Pending review from another community member was not found.")
+        conn.execute(
+            "UPDATE community_recipe_reviews SET status = %s, moderated_by = %s, moderated_at = now(), updated_at = now() WHERE id = %s",
+            ("approved" if data.action == "approve" else "rejected", user["id"], review_id),
+        )
+        community = community_recipe_data(conn, user, review["recipe_id"])
+    return {"recipe_id": review["recipe_id"], "status": data.action, "community": community}
 
 
 # Keep recommended meal time placeholders in the backend response shared by onboarding and profile

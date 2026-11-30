@@ -333,12 +333,29 @@ def rank_eligible_recipes(conn, query, eligible_recipe_ids, soft_preferences=(),
 
     vector = query_vector if query_vector is not None else embed_query_vector(query, soft_preferences)
     vector_text = "[" + ",".join(format(value, ".9g") for value in vector) + "]"
-    return conn.execute(
-        "SELECT id, 1 - (embedding <=> %s::vector) AS similarity "
-        "FROM recipes WHERE id = ANY(%s) AND embedding IS NOT NULL AND embedding_model = %s "
-        "ORDER BY embedding <=> %s::vector LIMIT %s",
-        (vector_text, eligible_ids, MODEL, vector_text, limit),
+    candidates = conn.execute(
+        "SELECT r.id, 1 - (r.embedding <=> %s::vector) AS similarity, "
+        "COALESCE(c.average_rating, 0)::float8 AS average_rating, COALESCE(c.review_count, 0)::int AS review_count "
+        "FROM recipes r LEFT JOIN ("
+        "SELECT recipe_id, AVG(rating)::float8 AS average_rating, COUNT(*)::int AS review_count "
+        "FROM community_recipe_reviews WHERE status = 'approved' AND recipe_id = ANY(%s) GROUP BY recipe_id"
+        ") c ON c.recipe_id = r.id "
+        "WHERE r.id = ANY(%s) AND r.embedding IS NOT NULL AND r.embedding_model = %s "
+        "ORDER BY r.embedding <=> %s::vector LIMIT %s",
+        (vector_text, eligible_ids, eligible_ids, MODEL, vector_text, limit * 3),
     ).fetchall()
+    ranked = [dict(row) for row in candidates]
+    for row in ranked:
+        row["is_verified"] = row["review_count"] > 0
+    ranked.sort(
+        key=lambda row: (
+            row["average_rating"] >= 4.0,
+            row["average_rating"] if row["average_rating"] >= 4.0 else 0,
+            row["similarity"],
+        ),
+        reverse=True,
+    )
+    return ranked[:limit]
 
 
 # Rank only stable ingredient IDs already returned by exact eligibility checks

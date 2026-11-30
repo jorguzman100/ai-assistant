@@ -549,6 +549,17 @@ def seed_demo_meal_plans(main, user_id, authorization, today, timezone_name, mea
     save_plan("weekly", today)
 
 
+# Add one approved community example to Ana's demo account without changing the catalog
+def seed_demo_community_review(user_id):
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO community_recipe_reviews (user_id, recipe_id, rating, review_text, status) "
+            "VALUES (%s, 'harira', 5, %s, 'approved') "
+            "ON CONFLICT (recipe_id, user_id) DO NOTHING",
+            (user_id, "The tomato, lentils, and lemon make this filling, and the instructions are easy to follow."),
+        )
+
+
 # Recreate Ana's profile and timeline through the live endpoint handler functions
 def seed_demo_user():
     from app import main
@@ -672,3 +683,4 @@ def seed_demo_user():
     with get_conn() as conn:
         main.recalculate_wellness_score(conn, user_id, authorization=authorization)
     seed_demo_meal_plans(main, user_id, authorization, local_now.date(), nutrition_zone.key, nutrition_profile.get("preferred_meal_times") or {})
+    seed_demo_community_review(user_id)

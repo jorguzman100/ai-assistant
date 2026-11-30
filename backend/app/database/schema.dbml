@@ -554,6 +554,24 @@ Table recipe_steps {
   }
 }
 
+Table community_recipe_reviews {
+  id uuid [pk, default: `gen_random_uuid()`]
+  recipe_id text [not null, ref: > recipes.id]
+  user_id uuid [not null, ref: > users.id]
+  rating smallint [not null, note: '1 to 5 stars']
+  review_text text [not null, default: '']
+  status text [not null, default: 'pending', note: 'pending | approved | rejected']
+  moderated_by uuid [ref: > users.id]
+  moderated_at timestamptz
+  created_at timestamptz [not null, default: `now()`]
+  updated_at timestamptz [not null, default: `now()`]
+  indexes {
+    (recipe_id, user_id) [unique]
+    (created_at) [note: 'Pending moderation queue']
+    (recipe_id, rating) [note: 'Approved community ratings']
+  }
+}
+
 Table meal_plans {
   id uuid [pk, default: `gen_random_uuid()`]
   user_id uuid [not null, ref: > users.id]
