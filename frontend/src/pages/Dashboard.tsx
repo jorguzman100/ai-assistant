@@ -6,12 +6,18 @@ import type { ApiObject, DashboardData, DashboardProps, UnitPreference } from '.
 import ActivityLogModal from '../components/ActivityLogModal'
 import LifestyleLogModal from '../components/LifestyleLogModal'
 import WeightLogModal from '../components/WeightLogModal'
+import NutritionLogModal from '../components/NutritionLogModal'
 
 const activityIcons: Record<string, string> = { walk: '🚶', run: '🏃', cycle: '🚴', strength: '🏋️', yoga: '🧘', swim: '🏊', sport: '⚽', other: '➕' }
 const aiGoalLabels: Record<string, string> = { weight_loss: 'Weight loss', muscle_gain: 'Muscle gain', endurance: 'Endurance', activity_level: 'Activity level', habits: 'Habits' }
 
 function dateValue(value: string) {
   return new Date(value).toISOString().slice(0, 10)
+}
+
+function timeValue(value: string, timezone?: string) {
+  try { return new Intl.DateTimeFormat('en-GB', { timeZone: timezone || 'UTC', hour: '2-digit', minute: '2-digit' }).format(new Date(value)) }
+  catch { return value.slice(11, 16) }
 }
 
 function displayWeight(value: number, unit: UnitPreference) {
@@ -123,6 +129,7 @@ function Dashboard({ user, dataVersion, onDataChanged, onNavigate }: DashboardPr
   const selectedSummary = summaryPeriod === 'monthly' ? monthlySummary : statusAnalysis
   const aiMetadata = data.ai_metadata || {}
   const aiLatency = aiMetadata.latency_ms == null ? '—' : `${(aiMetadata.latency_ms / 1000).toFixed(2)}s`
+  const nutrition = data.nutrition || {}
 
   return <>
     <header className="topbar">
@@ -135,6 +142,7 @@ function Dashboard({ user, dataVersion, onDataChanged, onNavigate }: DashboardPr
           {menuOpen && <div className="add-menu-panel">
             <button className="add-menu-item" onClick={() => { setModal('weight'); setMenuOpen(false) }}><span className="add-ico" data-topic="bmi">⚖️</span><span><span className="add-title">Log weight</span><span className="add-sub">Track a measurement</span></span></button>
             <button className="add-menu-item" onClick={() => { setModal('activity'); setMenuOpen(false) }}><span className="add-ico" data-topic="activity">🏃</span><span><span className="add-title">Log activity</span><span className="add-sub">Session, strength &amp; endurance</span></span></button>
+            <button className="add-menu-item" onClick={() => { setModal('nutrition'); setMenuOpen(false) }}><span className="add-ico" data-topic="nutrition">🍽️</span><span><span className="add-title">Log a meal</span><span className="add-sub">Track calories and nutrients</span></span></button>
             <button className="add-menu-item" onClick={() => { setModal('lifestyle'); setMenuOpen(false) }}><span className="add-ico" data-topic="lifestyle">💧</span><span><span className="add-title">Log lifestyle habit</span><span className="add-sub">Sleep, water, meditation…</span></span></button>
           </div>}
         </div>
@@ -154,6 +162,15 @@ function Dashboard({ user, dataVersion, onDataChanged, onNavigate }: DashboardPr
         <div className="card" data-topic="activity"><div className="card-header"><div className="card-title"><span className="topic-dot" />This week's activity</div><span className="badge badge-success">{thisWeek.length} · {totalMinutes} min</span></div>{activityRows.length ? activityRows.map(([type, stats]) => <div className="activity-type-row" key={type}><span className="activity-type-icon">{activityIcons[type] || '➕'}</span><span className="activity-type-label">{type[0].toUpperCase() + type.slice(1)}</span><div className="activity-type-stats"><span><span className="activity-type-count">{stats.count}</span> session{stats.count > 1 ? 's' : ''}</span><span><span className="activity-type-count">{stats.minutes}</span> min</span></div></div>) : <div className="empty" style={{ padding: 16 }}><div className="empty-icon">🏃</div>No activity this week</div>}</div>
         <div className="card" data-topic="lifestyle"><div className="card-header"><div className="card-title"><span className="topic-dot" />Health habits</div></div><div className="habits-grid">{habitSpecs.map(([key, icon, label, unitName, target, topic]) => { const habit = data.habit_averages?.[key]; const percent = habit == null || !target ? 0 : Math.min(100, habit / target * 100); return <div className="habit-stat" data-topic={topic} key={key}><div className="habit-stat-header"><span className="habit-stat-icon">{icon}</span><span className="habit-stat-label">{label}</span></div><div><span className="habit-stat-value">{habit == null ? '—' : habit.toFixed(1)}</span><span className="habit-stat-unit">{habit == null ? 'No logs yet' : `${unitName}/day`}</span></div><div className="habit-stat-target">Target: {target} {unitName}</div><div className="habit-progress-bar"><div className="habit-progress-fill" style={{ width: `${percent}%`, background: 'var(--t-lifestyle)' }} /></div></div> })}</div></div>
       </div>
+      <section className="card dashboard-nutrition-card mb-24" data-topic="nutrition">
+        <div className="card-header"><div className="card-title"><span className="topic-dot" />Today's nutrition</div><button className="btn btn-primary btn-sm" onClick={() => setModal('nutrition')}>+ Log a meal</button></div>
+        {nutrition.meals?.length ? <>
+          <div className="dashboard-nutrition-summary"><div className="dashboard-nutrition-calories"><strong>{Math.round(nutrition.totals?.calories || 0)}</strong><span>kcal consumed</span></div><div className="dashboard-nutrition-target">{nutrition.targets?.calories ? <>Target <strong>{Math.round(nutrition.targets.calories)} kcal</strong><span>{Math.round(nutrition.calorie_percent || 0)}% of daily target</span></> : <span>Complete your profile to see a calorie target</span>}</div></div>
+          <div className="nutrition-bars">{(nutrition.macros || []).map((item) => <div className="nutrition-progress-row" key={item.key}><div className="nutrition-progress-label"><span>{item.label}</span><strong>{Number(item.amount || 0).toFixed(1)} / {item.target == null ? '—' : Number(item.target).toFixed(0)} {item.unit}</strong></div><div className="nutrition-progress-track"><div className="nutrition-progress-fill" style={{ width: `${Math.min(100, Number(item.percent || 0))}%` }} /></div></div>)}</div>
+          <div className="dashboard-micronutrients">{(nutrition.micronutrients || []).map((item) => <div className="dashboard-micronutrient" key={item.key}><span>{item.label}</span><strong>{Number(item.amount || 0).toFixed(item.unit === 'µg' ? 1 : 0)} <small>{item.unit}</small></strong>{item.target == null ? <small>Reference unavailable</small> : <div className="nutrition-progress-track"><div className="nutrition-progress-fill micro" style={{ width: `${Math.min(100, Number(item.percent || 0))}%` }} /></div>}{item.estimated && <em>Estimate included</em>}</div>)}</div>
+          <div className="dashboard-meal-list">{nutrition.meals.map((meal) => <div className="dashboard-meal-row" key={meal.id}><div><strong>{meal.title}</strong><span>{meal.meal_type} · {timeValue(meal.logged_at, data.profile?.extra?.timezone)} · {Number(meal.servings).toFixed(1)} serving{Number(meal.servings) === 1 ? '' : 's'}</span><span>{Number(meal.nutrition?.protein || 0).toFixed(1)} g protein · {Number(meal.nutrition?.carbs || 0).toFixed(1)} g carbs · {Number(meal.nutrition?.fats || 0).toFixed(1)} g fat</span></div><strong>{Math.round(meal.nutrition?.calories || 0)} kcal</strong></div>)}</div>
+        </> : <div className="nutrition-empty"><span className="empty-icon">🍽️</span><strong>No meals logged today</strong><span>Log a catalog recipe to track its calories, macros, and micronutrients.</span><button className="btn btn-ghost btn-sm" onClick={() => setModal('nutrition')}>Choose a recipe</button></div>}
+      </section>
       <div className="card mb-24" data-topic="goals">
         <div className="card-header">
           <div className="card-title"><span className="topic-dot" />Goals progress</div>
@@ -224,6 +241,7 @@ function Dashboard({ user, dataVersion, onDataChanged, onNavigate }: DashboardPr
     <ActivityLogModal open={modal === 'activity'} onClose={() => setModal('')} onSave={(body) => saveEntry('/api/activity-logs', body)} />
     <WeightLogModal key={`weight-${modal === 'weight'}`} open={modal === 'weight'} unit={unit} onClose={() => setModal('')} onSave={(body) => saveEntry('/api/health-metrics', body)} />
     <LifestyleLogModal open={modal === 'lifestyle'} onClose={() => setModal('')} onSave={(body) => saveEntry('/api/habit-logs', body)} />
+    <NutritionLogModal open={modal === 'nutrition'} timezone={data.profile?.extra?.timezone} onClose={() => setModal('')} onSave={(body) => saveEntry('/api/nutrition-logs', body)} />
     {toast && <div className="toast">{toast}</div>}
     <span hidden>{user.display_name || user.email}</span>
   </>

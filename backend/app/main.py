@@ -404,6 +404,13 @@ class HabitLogInput(BaseModel):
     note: str | None = Field(default=None, max_length=1000)
 
 
+class NutritionLogInput(BaseModel):
+    recipe_id: str = Field(min_length=1, max_length=120)
+    meal_type: Literal["breakfast", "lunch", "dinner", "snack"]
+    servings: float = Field(default=1, gt=0, le=10)
+    logged_at: datetime | None = None
+
+
 # Hash one-time tokens before storing or looking them up
 def token_hash(value):
     return hashlib.sha256(value.encode()).hexdigest()
@@ -3742,6 +3749,236 @@ def recalculate_wellness_score(conn, user_id, persist=True, as_of=None):
     return {"weight_kg": weight, "height_cm": height_cm or None, "activity_sessions": activity_sessions, "session_minutes": session_minutes, "bmi": bmi, "bmi_class": bmi_class, "wellness_score": score, "score_components": score_components}
 
 
+# Use the saved timezone to group food logs by the user's calendar day
+def nutrition_timezone(profile):
+    extra = profile.get("extra") if isinstance(profile.get("extra"), dict) else {}
+    name = profile.get("timezone") or extra.get("timezone") or "UTC"
+    try:
+        return name, ZoneInfo(name)
+    except (ZoneInfoNotFoundError, TypeError):
+        return "UTC", ZoneInfo("UTC")
+
+
+# Build nutrition targets from the existing profile recommendation and age-based reference values
+def nutrition_targets(profile, goals, authorization):
+    profile_values = dict(profile)
+    if isinstance(profile_values.get("extra"), dict):
+        profile_values.update(profile_values["extra"])
+    calculated = meal_plan_targets(profile_values, goals, authorization)
+    saved_macros = profile_values.get("macronutrient_targets") if isinstance(profile_values.get("macronutrient_targets"), dict) else {}
+    calorie_target = calculated.get("calorie_target") if calculated else profile_values.get("calorie_target")
+    try:
+        calorie_target = float(calorie_target) if calorie_target is not None and float(calorie_target) > 0 else None
+    except (TypeError, ValueError):
+        calorie_target = None
+    macros = {}
+    for key in ("protein", "carbs", "fats"):
+        value = calculated.get("macronutrient_targets", {}).get(key) if calculated else saved_macros.get(key)
+        try:
+            macros[key] = float(value) if value is not None and float(value) > 0 else None
+        except (TypeError, ValueError):
+            macros[key] = None
+    try:
+        age = int(profile_values.get("age"))
+    except (TypeError, ValueError):
+        age = 0
+    gender = profile_values.get("gender")
+    male = gender == "male"
+    female = gender == "female"
+    iron = vitamin_d = vitamin_b12 = calcium = magnesium = potassium = vitamin_c = None
+    potassium_basis = "unavailable"
+    if 9 <= age <= 13:
+        iron, vitamin_d, vitamin_b12, calcium, magnesium, vitamin_c = 8, 15, 1.8, 1300, 240, 45
+        if male:
+            potassium, potassium_basis = 2500, "AI"
+        elif female:
+            potassium, potassium_basis = 2300, "AI"
+    elif 14 <= age <= 18:
+        vitamin_d, vitamin_b12, calcium = 15, 2.4, 1300
+        if male:
+            iron, magnesium, potassium, vitamin_c = 11, 410, 3000, 75
+            potassium_basis = "AI"
+        elif female:
+            iron, magnesium, potassium, vitamin_c = 15, 360, 2300, 65
+            potassium_basis = "AI"
+    elif age >= 19:
+        vitamin_d = 20 if age > 70 else 15
+        vitamin_b12 = 2.4
+        if age > 70:
+            calcium = 1200
+        elif age <= 50 or male:
+            calcium = 1000
+        elif female:
+            calcium = 1200
+        if male:
+            iron = 8
+            magnesium = 400 if age <= 30 else 420
+            potassium, potassium_basis, vitamin_c = 3400, "AI", 90
+        elif female:
+            iron = 18 if age <= 50 else 8
+            magnesium = 310 if age <= 30 else 320
+            potassium, potassium_basis, vitamin_c = 2600, "AI", 75
+        elif age >= 51:
+            iron, calcium = 8, 1200
+    micronutrients = [
+        {"key": "iron", "label": "Iron", "unit": "mg", "target": iron, "basis": "RDA" if iron is not None else "unavailable"},
+        {"key": "vitamin_d", "label": "Vitamin D", "unit": "µg", "target": vitamin_d, "basis": "RDA" if vitamin_d is not None else "unavailable"},
+        {"key": "vitamin_b12", "label": "Vitamin B12", "unit": "µg", "target": vitamin_b12, "basis": "RDA" if vitamin_b12 is not None else "unavailable"},
+        {"key": "calcium", "label": "Calcium", "unit": "mg", "target": calcium, "basis": "RDA" if calcium is not None else "unavailable"},
+        {"key": "magnesium", "label": "Magnesium", "unit": "mg", "target": magnesium, "basis": "RDA" if magnesium is not None else "unavailable"},
+        {"key": "potassium", "label": "Potassium", "unit": "mg", "target": potassium, "basis": potassium_basis},
+        {"key": "vitamin_c", "label": "Vitamin C", "unit": "mg", "target": vitamin_c, "basis": "RDA" if vitamin_c is not None else "unavailable"},
+        {"key": "omega_3", "label": "Omega-3", "unit": "g", "target": None, "basis": "unavailable"},
+    ]
+    return {"calories": calorie_target, "macros": macros, "micronutrients": micronutrients}
+
+
+# Add logged recipe snapshots into the user's local days and calculate period averages in Python
+def nutrition_tracking_data(log_rows, profile, goals, authorization):
+    from app.nutrition import NUTRIENTS
+
+    timezone_name, zone = nutrition_timezone(profile)
+    targets = nutrition_targets(profile, goals, authorization)
+    today = datetime.now(zone).date()
+    grouped = {}
+    meals_today = []
+    for row in log_rows:
+        item = dict(row)
+        logged_at = item["logged_at"]
+        if logged_at.tzinfo is None:
+            logged_at = logged_at.replace(tzinfo=timezone.utc)
+        if logged_at.astimezone(zone).date() > today:
+            continue
+        snapshot = item.get("nutrition_data") or {}
+        values = snapshot.get("totals") or {}
+        date_key = logged_at.astimezone(zone).date().isoformat()
+        day = grouped.setdefault(date_key, {"totals": {key: 0.0 for key in NUTRIENTS}, "estimated": set(), "meals": []})
+        for key in NUTRIENTS:
+            day["totals"][key] += float(values.get(key) or 0)
+        estimated_nutrients = {key for key, ids in (snapshot.get("estimated_ingredients") or {}).items() if ids}
+        if snapshot.get("assumed_quantity_lines"):
+            estimated_nutrients.update(NUTRIENTS)
+        day["estimated"].update(estimated_nutrients)
+        meal = {
+            "id": str(item["id"]), "recipe_id": item["recipe_id"], "title": item["title"],
+            "meal_type": item["meal_type"], "servings": float(item["servings"]),
+            "logged_at": logged_at.isoformat(), "nutrition": values,
+            "estimated_nutrients": sorted(estimated_nutrients),
+        }
+        day["meals"].append(meal)
+        if date_key == today.isoformat():
+            meals_today.append(meal)
+
+    daily = []
+    for date_key, day in sorted(grouped.items()):
+        calories = day["totals"]["calories"]
+        calorie_gap = calories - targets["calories"] if targets["calories"] is not None else None
+        micros = {item["key"]: {"amount": day["totals"][item["key"]], "estimated": item["key"] in day["estimated"]} for item in targets["micronutrients"]}
+        daily.append({"date": date_key, "calories": calories, "protein": day["totals"]["protein"], "carbs": day["totals"]["carbs"], "fats": day["totals"]["fats"], "micronutrients": micros, "calorie_target": targets["calories"], "calorie_gap": calorie_gap, "estimated_nutrients": sorted(day["estimated"])})
+
+    zero_totals = {key: 0.0 for key in NUTRIENTS}
+    today_totals = grouped.get(today.isoformat(), {}).get("totals", zero_totals)
+    macro_rows = [{"key": key, "label": label, "unit": "g", "amount": today_totals[key], "target": targets["macros"][key], "percent": today_totals[key] / targets["macros"][key] * 100 if targets["macros"][key] else None} for key, label in (("protein", "Protein"), ("carbs", "Carbohydrates"), ("fats", "Fat"))]
+    macro_energy = {"protein": today_totals["protein"] * 4, "carbs": today_totals["carbs"] * 4, "fats": today_totals["fats"] * 9}
+    macro_energy_total = sum(macro_energy.values())
+    macro_percentages = {key: value / macro_energy_total * 100 if macro_energy_total else 0 for key, value in macro_energy.items()}
+    micronutrient_rows = [{"key": item["key"], "label": item["label"], "unit": item["unit"], "amount": today_totals[item["key"]], "target": item["target"], "percent": today_totals[item["key"]] / item["target"] * 100 if item["target"] else None, "estimated": item["key"] in grouped.get(today.isoformat(), {}).get("estimated", set())} for item in targets["micronutrients"]]
+
+    def period_summary(days, end_date):
+        current_start = end_date - timedelta(days=days - 1)
+        previous_end = current_start - timedelta(days=1)
+        previous_start = previous_end - timedelta(days=days - 1)
+
+        def summarize(start, end):
+            rows = [item for item in daily if start.isoformat() <= item["date"] <= end.isoformat()]
+            if not rows:
+                return {"logged_days": 0, "averages": None, "calorie_gap": None}
+            averages = {key: sum(float(row.get(key) or 0) for row in rows) / len(rows) for key in ("calories", "protein", "carbs", "fats")}
+            averages["macro_percentages"] = {key: averages[key] / targets["macros"][key] * 100 if targets["macros"][key] else None for key in ("protein", "carbs", "fats")}
+            averages["micronutrients"] = {
+                item["key"]: {
+                    "amount": sum(float(row["micronutrients"][item["key"]]["amount"]) for row in rows) / len(rows),
+                    "estimated": any(row["micronutrients"][item["key"]]["estimated"] for row in rows),
+                    "percent": sum(float(row["micronutrients"][item["key"]]["amount"]) for row in rows) / len(rows) / item["target"] * 100 if item["target"] else None,
+                }
+                for item in targets["micronutrients"]
+            }
+            gaps = [row["calorie_gap"] for row in rows if row["calorie_gap"] is not None]
+            return {"logged_days": len(rows), "averages": averages, "calorie_gap": sum(gaps) / len(gaps) if gaps else None}
+
+        return {"current": summarize(current_start, end_date), "previous": summarize(previous_start, previous_end)}
+
+    periods = {"weekly": period_summary(7, today), "monthly": period_summary(30, today)}
+    calorie_percent = today_totals["calories"] / targets["calories"] * 100 if targets["calories"] else None
+    return {
+        "today": today.isoformat(), "timezone": timezone_name, "targets": targets,
+        "totals": today_totals, "calorie_percent": calorie_percent, "macro_percentages": macro_percentages,
+        "macros": macro_rows, "micronutrients": micronutrient_rows,
+        "meals": sorted(meals_today, key=lambda item: item["logged_at"]),
+        "daily": daily, "periods": periods,
+    }
+
+
+# Let users choose only recipes and ingredients saved in the catalog
+@app.get("/api/nutrition/recipe-options")
+def get_nutrition_recipe_options(q: str = "", authorization: str | None = Header(default=None)):
+    get_authenticated_user(authorization)
+    query = q.strip()
+    if len(query) < 2:
+        raise HTTPException(status_code=422, detail="Enter at least two letters to search the recipe catalog.")
+    pattern = f"%{query}%"
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT r.id, r.title, r.cuisine, r.meal_type FROM recipes r "
+            "WHERE r.title ILIKE %s OR COALESCE(r.cuisine, '') ILIKE %s OR EXISTS ("
+            "SELECT 1 FROM recipe_ingredients ri WHERE ri.recipe_id = r.id AND ri.name ILIKE %s) "
+            "ORDER BY CASE WHEN r.title ILIKE %s THEN 0 ELSE 1 END, lower(r.title) LIMIT 20",
+            (pattern, pattern, pattern, pattern),
+        ).fetchall()
+    return {"recipes": [dict(row) for row in rows]}
+
+
+# Calculate and save the selected recipe's actual nutrition at the requested servings
+@app.post("/api/nutrition-logs")
+def create_nutrition_log(data: NutritionLogInput, authorization: str | None = Header(default=None)):
+    from app.nutrition import NutritionDataIncomplete, calculate_ingredient_nutrition
+
+    user = get_authenticated_user(authorization)
+    with get_conn() as conn:
+        profile = decrypt_row(conn.execute("SELECT * FROM health_profiles WHERE user_id = %s", (user["id"],)).fetchone(), PROFILE_ENCRYPTED_FIELDS, PROFILE_NUMBER_FIELDS, PROFILE_JSON_FIELDS) or {}
+        _, zone = nutrition_timezone(profile)
+        event_time = data.logged_at or datetime.now(timezone.utc)
+        if event_time.tzinfo is None:
+            event_time = event_time.replace(tzinfo=zone)
+        event_time = event_time.astimezone(timezone.utc)
+        if event_time > datetime.now(timezone.utc):
+            raise HTTPException(status_code=422, detail="Choose a date and time that has already occurred.")
+        recipe = conn.execute("SELECT id, servings FROM recipes WHERE id = %s", (data.recipe_id,)).fetchone()
+        if recipe is None:
+            raise HTTPException(status_code=404, detail="The selected recipe is no longer in the catalog.")
+        ingredient_lines = conn.execute(
+            "SELECT line_number, ingredient_id, quantity_metric, unit_metric, quantity_status, note "
+            "FROM recipe_ingredients WHERE recipe_id = %s AND included_in_nutrition ORDER BY line_number",
+            (data.recipe_id,),
+        ).fetchall()
+        try:
+            calculated = calculate_ingredient_nutrition(conn, ingredient_lines, recipe["servings"], data.servings)
+        except NutritionDataIncomplete:
+            raise HTTPException(status_code=422, detail="This recipe is missing complete catalog nutrition. Choose another recipe.") from None
+        nutrition_data = {
+            "totals": calculated["totals"], "nutrient_units": calculated["nutrient_units"],
+            "estimated_ingredients": calculated["estimated_ingredients"],
+            "assumed_quantity_lines": calculated["assumed_quantity_lines"],
+            "nutrition_method": calculated["nutrition_method"],
+        }
+        row = conn.execute(
+            "INSERT INTO nutrition_logs (user_id, recipe_id, meal_type, servings, logged_at, nutrition_data) "
+            "VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
+            (user["id"], data.recipe_id, data.meal_type, data.servings, event_time, Jsonb(nutrition_data)),
+        ).fetchone()
+    return {"saved": True, "id": str(row["id"]), "logged_at": event_time.isoformat()}
+
+
 # Return only dashboard data belonging to the authenticated user
 @app.get("/api/dashboard")
 def dashboard(authorization: str | None = Header(default=None), as_of: datetime | None = None):
@@ -3764,6 +4001,11 @@ def dashboard(authorization: str | None = Header(default=None), as_of: datetime 
             habit_groups.setdefault(row["habit_type"], []).append(row)
         habits = [{"habit_type": key, "average": sum(float(row["value"]) for row in rows) / len(rows), "entries": len(rows), "last_logged_at": max(row["logged_at"] for row in rows)} for key, rows in habit_groups.items()]
         goals = [decrypt_row(row, GOAL_ENCRYPTED_FIELDS, ("start_value", "target_value")) for row in conn.execute("SELECT * FROM goals WHERE user_id = %s ORDER BY created_at", (user_id,)).fetchall()]
+        _, nutrition_zone = nutrition_timezone(profile)
+        local_today = datetime.now(nutrition_zone).date()
+        local_day_start = datetime.combine(local_today, datetime.min.time(), tzinfo=nutrition_zone).astimezone(timezone.utc)
+        local_next_day = datetime.combine(local_today + timedelta(days=1), datetime.min.time(), tzinfo=nutrition_zone).astimezone(timezone.utc)
+        nutrition_rows = conn.execute("SELECT nl.id, nl.recipe_id, nl.meal_type, nl.servings, nl.logged_at, nl.nutrition_data, r.title FROM nutrition_logs nl JOIN recipes r ON r.id = nl.recipe_id WHERE nl.user_id = %s AND nl.logged_at >= %s AND nl.logged_at < %s ORDER BY nl.logged_at", (user_id, local_day_start, local_next_day)).fetchall()
         recent_metrics = metrics[:8]
         hydration_days = len({row["logged_at"].date() for row in all_habits if row["habit_type"] == "water_glasses" and float(row["value"]) >= 8})
         sleep_days = len({row["logged_at"].date() for row in all_habits if row["habit_type"] == "sleep_hours" and float(row["value"]) >= 8})
@@ -3801,6 +4043,7 @@ def dashboard(authorization: str | None = Header(default=None), as_of: datetime 
             ai_metadata = None
         weekly_totals = {"sessions": len(activities), "minutes": sum(float(row["duration_minutes"]) for row in activities)}
         account = decrypt_user(conn.execute("SELECT unit_preference, display_name, email FROM users WHERE id = %s", (user_id,)).fetchone())
+    nutrition_data = nutrition_tracking_data(nutrition_rows, profile, goals, authorization)
     latest = dict(metrics[0]) if metrics else calculated_metric
     if latest and calculated_metric:
         latest.update(calculated_metric)
@@ -3891,7 +4134,7 @@ def dashboard(authorization: str | None = Header(default=None), as_of: datetime 
                 conn.execute("INSERT INTO user_achievements (user_id, achievement_id) VALUES (%s, %s) ON CONFLICT (user_id, achievement_id) DO NOTHING", (user_id, achievement["id"]))
         achievements = conn.execute("SELECT a.id, a.code, a.title, a.description, a.icon, a.topic, ua.achieved_at, (ua.id IS NOT NULL) AS reached FROM achievements a LEFT JOIN user_achievements ua ON ua.achievement_id = a.id AND ua.user_id = %s ORDER BY a.created_at", (user_id,)).fetchall()
     habit_targets = {name: float(next((goal["target_value"] for goal in goals_by_metric.get(name, []) if goal["topic"] == "habits"), target)) for name, target in habit_target_map.items()}
-    return {"user": account, "profile": profile, "unit_preference": account["unit_preference"] if account else "metric", "latest_metric": latest, "previous_metric": previous, "recent_metrics": [dict(row) for row in reversed(recent_metrics)], "activity_logs": [dict(row) for row in activities], "habit_averages": {row["habit_type"]: float(row["average"]) for row in habits}, "habit_targets": habit_targets, "goals": [dict(row) for row in goals], "goal_progress": goal_progress, "goal_milestone_statuses": goal_milestone_statuses, "achievements": [dict(row) for row in achievements], "insights": [dict(row) for row in insights], "recommendations": [dict(row) for row in recommendations], "ai_metadata": ai_metadata}
+    return {"user": account, "profile": profile, "unit_preference": account["unit_preference"] if account else "metric", "latest_metric": latest, "previous_metric": previous, "recent_metrics": [dict(row) for row in reversed(recent_metrics)], "activity_logs": [dict(row) for row in activities], "habit_averages": {row["habit_type"]: float(row["average"]) for row in habits}, "habit_targets": habit_targets, "goals": [dict(row) for row in goals], "goal_progress": goal_progress, "goal_milestone_statuses": goal_milestone_statuses, "achievements": [dict(row) for row in achievements], "insights": [dict(row) for row in insights], "recommendations": [dict(row) for row in recommendations], "ai_metadata": ai_metadata, "nutrition": nutrition_data}
 
 
 # Return the authenticated user's real progress history and current targets
@@ -3905,6 +4148,7 @@ def progress(authorization: str | None = Header(default=None)):
         activities = conn.execute("SELECT * FROM activity_logs WHERE user_id = %s ORDER BY performed_at", (user["id"],)).fetchall()
         habits = conn.execute("SELECT * FROM habit_logs WHERE user_id = %s ORDER BY logged_at", (user["id"],)).fetchall()
         goals = conn.execute("SELECT * FROM goals WHERE user_id = %s ORDER BY created_at", (user["id"],)).fetchall()
+        nutrition_rows = conn.execute("SELECT nl.id, nl.recipe_id, nl.meal_type, nl.servings, nl.logged_at, nl.nutrition_data, r.title FROM nutrition_logs nl JOIN recipes r ON r.id = nl.recipe_id WHERE nl.user_id = %s ORDER BY nl.logged_at", (user["id"],)).fetchall()
         privacy = conn.execute("SELECT allow_ai_processing FROM privacy_settings WHERE user_id = %s", (user["id"],)).fetchone()
         if privacy and privacy["allow_ai_processing"]:
             from app.ai import load_latest_ai_results
@@ -3920,7 +4164,8 @@ def progress(authorization: str | None = Header(default=None)):
     activities = [decrypt_row(row, ("activity_type", "intensity", "duration_minutes", "note", "metric_snapshot"), ("duration_minutes",), ("metric_snapshot",)) for row in activities]
     habits = [decrypt_row(row, ("habit_type", "value", "unit", "note", "metric_snapshot"), ("value",), ("metric_snapshot",)) for row in habits]
     goals = [decrypt_row(row, GOAL_ENCRYPTED_FIELDS, ("start_value", "target_value")) for row in goals]
-    return {"unit_preference": account["unit_preference"] if account else "metric", "profile": profile, "profile_history": [dict(row) for row in profile_history], "metrics": [dict(row) for row in metrics], "activities": [dict(row) for row in activities], "habits": [dict(row) for row in habits], "goals": [dict(row) for row in goals], "insights": [dict(row) for row in insights], "recommendations": [dict(row) for row in recommendations]}
+    nutrition_data = nutrition_tracking_data(nutrition_rows, profile, goals, authorization)
+    return {"unit_preference": account["unit_preference"] if account else "metric", "profile": profile, "profile_history": [dict(row) for row in profile_history], "metrics": [dict(row) for row in metrics], "activities": [dict(row) for row in activities], "habits": [dict(row) for row in habits], "goals": [dict(row) for row in goals], "insights": [dict(row) for row in insights], "recommendations": [dict(row) for row in recommendations], "nutrition": nutrition_data}
 
 
 # Store a normalized weight and write the recalculated wellness score

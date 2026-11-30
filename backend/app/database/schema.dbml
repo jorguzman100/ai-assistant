@@ -528,6 +528,20 @@ Table recipe_ingredients {
   }
 }
 
+Table nutrition_logs {
+  id uuid [pk, default: `gen_random_uuid()`]
+  user_id uuid [not null, ref: > users.id]
+  recipe_id text [not null, ref: > recipes.id]
+  meal_type text [not null, note: 'breakfast | lunch | dinner | snack']
+  servings numeric(6,2) [not null]
+  logged_at timestamptz [not null]
+  nutrition_data jsonb [not null, note: 'Python-calculated nutrient snapshot for the selected servings']
+  created_at timestamptz [not null, default: `now()`]
+  indexes {
+    (user_id, logged_at)
+  }
+}
+
 Table recipe_steps {
   recipe_id text [not null, ref: > recipes.id]
   step_number smallint [not null]

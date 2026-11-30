@@ -533,6 +533,19 @@ CREATE TABLE IF NOT EXISTS recipe_ingredients (
 
 CREATE INDEX IF NOT EXISTS recipe_ingredients_ingredient_idx ON recipe_ingredients (ingredient_id);
 
+CREATE TABLE IF NOT EXISTS nutrition_logs (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    recipe_id text NOT NULL REFERENCES recipes(id),
+    meal_type text NOT NULL CHECK (meal_type IN ('breakfast', 'lunch', 'dinner', 'snack')),
+    servings numeric(6,2) NOT NULL CHECK (servings > 0),
+    logged_at timestamptz NOT NULL,
+    nutrition_data jsonb NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS nutrition_logs_user_logged_at_idx ON nutrition_logs (user_id, logged_at);
+
 ALTER TABLE ingredients ADD COLUMN IF NOT EXISTS nutrition_profile jsonb NOT NULL DEFAULT '{}'::jsonb;
 ALTER TABLE ingredients ADD COLUMN IF NOT EXISTS embedding vector(1536);
 ALTER TABLE ingredients ADD COLUMN IF NOT EXISTS embedding_model text;
