@@ -566,6 +566,17 @@ CREATE TABLE IF NOT EXISTS user_generated_recipes (
 );
 
 CREATE INDEX IF NOT EXISTS user_generated_recipes_user_created_idx ON user_generated_recipes (user_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS meal_plans (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    duration text NOT NULL CHECK (duration IN ('daily', 'weekly')),
+    start_date date NOT NULL,
+    plan_data jsonb NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS meal_plans_user_created_idx ON meal_plans (user_id, created_at DESC);
     """
 
 

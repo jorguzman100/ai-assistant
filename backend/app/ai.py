@@ -176,6 +176,36 @@ RECIPE_NUTRITION_TOOL = {
         },
     },
 }
+MEAL_PLAN_NUTRITION_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "calculate_meal_plan_nutrition",
+        "description": "Calculate the nutrition of selected catalog meals using stored ingredient profiles",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "slots": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 56,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "slot_key": {"type": "string"},
+                            "recipe_id": {"type": "string"},
+                            "alternative_recipe_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 2},
+                            "reason": {"type": "string", "minLength": 1, "maxLength": 300},
+                        },
+                        "required": ["slot_key", "recipe_id", "alternative_recipe_ids", "reason"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            "required": ["slots"],
+            "additionalProperties": False,
+        },
+    },
+}
 
 
 class InvalidAIJSONError(ValueError):
@@ -813,7 +843,7 @@ def get_ai_restrictions(user_id):
 
 
 # Send provider-specific JSON requests and return a shared result shape
-def request_provider(name, api_key, url, model, payload, restrictions, system_prompt=SYSTEM_PROMPT, response_schema=AI_RESPONSE_SCHEMA, response_name="wellnessai_insights", response_validator=None):
+def request_provider(name, api_key, url, model, payload, restrictions, system_prompt=SYSTEM_PROMPT, response_schema=AI_RESPONSE_SCHEMA, response_name="wellnessai_insights", response_validator=None, generation_settings=None):
     if name == "Gemini":
         request_body = {
             "model": model,
@@ -825,6 +855,12 @@ def request_provider(name, api_key, url, model, payload, restrictions, system_pr
                 "schema": response_schema,
             },
         }
+        if generation_settings:
+            request_body["generation_config"] = {
+                "temperature": generation_settings.get("temperature", 0.2),
+                "top_p": generation_settings.get("top_p", 0.9),
+                "max_output_tokens": generation_settings.get("max_tokens", 1200),
+            }
         response = httpx.post(
             url,
             headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
@@ -848,6 +884,12 @@ def request_provider(name, api_key, url, model, payload, restrictions, system_pr
             },
             "temperature": 0.2,
         }
+        if generation_settings:
+            request_body.update({
+                "temperature": generation_settings.get("temperature", 0.2),
+                "top_p": generation_settings.get("top_p", 0.9),
+                "max_tokens": generation_settings.get("max_tokens", 1200),
+            })
         if name == "OpenRouter":
             request_body["provider"] = {"require_parameters": True}
         response = httpx.post(
@@ -971,6 +1013,13 @@ def safe_provider_failure(error):
         "The nutrition function could not validate the generated ingredients.",
         "The provider returned no recipe JSON text.",
         "The provider returned an invalid recipe object.",
+        "The provider did not return one valid meal plan nutrition function call.",
+        "The provider requested an unsupported meal plan function.",
+        "The provider returned invalid meal plan function arguments.",
+        "Meal plan function arguments did not match the request.",
+        "The meal plan nutrition function could not validate selected recipes.",
+        "The provider returned an invalid meal plan function result ID.",
+        "The provider returned no meal plan JSON text.",
     }
     message = str(error)
     if message in safe_messages:
@@ -981,7 +1030,7 @@ def safe_provider_failure(error):
 
 
 # Continue to the next provider when a request or its response fails
-def generate_ai_response(payload, restrictions=None, system_prompt=SYSTEM_PROMPT, response_schema=AI_RESPONSE_SCHEMA, response_name="wellnessai_insights", response_validator=None):
+def generate_ai_response(payload, restrictions=None, system_prompt=SYSTEM_PROMPT, response_schema=AI_RESPONSE_SCHEMA, response_name="wellnessai_insights", response_validator=None, generation_settings=None):
     providers = [
         ("Groq", GROQ_API_KEY, "https://api.groq.com/openai/v1/chat/completions", GROQ_MODEL),
         ("OpenRouter", OPENROUTER_API_KEY, "https://openrouter.ai/api/v1/chat/completions", OPENROUTER_MODEL),
@@ -1001,7 +1050,7 @@ def generate_ai_response(payload, restrictions=None, system_prompt=SYSTEM_PROMPT
         if not api_key:
             continue
         try:
-            result, actual_model, tokens_used = request_provider(name, api_key, url, model, payload, restrictions or [], system_prompt, response_schema, response_name, response_validator)
+            result, actual_model, tokens_used = request_provider(name, api_key, url, model, payload, restrictions or [], system_prompt, response_schema, response_name, response_validator, generation_settings)
             metadata = {
                 "provider": name,
                 "model": actual_model,
@@ -1011,27 +1060,27 @@ def generate_ai_response(payload, restrictions=None, system_prompt=SYSTEM_PROMPT
             return result, metadata, None
         except InvalidAIJSONError:
             errors.append(f"{name}: invalid JSON")
-            print(f"\033[1;33m[WellnessAI][AI][WARN]\033[0m {name} returned invalid JSON.", flush=True)
+            print(f"\033[1;33m[AI][WARN] {name} returned invalid JSON\033[0m", flush=True)
         except AIRestrictionConflictError as error:
             errors.append(f"{name}: restriction conflict")
-            print(f"\033[1;33m[WellnessAI][AI][WARN]\033[0m {name} returned a recommendation that conflicted with a saved restriction.", flush=True)
+            print(f"\033[1;33m[AI][WARN] {name} recommendation conflicted with a saved restriction\033[0m", flush=True)
         except Exception as error:
             if isinstance(error, httpx.HTTPStatusError):
                 provider_message = safe_provider_error(error)
                 errors.append(f"{name}: HTTP {error.response.status_code} ({provider_message})")
-                print(f"\033[1;31m[WellnessAI][AI][ERROR]\033[0m {name} failed: HTTP {error.response.status_code} ({provider_message})", flush=True)
+                print(f"\033[1;31m[AI][ERROR] {name} request failed: HTTP {error.response.status_code} ({provider_message})\033[0m", flush=True)
             elif isinstance(error, httpx.TimeoutException):
                 provider_message = "Provider request timed out."
                 errors.append(f"{name}: {provider_message}")
-                print(f"\033[1;31m[WellnessAI][AI][ERROR]\033[0m {name} failed: {provider_message}", flush=True)
+                print(f"\033[1;31m[AI][ERROR] {name} request failed: {provider_message}\033[0m", flush=True)
             elif isinstance(error, httpx.TransportError):
                 provider_message = "Provider connection failed."
                 errors.append(f"{name}: {provider_message}")
-                print(f"\033[1;31m[WellnessAI][AI][ERROR]\033[0m {name} failed: {provider_message}", flush=True)
+                print(f"\033[1;31m[AI][ERROR] {name} request failed: {provider_message}\033[0m", flush=True)
             else:
                 provider_message = safe_provider_failure(error)
                 errors.append(f"{name}: {provider_message}")
-                print(f"\033[1;31m[WellnessAI][AI][ERROR]\033[0m {name} failed: {provider_message}", flush=True)
+                print(f"\033[1;31m[AI][ERROR] {name} request failed: {provider_message}\033[0m", flush=True)
 
     message = "AI providers are temporarily unavailable."
     if not any(provider[1] for provider in providers):
@@ -1043,6 +1092,10 @@ def generate_ai_response(payload, restrictions=None, system_prompt=SYSTEM_PROMPT
 
 # Stop this provider attempt when its nutrition tool call cannot be trusted
 class RecipeToolCallError(ValueError):
+    pass
+
+
+class MealPlanToolCallError(ValueError):
     pass
 
 
@@ -1234,21 +1287,201 @@ def generate_recipe_with_nutrition_tool(payload, calculate_nutrition):
             if isinstance(error, httpx.HTTPStatusError):
                 provider_message = safe_provider_error(error)
                 errors.append(f"{name}: HTTP {error.response.status_code} ({provider_message})")
-                print(f"\033[1;31m[WellnessAI][AI][ERROR]\033[0m {name} recipe request failed: HTTP {error.response.status_code} ({provider_message})", flush=True)
+                print(f"\033[1;31m[AI][ERROR] {name} recipe request failed: HTTP {error.response.status_code} ({provider_message})\033[0m", flush=True)
             elif isinstance(error, httpx.TimeoutException):
                 provider_message = "Provider request timed out."
                 errors.append(f"{name}: {provider_message}")
-                print(f"\033[1;31m[WellnessAI][AI][ERROR]\033[0m {name} recipe request failed: {provider_message}", flush=True)
+                print(f"\033[1;31m[AI][ERROR] {name} recipe request failed: {provider_message}\033[0m", flush=True)
             elif isinstance(error, httpx.TransportError):
                 provider_message = "Provider connection failed."
                 errors.append(f"{name}: {provider_message}")
-                print(f"\033[1;31m[WellnessAI][AI][ERROR]\033[0m {name} recipe request failed: {provider_message}", flush=True)
+                print(f"\033[1;31m[AI][ERROR] {name} recipe request failed: {provider_message}\033[0m", flush=True)
             else:
                 provider_message = safe_provider_failure(error)
                 errors.append(f"{name}: {provider_message}")
-                print(f"\033[1;31m[WellnessAI][AI][ERROR]\033[0m {name} recipe request failed: {provider_message}", flush=True)
+                print(f"\033[1;31m[AI][ERROR] {name} recipe request failed: {provider_message}\033[0m", flush=True)
 
     message = "No AI provider with recipe function calling is configured."
+    if any(provider[1] for provider in providers):
+        message = f"AI providers are temporarily unavailable ({', '.join(errors)})."
+    return None, None, message
+
+
+# Request a Python nutrition calculation before returning the refined meal plan
+def request_meal_plan_provider(name, api_key, url, model, payload, calculate_nutrition, system_prompt, response_schema, response_name, response_validator, generation_settings):
+    if name == "Gemini":
+        function_tool = {"type": "function", **MEAL_PLAN_NUTRITION_TOOL["function"]}
+        user_input = {"type": "user_input", "content": [{"type": "text", "text": f"{system_prompt}\n\nMeal plan request and retrieved catalog records (JSON):\n{json.dumps(payload, ensure_ascii=False)}"}]}
+        request_body = {
+            "model": model,
+            "store": False,
+            "input": [user_input],
+            "tools": [function_tool],
+            "generation_config": {
+                "tool_choice": {"allowed_tools": {"mode": "any", "tools": ["calculate_meal_plan_nutrition"]}},
+                "temperature": generation_settings.get("temperature", 0.2),
+                "top_p": generation_settings.get("top_p", 0.9),
+                "max_output_tokens": generation_settings.get("max_tokens", 1200),
+            },
+        }
+        tool_response = httpx.post(url, headers={"Content-Type": "application/json", "x-goog-api-key": api_key}, json=request_body, timeout=15)
+        tool_response.raise_for_status()
+        tool_data = tool_response.json()
+        tool_interaction = tool_data.get("interaction") or tool_data
+        tool_steps = tool_interaction.get("steps") or []
+        tool_calls = [step for step in tool_steps if isinstance(step, dict) and step.get("type") == "function_call"]
+        if len(tool_calls) != 1:
+            raise MealPlanToolCallError("The provider did not return one valid meal plan nutrition function call.")
+        tool_call = tool_calls[0]
+        if tool_call.get("name") != "calculate_meal_plan_nutrition":
+            raise MealPlanToolCallError("The provider requested an unsupported meal plan function.")
+        raw_arguments = tool_call.get("arguments")
+        try:
+            arguments = json.loads(raw_arguments) if isinstance(raw_arguments, str) else raw_arguments
+        except (TypeError, json.JSONDecodeError) as error:
+            raise MealPlanToolCallError("The provider returned invalid meal plan function arguments.") from error
+        if not isinstance(arguments, dict) or set(arguments) != {"slots"}:
+            raise MealPlanToolCallError("Meal plan function arguments did not match the request.")
+        try:
+            nutrition = calculate_nutrition(arguments)
+        except (KeyError, TypeError, ValueError) as error:
+            raise MealPlanToolCallError("The meal plan nutrition function could not validate selected recipes.") from error
+        if not isinstance(tool_call.get("id"), str) or not tool_interaction.get("id"):
+            raise MealPlanToolCallError("The provider returned an invalid meal plan function result ID.")
+        function_result = {
+            "type": "function_result",
+            "name": "calculate_meal_plan_nutrition",
+            "call_id": tool_call["id"],
+            "result": [{"type": "text", "text": json.dumps(nutrition, ensure_ascii=False)}],
+        }
+        final_body = {
+            "model": model,
+            "store": False,
+            "input": [user_input, *tool_steps, function_result],
+            "tools": [function_tool],
+            "response_format": {"type": "text", "mime_type": "application/json", "schema": response_schema},
+            "generation_config": {
+                "temperature": generation_settings.get("temperature", 0.2),
+                "top_p": generation_settings.get("top_p", 0.9),
+                "max_output_tokens": generation_settings.get("max_tokens", 1200),
+            },
+        }
+        final_response = httpx.post(url, headers={"Content-Type": "application/json", "x-goog-api-key": api_key}, json=final_body, timeout=15)
+        final_response.raise_for_status()
+        final_data = final_response.json()
+        final_interaction = final_data.get("interaction") or final_data
+        content = final_interaction.get("output_text")
+        if not isinstance(content, str):
+            for step in reversed(final_interaction.get("steps") or []):
+                if isinstance(step, dict) and step.get("type") == "model_output":
+                    content = "".join(part.get("text", "") for part in step.get("content", []) if isinstance(part, dict) and isinstance(part.get("text"), str))
+                    break
+        if not isinstance(content, str):
+            raise MealPlanToolCallError("The provider returned no meal plan JSON text.")
+        result = parse_ai_response(content)
+        if response_validator:
+            result = response_validator(result)
+        usage = ((tool_interaction.get("usage") or {}).get("total_tokens") or 0) + ((final_interaction.get("usage") or {}).get("total_tokens") or 0)
+        return result, final_interaction.get("model") or model, usage
+
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+    ]
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    tool_body = {
+        "model": model,
+        "messages": messages,
+        "tools": [MEAL_PLAN_NUTRITION_TOOL],
+        "tool_choice": {"type": "function", "function": {"name": "calculate_meal_plan_nutrition"}},
+        "temperature": generation_settings.get("temperature", 0.2),
+        "top_p": generation_settings.get("top_p", 0.9),
+        "max_tokens": generation_settings.get("max_tokens", 1200),
+    }
+    if name == "OpenRouter":
+        tool_body["provider"] = {"require_parameters": True}
+    tool_response = httpx.post(url, headers=headers, json=tool_body, timeout=15)
+    tool_response.raise_for_status()
+    tool_data = tool_response.json()
+    tool_message = tool_data["choices"][0]["message"]
+    tool_calls = tool_message.get("tool_calls") or []
+    if len(tool_calls) != 1:
+        raise MealPlanToolCallError("The provider did not return one valid meal plan nutrition function call.")
+    tool_call = tool_calls[0]
+    function = tool_call.get("function") or {}
+    if function.get("name") != "calculate_meal_plan_nutrition":
+        raise MealPlanToolCallError("The provider requested an unsupported meal plan function.")
+    try:
+        arguments = json.loads(function.get("arguments", ""))
+    except (TypeError, json.JSONDecodeError) as error:
+        raise MealPlanToolCallError("The provider returned invalid meal plan function arguments.") from error
+    if not isinstance(arguments, dict) or set(arguments) != {"slots"}:
+        raise MealPlanToolCallError("Meal plan function arguments did not match the request.")
+    try:
+        nutrition = calculate_nutrition(arguments)
+    except (KeyError, TypeError, ValueError) as error:
+        raise MealPlanToolCallError("The meal plan nutrition function could not validate selected recipes.") from error
+    messages.extend([
+        tool_message,
+        {"role": "tool", "tool_call_id": tool_call["id"], "content": json.dumps(nutrition, ensure_ascii=False)},
+    ])
+    final_body = {
+        "model": model,
+        "messages": messages,
+        "response_format": {"type": "json_schema", "json_schema": {"name": response_name, "strict": True, "schema": response_schema}},
+        "temperature": generation_settings.get("temperature", 0.2),
+        "top_p": generation_settings.get("top_p", 0.9),
+        "max_tokens": generation_settings.get("max_tokens", 1200),
+    }
+    if name == "OpenRouter":
+        final_body["provider"] = {"require_parameters": True}
+    final_response = httpx.post(url, headers=headers, json=final_body, timeout=15)
+    final_response.raise_for_status()
+    final_data = final_response.json()
+    content = final_data["choices"][0]["message"].get("content")
+    if not isinstance(content, str):
+        raise MealPlanToolCallError("The provider returned no meal plan JSON text.")
+    result = parse_ai_response(content)
+    if response_validator:
+        result = response_validator(result)
+    usage = ((tool_data.get("usage") or {}).get("total_tokens") or 0) + ((final_data.get("usage") or {}).get("total_tokens") or 0)
+    return result, final_data.get("model") or model, usage
+
+
+# Keep meal plan function calls on the existing provider chain
+def generate_meal_plan_response(payload, calculate_nutrition, system_prompt, response_schema, response_name, response_validator, generation_settings):
+    providers = [
+        ("Groq", GROQ_API_KEY, "https://api.groq.com/openai/v1/chat/completions", GROQ_MODEL),
+        ("OpenRouter", OPENROUTER_API_KEY, "https://openrouter.ai/api/v1/chat/completions", OPENROUTER_MODEL),
+        ("Gemini", GEMINI_API_KEY, "https://generativelanguage.googleapis.com/v1beta/interactions", GEMINI_MODEL),
+    ]
+    if PAID_AI_FALLBACK_ENABLED.strip().lower() == "true":
+        providers.append(("OpenAI", OPENAI_API_KEY, "https://api.openai.com/v1/chat/completions", OPENAI_MODEL))
+    errors = []
+    started_at = time.perf_counter()
+    for name, api_key, url, model in providers:
+        if not api_key:
+            continue
+        try:
+            result, actual_model, tokens_used = request_meal_plan_provider(name, api_key, url, model, payload, calculate_nutrition, system_prompt, response_schema, response_name, response_validator, generation_settings)
+            metadata = {"provider": name, "model": actual_model, "tokens_used": tokens_used or None, "latency_ms": round((time.perf_counter() - started_at) * 1000)}
+            return result, metadata, None
+        except Exception as error:
+            if isinstance(error, httpx.HTTPStatusError):
+                provider_message = safe_provider_error(error)
+                errors.append(f"{name}: HTTP {error.response.status_code} ({provider_message})")
+                print(f"\033[1;31m[AI][ERROR] {name} meal plan request failed: HTTP {error.response.status_code} ({provider_message})\033[0m", flush=True)
+            elif isinstance(error, httpx.TimeoutException):
+                errors.append(f"{name}: Provider request timed out.")
+                print(f"\033[1;31m[AI][ERROR] {name} meal plan request failed: Provider request timed out.\033[0m", flush=True)
+            elif isinstance(error, httpx.TransportError):
+                errors.append(f"{name}: Provider connection failed.")
+                print(f"\033[1;31m[AI][ERROR] {name} meal plan request failed: Provider connection failed.\033[0m", flush=True)
+            else:
+                provider_message = safe_provider_failure(error)
+                errors.append(f"{name}: {provider_message}")
+                print(f"\033[1;31m[AI][ERROR] {name} meal plan request failed: {provider_message}\033[0m", flush=True)
+    message = "No AI provider with meal plan function calling is configured."
     if any(provider[1] for provider in providers):
         message = f"AI providers are temporarily unavailable ({', '.join(errors)})."
     return None, None, message

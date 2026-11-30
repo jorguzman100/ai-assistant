@@ -5,7 +5,7 @@ import type { Dispatch, SetStateAction } from 'react'
 export type ApiObject = Record<string, any>
 
 export type UnitPreference = 'metric' | 'imperial'
-export type PageName = 'onboarding' | 'dashboard' | 'progress' | 'recipes' | 'health_profile' | 'history' | 'settings' | 'export'
+export type PageName = 'onboarding' | 'dashboard' | 'progress' | 'recipes' | 'meal_planner' | 'health_profile' | 'history' | 'settings' | 'export'
 
 export interface AppUser {
   id: string

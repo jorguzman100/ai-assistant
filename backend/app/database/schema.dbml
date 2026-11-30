@@ -538,3 +538,15 @@ Table recipe_steps {
     (recipe_id, step_number) [pk]
   }
 }
+
+Table meal_plans {
+  id uuid [pk, default: `gen_random_uuid()`]
+  user_id uuid [not null, ref: > users.id]
+  duration text [not null, note: 'daily | weekly']
+  start_date date [not null]
+  plan_data jsonb [not null, note: 'Meal slots, selected catalog recipe IDs, alternatives, ISO 8601 times, and Python-calculated nutrition']
+  created_at timestamptz [not null, default: `now()`]
+  indexes {
+    (user_id, created_at)
+  }
+}

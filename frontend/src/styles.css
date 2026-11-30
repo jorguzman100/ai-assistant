@@ -792,8 +792,19 @@ input:hover:not(:disabled), select:hover:not(:disabled), textarea:hover:not(:dis
 input:focus, select:focus, textarea:focus {
   outline: none;
   border-color: var(--primary);
+  background-color: var(--bg-input) !important;
   box-shadow: 0 0 0 3px var(--primary-soft);
 }
+input:active, select:active, textarea:active { background-color: var(--bg-input) !important; }
+input:autofill, textarea:autofill, select:autofill { background-color: var(--bg-input) !important; color: var(--text); }
+input:-webkit-autofill, input:-webkit-autofill:hover, input:-webkit-autofill:focus,
+textarea:-webkit-autofill, select:-webkit-autofill {
+  -webkit-text-fill-color: var(--text);
+  -webkit-box-shadow: 0 0 0 1000px var(--bg-input) inset;
+  box-shadow: 0 0 0 1000px var(--bg-input) inset;
+  background-color: var(--bg-input) !important;
+}
+select option { background: var(--bg-input); color: var(--text); }
 select {
   cursor: pointer;
   appearance: none;
@@ -2258,3 +2269,57 @@ label { display: block; font-size: 13px; font-weight: 600; color: var(--text-mut
 .progress-ai-stack .ai-rec { padding: 12px 14px; border-left-width: 3px; }
 .progress-ai-stack .ai-rec-title { font-size: 13px; }
 .progress-ai-stack .ai-rec-text { font-size: 12px; }
+
+.meal-planner-page { width: 100%; max-width: 1240px; margin: 0 auto; padding: 28px 32px 40px; }
+.meal-planner-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 20px; }
+.meal-planner-heading h1 { margin: 0 0 4px; font-size: 22px; }
+.meal-plan-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 18px; }
+.meal-plan-profile-summary { display: grid; grid-template-columns: minmax(150px, 1fr) minmax(0, 2fr); gap: 8px 18px; padding: 14px; background: var(--surface-2); border-radius: var(--radius-sm); }
+.meal-plan-profile-summary span { color: var(--text-muted); font-size: 12px; }
+.meal-plan-profile-summary strong { color: var(--text); font-size: 12px; font-weight: 600; }
+.meal-plan-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+.meal-plan-empty { display: flex; flex-direction: column; gap: 6px; align-items: center; padding: 36px 16px; text-align: center; }
+.meal-plan-empty strong { font-size: 14px; }
+.meal-plan-empty span { color: var(--text-muted); font-size: 12px; }
+.meal-plan-message { margin-top: 14px; padding: 12px 14px; background: var(--warning-soft); border-radius: var(--radius-sm); color: var(--text); font-size: 12px; }
+.meal-plan-error { background: var(--danger-soft); color: var(--danger); }
+.meal-plan-result { margin-bottom: 28px; }
+.meal-plan-days { display: grid; gap: 8px; }
+.meal-plan-strategy { margin: 0 0 10px; color: var(--text-muted); font-size: 12px; line-height: 1.6; }
+.meal-plan-day { overflow: hidden; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.meal-plan-day[open] { border-color: var(--border-strong); box-shadow: var(--shadow-sm); }
+.meal-plan-day-summary { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 13px 16px; cursor: pointer; list-style: none; }
+.meal-plan-day-summary::-webkit-details-marker { display: none; }
+.meal-plan-day-summary::marker { content: ""; }
+.meal-plan-date { display: flex; align-items: baseline; gap: 10px; min-width: 150px; }
+.meal-plan-date strong { color: var(--text); font-size: 13px; }
+.meal-plan-date time { color: var(--text-muted); font-size: 11px; }
+.meal-plan-day-macros { display: flex; align-items: center; justify-content: flex-end; gap: 12px; flex-wrap: wrap; color: var(--text-muted); font-size: 11px; }
+.meal-plan-day-macros strong { padding: 4px 9px; color: var(--t-nutrition); background: var(--t-nutrition-soft); border-radius: 999px; font-size: 11px; white-space: nowrap; }
+.meal-plan-chevron { color: var(--text-muted); font-size: 14px; transition: transform .15s; }
+.meal-plan-day[open] .meal-plan-chevron { transform: rotate(180deg); }
+.meal-plan-meals { display: grid; gap: 7px; padding: 14px; border-top: 1px solid var(--border); }
+.meal-plan-meal { display: grid; grid-template-columns: 92px minmax(0, 1fr) auto; align-items: center; gap: 12px; padding: 12px; background: var(--surface-2); border-radius: var(--radius-xs); }
+.meal-plan-time { display: flex; flex-direction: column; gap: 3px; }
+.meal-plan-time time { color: var(--text-muted); font-size: 11px; }
+.meal-plan-time strong { color: var(--text); font-size: 11px; }
+.meal-plan-meal-main { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.meal-plan-meal-main > strong { color: var(--text); font-size: 12px; }
+.meal-plan-meal-main > span,
+.meal-plan-meal-main > small { color: var(--text-muted); font-size: 11px; line-height: 1.5; }
+.meal-plan-alternatives summary { color: var(--primary); font-size: 11px; font-weight: 600; cursor: pointer; }
+.meal-plan-alternative-list { display: grid; gap: 6px; min-width: 230px; margin-top: 8px; }
+.meal-plan-alternative { display: flex; flex-direction: column; gap: 4px; padding: 9px; background: var(--surface); border-radius: var(--radius-xs); }
+.meal-plan-alternative strong { color: var(--text); font-size: 11px; }
+.meal-plan-alternative span { color: var(--text-muted); font-size: 10px; line-height: 1.5; }
+
+@media (max-width: 720px) {
+  .meal-planner-page { padding: 20px 16px 32px; }
+  .meal-planner-heading { flex-direction: column; }
+  .meal-plan-profile-summary { grid-template-columns: 1fr; gap: 4px; }
+  .meal-plan-profile-summary strong { margin-bottom: 8px; }
+  .meal-plan-form-grid { grid-template-columns: 1fr; }
+  .meal-plan-day-summary { align-items: flex-start; flex-direction: column; gap: 9px; }
+  .meal-plan-day-macros { justify-content: flex-start; }
+  .meal-plan-meal { grid-template-columns: 1fr; align-items: flex-start; }
+}

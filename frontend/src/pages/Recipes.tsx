@@ -285,30 +285,6 @@ export default function Recipes() {
       <div className="recipe-page-heading">
         <div><h1>Recipes</h1><p className="card-sub">Search catalog recipes or create a database-backed recipe grounded in them.</p></div>
       </div>
-      <section className="card recipe-generation-card">
-        <div className="recipe-results-heading"><div><h2 className="card-title">Create a recipe</h2><p className="card-sub">Generated ingredients and nutrition are checked against the catalog.</p></div></div>
-        <form onSubmit={(event) => generateRecipe(event)}>
-          <div className="field"><label htmlFor="recipe-generation-request">What would you like to cook?</label><textarea id="recipe-generation-request" required minLength={3} maxLength={500} rows={3} value={generationRequest} onChange={(event) => setGenerationRequest(event.target.value)} placeholder="Describe a meal, flavor, or cooking preference" /></div>
-          <div className="recipe-generation-grid">
-            <div className="field"><label htmlFor="recipe-generation-meal">Meal</label><select id="recipe-generation-meal" value={generationMeal} onChange={(event) => setGenerationMeal(event.target.value)}><option value="breakfast">Breakfast</option><option value="lunch">Lunch</option><option value="dinner">Dinner</option><option value="snack">Snack</option></select></div>
-            <div className="field"><label htmlFor="recipe-generation-servings">Servings</label><input id="recipe-generation-servings" type="number" min="1" max="20" value={generationServings} onChange={(event) => setGenerationServings(event.target.value)} /></div>
-            <div className="field catalog-search-wrap"><label htmlFor="recipe-generation-cuisine">Cuisine (optional)</label><input id="recipe-generation-cuisine" type="search" value={selectedCuisine?.label || cuisineSearch} onChange={(event) => { setSelectedCuisine(null); setCuisineSearch(event.target.value) }} placeholder="Search cuisines in the catalog" />
-              {cuisineOptions.length > 0 && !selectedCuisine && <div className="catalog-suggestions" role="listbox">{cuisineOptions.map((cuisine) => <button type="button" role="option" key={cuisine.value} onClick={() => { setSelectedCuisine(cuisine); setCuisineSearch(''); setCuisineOptions([]) }}>{cuisine.label}</button>)}</div>}
-              {selectedCuisine && <div className="recipe-selected-ingredient"><span>{selectedCuisine.label}</span><button type="button" aria-label="Clear cuisine" onClick={() => setSelectedCuisine(null)}>×</button></div>}
-            </div>
-          </div>
-          <details className="recipe-filter recipe-generation-options">
-            <summary>Diet preferences and ingredients on hand</summary>
-            <div className="field"><span className="recipe-field-label">Dietary preferences</span><div className="chip-grid">{dietaryOptions.map((value) => <label className="chip" key={value}><input type="checkbox" checked={generationTags.includes(value)} onChange={() => toggleValue(generationTags, value, setGenerationTags)} /><span>{value.replace(/-/g, ' ')}</span></label>)}</div></div>
-            <div className="field catalog-search-wrap"><label htmlFor="recipe-available-ingredient">Ingredients on hand</label><input id="recipe-available-ingredient" type="search" value={availableSearch} onChange={(event) => setAvailableSearch(event.target.value)} placeholder="Search ingredients in the catalog" /><small className="recipe-filter-note">Choose up to 20 catalog ingredients</small>
-              {availableOptions.length > 0 && <div className="catalog-suggestions" role="listbox">{availableOptions.map((ingredient) => <button type="button" role="option" key={ingredient.id} onClick={() => selectAvailable(ingredient)}>{ingredient.label}</button>)}</div>}
-              {availableIngredients.length > 0 && <div className="recipe-selected-list">{availableIngredients.map((ingredient) => <div className="recipe-selected-ingredient" key={ingredient.id}><span>{ingredient.label}</span><button type="button" aria-label={`Remove ${ingredient.label}`} onClick={() => setAvailableIngredients((current) => current.filter((item) => item.id !== ingredient.id))}>×</button></div>)}</div>}
-            </div>
-          </details>
-          {generationStatus === 'error' && <div className="recipe-message recipe-message-error" role="alert">{generationError}</div>}
-          <button className="btn btn-primary" type="submit" disabled={generationStatus === 'loading'}>{generationStatus === 'loading' ? 'Creating recipe…' : 'Create recipe'}</button>
-        </form>
-      </section>
       <section className="card recipe-browser-card">
         <form onSubmit={searchRecipes}>
           <div className="recipe-search-form">
@@ -370,6 +346,31 @@ export default function Recipes() {
           </div>
         </form>
       </section>
+      <section className="card recipe-generation-card">
+        <div className="recipe-results-heading"><div><h2 className="card-title">Create a recipe</h2><p className="card-sub">Generated ingredients and nutrition are checked against the catalog.</p></div></div>
+        <form onSubmit={(event) => generateRecipe(event)}>
+          <div className="field"><label htmlFor="recipe-generation-request">What would you like to cook?</label><textarea id="recipe-generation-request" required minLength={3} maxLength={500} rows={3} value={generationRequest} onChange={(event) => setGenerationRequest(event.target.value)} placeholder="Describe a meal, flavor, or cooking preference" /></div>
+          <div className="recipe-generation-grid">
+            <div className="field"><label htmlFor="recipe-generation-meal">Meal</label><select id="recipe-generation-meal" value={generationMeal} onChange={(event) => setGenerationMeal(event.target.value)}><option value="breakfast">Breakfast</option><option value="lunch">Lunch</option><option value="dinner">Dinner</option><option value="snack">Snack</option></select></div>
+            <div className="field"><label htmlFor="recipe-generation-servings">Servings</label><input id="recipe-generation-servings" type="number" min="1" max="20" value={generationServings} onChange={(event) => setGenerationServings(event.target.value)} /></div>
+            <div className="field catalog-search-wrap"><label htmlFor="recipe-generation-cuisine">Cuisine (optional)</label><input id="recipe-generation-cuisine" type="search" value={selectedCuisine?.label || cuisineSearch} onChange={(event) => { setSelectedCuisine(null); setCuisineSearch(event.target.value) }} placeholder="Search cuisines in the catalog" />
+              {cuisineOptions.length > 0 && !selectedCuisine && <div className="catalog-suggestions" role="listbox">{cuisineOptions.map((cuisine) => <button type="button" role="option" key={cuisine.value} onClick={() => { setSelectedCuisine(cuisine); setCuisineSearch(''); setCuisineOptions([]) }}>{cuisine.label}</button>)}</div>}
+              {selectedCuisine && <div className="recipe-selected-ingredient"><span>{selectedCuisine.label}</span><button type="button" aria-label="Clear cuisine" onClick={() => setSelectedCuisine(null)}>×</button></div>}
+            </div>
+          </div>
+          <details className="recipe-filter recipe-generation-options">
+            <summary>Diet preferences and ingredients on hand</summary>
+            <div className="field"><span className="recipe-field-label">Dietary preferences</span><div className="chip-grid">{dietaryOptions.map((value) => <label className="chip" key={value}><input type="checkbox" checked={generationTags.includes(value)} onChange={() => toggleValue(generationTags, value, setGenerationTags)} /><span>{value.replace(/-/g, ' ')}</span></label>)}</div></div>
+            <div className="field catalog-search-wrap"><label htmlFor="recipe-available-ingredient">Ingredients on hand</label><input id="recipe-available-ingredient" type="search" value={availableSearch} onChange={(event) => setAvailableSearch(event.target.value)} placeholder="Search ingredients in the catalog" /><small className="recipe-filter-note">Choose up to 20 catalog ingredients</small>
+              {availableOptions.length > 0 && <div className="catalog-suggestions" role="listbox">{availableOptions.map((ingredient) => <button type="button" role="option" key={ingredient.id} onClick={() => selectAvailable(ingredient)}>{ingredient.label}</button>)}</div>}
+              {availableIngredients.length > 0 && <div className="recipe-selected-list">{availableIngredients.map((ingredient) => <div className="recipe-selected-ingredient" key={ingredient.id}><span>{ingredient.label}</span><button type="button" aria-label={`Remove ${ingredient.label}`} onClick={() => setAvailableIngredients((current) => current.filter((item) => item.id !== ingredient.id))}>×</button></div>)}</div>}
+            </div>
+          </details>
+          {generationStatus === 'error' && <div className="recipe-message recipe-message-error" role="alert">{generationError}</div>}
+          <button className="btn btn-primary" type="submit" disabled={generationStatus === 'loading'}>{generationStatus === 'loading' ? 'Creating recipe…' : 'Create recipe'}</button>
+        </form>
+      </section>
+
 
       {detailStatus === 'loading' && <section className="card recipe-detail-card" id="recipe-detail" aria-live="polite">Loading recipe details…</section>}
       {detailStatus === 'error' && <section className="card recipe-detail-card recipe-message-error" id="recipe-detail" role="alert">{detailError}</section>}

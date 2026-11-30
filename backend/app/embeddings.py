@@ -297,7 +297,7 @@ def load_catalog_embeddings(conn, recipe_data, ingredient_metadata):
             )
             if updated.rowcount != 1:
                 raise ValueError(f"The {record_type} record {record_id} was not found")
-    print(f"\033[1;32m[WellnessAI][EMBEDDINGS][DONE]\033[0m Loaded {len(catalog_texts['recipes'])} recipe vectors and {len(catalog_texts['ingredients'])} ingredient vectors", flush=True)
+    print(f"\033[1;32m[EMBEDDINGS] Catalog vectors loaded: {len(catalog_texts['recipes'])} recipes and {len(catalog_texts['ingredients'])} ingredients\033[0m", flush=True)
 
 
 # Build a query from the live request and relevant soft preferences only
@@ -370,10 +370,10 @@ def main():
     try:
         recipe_count, ingredient_count, providers, regenerated = create_catalog_embedding_seed(ingredient_metadata)
     except EmbeddingError as error:
-        print(f"\033[1;31m[WellnessAI][EMBEDDINGS][ERROR]\033[0m {error}\033[0m", file=sys.stderr, flush=True)
+        print(f"\033[1;31m[EMBEDDINGS] Catalog vector preparation failed: {error}\033[0m", file=sys.stderr, flush=True)
         raise SystemExit(1) from None
     print(
-        f"\033[1;32m[WellnessAI][EMBEDDINGS][DONE]\033[0m Prepared {recipe_count} recipe vectors and {ingredient_count} ingredient vectors "
+        f"\033[1;32m[EMBEDDINGS] Catalog vectors prepared: {recipe_count} recipes and {ingredient_count} ingredients "
         f"with {MODEL} at {DIMENSIONS} dimensions; regenerated "
         f"{regenerated['recipes']} recipes and {regenerated['ingredients']} ingredients "
         f"using {', '.join(providers)}\033[0m"

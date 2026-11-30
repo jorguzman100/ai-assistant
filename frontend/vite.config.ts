@@ -16,11 +16,11 @@ export default defineConfig(({ mode }) => {
       react(),
       {
         name: 'wellnessai-ready-message',
-        // Print the frontend ready message with the same WellnessAI log tag
+            // Keep the frontend startup row green and easy to spot
         configureServer(server) {
           server.httpServer?.once('listening', () => {
             const url = 'https://localhost:' + server.config.server.port + '/'
-            console.log('\x1b[1;32m[WellnessAI][READY]\x1b[0m Frontend — open ' + url)
+                console.log('\x1b[1;32m[READY] Frontend is available at ' + url + '\x1b[0m')
           })
         },
       },
