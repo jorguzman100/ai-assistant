@@ -2299,6 +2299,7 @@ label { display: block; font-size: 13px; font-weight: 600; color: var(--text-mut
 .meal-plan-chevron { color: var(--text-muted); font-size: 14px; transition: transform .15s; }
 .meal-plan-day[open] .meal-plan-chevron { transform: rotate(180deg); }
 .meal-plan-meals { display: grid; gap: 7px; padding: 14px; border-top: 1px solid var(--border); }
+.meal-plan-day-tools { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-bottom: 4px; color: var(--text-muted); font-size: 11px; }
 .meal-plan-meal { display: grid; grid-template-columns: 92px minmax(0, 1fr) auto; align-items: center; gap: 12px; padding: 12px; background: var(--surface-2); border-radius: var(--radius-xs); }
 .meal-plan-time { display: flex; flex-direction: column; gap: 3px; }
 .meal-plan-time time { color: var(--text-muted); font-size: 11px; }
@@ -2307,11 +2308,27 @@ label { display: block; font-size: 13px; font-weight: 600; color: var(--text-mut
 .meal-plan-meal-main > strong { color: var(--text); font-size: 12px; }
 .meal-plan-meal-main > span,
 .meal-plan-meal-main > small { color: var(--text-muted); font-size: 11px; line-height: 1.5; }
-.meal-plan-alternatives summary { color: var(--primary); font-size: 11px; font-weight: 600; cursor: pointer; }
+.meal-plan-meal-actions { display: flex; align-items: flex-end; flex-direction: column; gap: 7px; }
+.meal-plan-alternatives summary,
+.meal-plan-swap summary { color: var(--primary); font-size: 11px; font-weight: 600; cursor: pointer; }
 .meal-plan-alternative-list { display: grid; gap: 6px; min-width: 230px; margin-top: 8px; }
 .meal-plan-alternative { display: flex; flex-direction: column; gap: 4px; padding: 9px; background: var(--surface); border-radius: var(--radius-xs); }
 .meal-plan-alternative strong { color: var(--text); font-size: 11px; }
 .meal-plan-alternative span { color: var(--text-muted); font-size: 10px; line-height: 1.5; }
+.meal-plan-swap { display: grid; gap: 6px; justify-items: end; }
+.meal-plan-swap form { display: grid; gap: 6px; justify-items: end; }
+.meal-plan-swap-label { color: var(--text-muted); font-size: 10px; font-weight: 500; }
+.meal-plan-swap select { max-width: 220px; }
+.meal-plan-recipe-search { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
+.meal-plan-history { margin-bottom: 28px; }
+.meal-plan-version-list { display: grid; gap: 8px; }
+.meal-plan-version { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 12px 14px; background: var(--surface-2); border-radius: var(--radius-sm); }
+.meal-plan-version > div { display: flex; flex-direction: column; gap: 4px; }
+.meal-plan-version strong { color: var(--text); font-size: 12px; }
+.meal-plan-version time { color: var(--text-muted); font-size: 11px; }
+.meal-plan-modal-backdrop { z-index: 100; }
+.meal-plan-modal-backdrop .modal { max-height: calc(100vh - 48px); overflow: auto; }
+.meal-plan-modal-backdrop .meal-plan-actions { justify-content: flex-end; }
 
 @media (max-width: 720px) {
   .meal-planner-page { padding: 20px 16px 32px; }
@@ -2322,4 +2339,8 @@ label { display: block; font-size: 13px; font-weight: 600; color: var(--text-mut
   .meal-plan-day-summary { align-items: flex-start; flex-direction: column; gap: 9px; }
   .meal-plan-day-macros { justify-content: flex-start; }
   .meal-plan-meal { grid-template-columns: 1fr; align-items: flex-start; }
+  .meal-plan-meal-actions { align-items: flex-start; }
+  .meal-plan-swap { justify-items: start; }
+  .meal-plan-swap form { justify-items: start; }
+  .meal-plan-version { align-items: flex-start; flex-direction: column; }
 }

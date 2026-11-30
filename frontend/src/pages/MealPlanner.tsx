@@ -1,6 +1,6 @@
 // Build daily and weekly meal plans from the saved profile and recipe catalog
 import { useEffect, useState } from 'react'
-import type { FormEvent } from 'react'
+import type { ChangeEvent, FormEvent } from 'react'
 import { api } from '../lib/api'
 import type { NavigateToPage } from '../types'
 
@@ -19,6 +19,7 @@ type MealPlanSettings = {
 }
 
 type PlannedMeal = {
+  id?: string
   recipe_id: string
   title: string
   meal_type: string
@@ -28,6 +29,7 @@ type PlannedMeal = {
   nutrition: Record<string, number>
   reason: string
   alternatives: PlannedMeal[]
+  manual?: boolean
 }
 
 type PlannedDay = {
@@ -51,6 +53,9 @@ type MealPlan = {
 }
 
 type PlannerResponse = { settings: MealPlanSettings; plan: MealPlan | null }
+type PlanVersion = { id: string; duration: 'daily' | 'weekly'; start_date: string; created_at: string; meals_per_day: number; snacks_per_day: number }
+type RecipeOption = { id: string; title: string; cuisine: string | null; meal_type: string; total_minutes: number | null }
+type MealType = 'breakfast' | 'lunch' | 'dinner' | 'snack'
 
 type MealPlannerProps = { onNavigate?: NavigateToPage }
 
@@ -96,6 +101,21 @@ export default function MealPlanner({ onNavigate }: MealPlannerProps) {
   const [generating, setGenerating] = useState(false)
   const [loadError, setLoadError] = useState('')
   const [generationError, setGenerationError] = useState('')
+  const [addDate, setAddDate] = useState('')
+  const [versions, setVersions] = useState<PlanVersion[]>([])
+  const [versionsLoading, setVersionsLoading] = useState(true)
+  const [versionsError, setVersionsError] = useState('')
+  const [actionError, setActionError] = useState('')
+  const [savingAction, setSavingAction] = useState('')
+  const [addType, setAddType] = useState<MealType>('lunch')
+  const [addTime, setAddTime] = useState('12:30')
+  const [addRecipeSearch, setAddRecipeSearch] = useState('')
+  const [recipeOptions, setRecipeOptions] = useState<RecipeOption[]>([])
+  const [recipeOptionsLoading, setRecipeOptionsLoading] = useState(false)
+  const [recipeOptionsError, setRecipeOptionsError] = useState('')
+  const [selectedRecipeId, setSelectedRecipeId] = useState('')
+  const [addServings, setAddServings] = useState('1')
+  const [swapTargets, setSwapTargets] = useState<Record<string, string>>({})
 
   useEffect(() => {
     let active = true
@@ -113,8 +133,74 @@ export default function MealPlanner({ onNavigate }: MealPlannerProps) {
         if (active) setLoadError(error instanceof Error ? error.message : 'Could not load your meal planner.')
       })
       .finally(() => { if (active) setLoading(false) })
+    api<{ versions: PlanVersion[] }>('/api/meal-plans/versions')
+      .then((result) => { if (active) setVersions(result.versions || []) })
+      .catch((error: unknown) => { if (active) setVersionsError(error instanceof Error ? error.message : 'Could not load saved plans.') })
+      .finally(() => { if (active) setVersionsLoading(false) })
     return () => { active = false }
   }, [])
+
+  async function refreshVersions() {
+    setVersionsError('')
+    try {
+      const result = await api<{ versions: PlanVersion[] }>('/api/meal-plans/versions')
+      setVersions(result.versions || [])
+    } catch (error) {
+      setVersionsError(error instanceof Error ? error.message : 'Could not load saved plans.')
+    }
+  }
+
+  async function savePlanAction(path: string, body: Record<string, unknown>, timeout = 15000) {
+    setActionError('')
+    setSavingAction(path)
+    try {
+      const result = await api<{ plan: MealPlan }>(path, { method: 'POST', body: JSON.stringify(body), timeout })
+      setPlan(result.plan)
+      setSwapTargets({})
+      await refreshVersions()
+      return true
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : 'Could not update this meal plan. Please try again.')
+      return false
+    } finally {
+      setSavingAction('')
+    }
+  }
+
+  async function searchRecipeOptions(mealType: MealType, query: string) {
+    setRecipeOptionsLoading(true)
+    setRecipeOptionsError('')
+    try {
+      const params = new URLSearchParams({ meal_type: mealType })
+      if (query.trim()) params.set('q', query.trim())
+      const result = await api<{ recipes: RecipeOption[] }>(`/api/meal-plans/recipe-options?${params.toString()}`)
+      setRecipeOptions(result.recipes || [])
+      setSelectedRecipeId(result.recipes?.[0]?.id || '')
+    } catch (error) {
+      setRecipeOptions([])
+      setSelectedRecipeId('')
+      setRecipeOptionsError(error instanceof Error ? error.message : 'Could not load catalog recipes.')
+    } finally {
+      setRecipeOptionsLoading(false)
+    }
+  }
+
+  function openAddMeal(date: string) {
+    setActionError('')
+    setAddDate(date)
+    setAddType('lunch')
+    setAddTime(settings?.preferred_meal_times.lunch || '')
+    setAddRecipeSearch('')
+    setAddServings('1')
+    void searchRecipeOptions('lunch', '')
+  }
+
+  function changeAddType(event: ChangeEvent<HTMLSelectElement>) {
+    const value = event.target.value as MealType
+    setAddType(value)
+    setAddTime(settings?.preferred_meal_times[value] || '')
+    void searchRecipeOptions(value, addRecipeSearch)
+  }
 
   async function generatePlan(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -127,10 +213,68 @@ export default function MealPlanner({ onNavigate }: MealPlannerProps) {
         timeout: 300000,
       })
       setPlan(result.plan)
+      setSwapTargets({})
+      await refreshVersions()
     } catch (error) {
       setGenerationError(error instanceof Error ? error.message : 'The meal plan could not be generated. Please try again.')
     } finally {
       setGenerating(false)
+    }
+  }
+
+  async function addMeal(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!plan) return
+    const saved = await savePlanAction(`/api/meal-plans/${encodeURIComponent(plan.id)}/meals`, {
+      date: addDate,
+      meal_type: addType,
+      time: addTime,
+      recipe_id: selectedRecipeId,
+      servings: Number(addServings),
+    })
+    if (saved) setAddDate('')
+  }
+
+  async function swapMeals(event: FormEvent<HTMLFormElement>, date: string, mealIndex: number) {
+    event.preventDefault()
+    if (!plan) return
+    const target = swapTargets[`${date}:${mealIndex}`] || ''
+    const [targetDate, targetIndex] = target.split('|')
+    if (!targetDate || targetIndex == null) return
+    await savePlanAction(`/api/meal-plans/${encodeURIComponent(plan.id)}/swaps`, {
+      source_date: date,
+      source_index: mealIndex,
+      target_date: targetDate,
+      target_index: Number(targetIndex),
+    })
+  }
+
+  async function regenerateMeal(date: string, mealIndex: number) {
+    if (!plan) return
+    await savePlanAction(`/api/meal-plans/${encodeURIComponent(plan.id)}/regenerate-meal`, { date, meal_index: mealIndex }, 300000)
+  }
+
+  async function chooseAlternative(date: string, mealIndex: number, recipeId: string) {
+    if (!plan) return
+    await savePlanAction(`/api/meal-plans/${encodeURIComponent(plan.id)}/alternatives`, { date, meal_index: mealIndex, recipe_id: recipeId })
+  }
+
+  async function restoreVersion(version: PlanVersion) {
+    setActionError('')
+    setSavingAction(version.id)
+    try {
+      const result = await api<{ plan: MealPlan }>(`/api/meal-plans/${encodeURIComponent(version.id)}/restore`, { method: 'POST' })
+      setPlan(result.plan)
+      setSwapTargets({})
+      setDuration(result.plan.duration)
+      setStartDate(result.plan.start_date)
+      setMealsPerDay(String(result.plan.meals_per_day))
+      setSnacksPerDay(String(result.plan.snacks_per_day))
+      await refreshVersions()
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : 'Could not restore that saved plan.')
+    } finally {
+      setSavingAction('')
     }
   }
 
@@ -164,25 +308,25 @@ export default function MealPlanner({ onNavigate }: MealPlannerProps) {
         <div className="meal-plan-form-grid">
           <div className="field">
             <label htmlFor="meal-plan-duration">Plan duration</label>
-            <select id="meal-plan-duration" value={duration} onChange={(event) => setDuration(event.target.value as 'daily' | 'weekly')} disabled={loading || generating}>
+            <select id="meal-plan-duration" value={duration} onChange={(event) => setDuration(event.target.value as 'daily' | 'weekly')} disabled={loading || generating || savingAction !== ''}>
               <option value="daily">Daily</option>
               <option value="weekly">Weekly</option>
             </select>
           </div>
           <div className="field">
             <label htmlFor="meal-plan-start-date">Start date</label>
-            <input id="meal-plan-start-date" type="date" value={startDate} onChange={(event) => setStartDate(event.target.value)} required disabled={loading || generating} />
+            <input id="meal-plan-start-date" type="date" value={startDate} onChange={(event) => setStartDate(event.target.value)} required disabled={loading || generating || savingAction !== ''} />
           </div>
           <div className="field">
             <label htmlFor="meal-plan-meals">Meals per day</label>
-            <select id="meal-plan-meals" value={mealsPerDay} onChange={(event) => setMealsPerDay(event.target.value)} required disabled={loading || generating}>
+            <select id="meal-plan-meals" value={mealsPerDay} onChange={(event) => setMealsPerDay(event.target.value)} required disabled={loading || generating || savingAction !== ''}>
               <option value="" disabled>Select from your saved schedule</option>
               {[2, 3, 4, 5].map((value) => <option key={value} value={value}>{value}</option>)}
             </select>
           </div>
           <div className="field">
             <label htmlFor="meal-plan-snacks">Snacks per day</label>
-            <select id="meal-plan-snacks" value={snacksPerDay} onChange={(event) => setSnacksPerDay(event.target.value)} required disabled={loading || generating}>
+            <select id="meal-plan-snacks" value={snacksPerDay} onChange={(event) => setSnacksPerDay(event.target.value)} required disabled={loading || generating || savingAction !== ''}>
               <option value="" disabled>Select from your saved schedule</option>
               {[0, 1, 2, 3].map((value) => <option key={value} value={value}>{value}</option>)}
             </select>
@@ -199,12 +343,14 @@ export default function MealPlanner({ onNavigate }: MealPlannerProps) {
         {!loading && settings && (!settings.ready || !settings.timezone) && <div className="meal-plan-message">Complete your Health Profile, including your timezone, to generate a personalized plan.</div>}
         {generationError && <div className="meal-plan-message meal-plan-error" role="alert">{generationError}</div>}
         <div className="meal-plan-actions">
-          <button className="btn btn-primary" type="submit" disabled={loading || generating || !settings?.ready || !settings.timezone || !startDate || !mealsPerDay || snacksPerDay === ''}>
-            {generating ? 'Generating plan…' : 'Generate plan'}
+          <button className="btn btn-primary" type="submit" disabled={loading || generating || savingAction !== '' || !settings?.ready || !settings.timezone || !startDate || !mealsPerDay || snacksPerDay === ''}>
+            {generating ? 'Generating plan…' : plan ? 'Regenerate plan' : 'Generate plan'}
           </button>
         </div>
       </form>
     </section>
+
+    {actionError && <div className="meal-plan-message meal-plan-error" role="alert">{actionError}</div>}
 
     <section className="card meal-plan-result" aria-live="polite">
       <div className="card-header">
@@ -230,24 +376,99 @@ export default function MealPlanner({ onNavigate }: MealPlannerProps) {
             <span className="meal-plan-chevron" aria-hidden="true">⌄</span>
           </summary>
           <div className="meal-plan-meals">
-            {day.meals.map((meal) => <article className="meal-plan-meal" key={meal.recipe_id + meal.slot}>
+            <div className="meal-plan-day-tools">
+              <span>{day.meals.length} planned meals</span>
+              <button className="btn btn-ghost btn-sm" type="button" onClick={() => openAddMeal(day.date)} disabled={savingAction !== '' || generating}>+ Add meal</button>
+            </div>
+            {day.meals.map((meal, mealIndex) => <article className="meal-plan-meal" key={meal.id || `${day.date}:${mealIndex}:${meal.recipe_id}:${meal.slot}`}>
               <div className="meal-plan-time"><time dateTime={meal.planned_at}>{formatTime(meal.planned_at, plan.timezone)}</time><strong>{meal.slot}</strong></div>
               <div className="meal-plan-meal-main">
                 <strong>{meal.title}</strong>
                 <span>{nutritionLine(meal.nutrition).join(' · ')}</span>
                 <small>{meal.reason} · {meal.servings.toFixed(2)} servings</small>
               </div>
-              {meal.alternatives.length > 0 && <details className="meal-plan-alternatives">
-                <summary>Alternative suggestions ({meal.alternatives.length})</summary>
-                <div className="meal-plan-alternative-list">{meal.alternatives.map((alternative) => <div className="meal-plan-alternative" key={alternative.recipe_id}>
-                  <strong>{alternative.title}</strong>
-                  <span>{nutritionLine(alternative.nutrition).join(' · ')}</span>
-                </div>)}</div>
-              </details>}
+              <div className="meal-plan-meal-actions">
+                <button className="btn btn-ghost btn-sm" type="button" onClick={() => void regenerateMeal(day.date, mealIndex)} disabled={savingAction !== '' || generating}>
+                  {savingAction.endsWith('/regenerate-meal') ? 'Regenerating…' : 'Regenerate'}
+                </button>
+                {meal.alternatives.length > 0 && <details className="meal-plan-alternatives">
+                  <summary>Alternatives ({meal.alternatives.length})</summary>
+                  <div className="meal-plan-alternative-list">{meal.alternatives.map((alternative) => <div className="meal-plan-alternative" key={alternative.recipe_id}>
+                    <strong>{alternative.title}</strong>
+                    <span>{nutritionLine(alternative.nutrition).join(' · ')}</span>
+                    <button className="btn btn-ghost btn-xs" type="button" onClick={() => void chooseAlternative(day.date, mealIndex, alternative.recipe_id)} disabled={savingAction !== '' || generating}>
+                      {savingAction.endsWith('/alternatives') ? 'Saving…' : 'Choose this meal'}
+                    </button>
+                  </div>)}</div>
+                </details>}
+                <details className="meal-plan-swap">
+                  <summary>Move or swap</summary>
+                  <form onSubmit={(event) => void swapMeals(event, day.date, mealIndex)}>
+                    <label className="meal-plan-swap-label" htmlFor={`meal-plan-swap-${day.date}-${mealIndex}`}>Choose another meal slot</label>
+                    <select id={`meal-plan-swap-${day.date}-${mealIndex}`} value={swapTargets[`${day.date}:${mealIndex}`] || ''} onChange={(event) => setSwapTargets((current) => ({ ...current, [`${day.date}:${mealIndex}`]: event.target.value }))} disabled={savingAction !== '' || generating}>
+                      <option value="">Choose a meal slot</option>
+                      {plan.days.flatMap((targetDay) => targetDay.meals.map((targetMeal, targetIndex) => ({ targetDay, targetMeal, targetIndex })))
+                        .filter(({ targetDay, targetIndex }) => targetDay.date !== day.date || targetIndex !== mealIndex)
+                        .map(({ targetDay, targetMeal, targetIndex }) => <option key={`${targetDay.date}|${targetIndex}`} value={`${targetDay.date}|${targetIndex}`}>{targetDay.date} · {targetMeal.slot}</option>)}
+                    </select>
+                    <button className="btn btn-ghost btn-xs" type="submit" disabled={savingAction !== '' || generating || !swapTargets[`${day.date}:${mealIndex}`]}>
+                      {savingAction.endsWith('/swaps') ? 'Saving…' : 'Swap meals'}
+                    </button>
+                  </form>
+                </details>
+              </div>
             </article>)}
           </div>
         </details>)}
       </div>}
     </section>
+
+    <section className="card meal-plan-history">
+      <div className="card-header">
+        <div>
+          <div className="card-title">Saved plans</div>
+          <div className="card-sub">Review an earlier plan or restore it as your current plan.</div>
+        </div>
+      </div>
+      {versionsError && <div className="meal-plan-message meal-plan-error" role="alert">{versionsError}</div>}
+      {versionsLoading && <div className="meal-plan-empty">Loading saved plans…</div>}
+      {!versionsLoading && versions.filter((version) => version.id !== plan?.id).length === 0 && <div className="meal-plan-empty"><span>No earlier saved plans yet.</span></div>}
+      {!versionsLoading && versions.filter((version) => version.id !== plan?.id).length > 0 && <div className="meal-plan-version-list">
+        {versions.filter((version) => version.id !== plan?.id).map((version) => <div className="meal-plan-version" key={version.id}>
+          <div><strong>{version.duration === 'daily' ? 'Daily plan' : 'Weekly plan'} · {version.start_date}</strong><span>{version.meals_per_day} meals + {version.snacks_per_day} snacks per day</span><time dateTime={version.created_at}>{new Date(version.created_at).toLocaleString()}</time></div>
+          <button className="btn btn-ghost btn-sm" type="button" onClick={() => void restoreVersion(version)} disabled={savingAction !== '' || generating}>
+            {savingAction === version.id ? 'Restoring…' : 'Restore version'}
+          </button>
+        </div>)}
+      </div>}
+    </section>
+
+    {addDate && <div className="modal-backdrop meal-plan-modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setAddDate('') }}>
+      <section className="modal" role="dialog" aria-modal="true" aria-labelledby="meal-plan-add-title">
+        <header className="modal-header">
+          <h2 className="modal-title" id="meal-plan-add-title">Add a meal</h2>
+          <button className="icon-btn" type="button" aria-label="Close" onClick={() => setAddDate('')}>×</button>
+        </header>
+        <form className="modal-body" onSubmit={addMeal}>
+          <div className="field">
+            <label htmlFor="meal-plan-add-search">Search catalog recipes</label>
+          <div className="meal-plan-recipe-search"><input id="meal-plan-add-search" type="search" value={addRecipeSearch} onChange={(event) => setAddRecipeSearch(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); void searchRecipeOptions(addType, addRecipeSearch) } }} placeholder="Search by recipe or cuisine" /><button className="btn btn-ghost btn-sm" type="button" onClick={() => void searchRecipeOptions(addType, addRecipeSearch)} disabled={recipeOptionsLoading || savingAction !== '' || generating}>Search</button></div>
+          </div>
+          {recipeOptionsError && <div className="meal-plan-message meal-plan-error" role="alert">{recipeOptionsError}</div>}
+          <div className="field"><label htmlFor="meal-plan-add-recipe">Recipe</label><select id="meal-plan-add-recipe" value={selectedRecipeId} onChange={(event) => setSelectedRecipeId(event.target.value)} required disabled={recipeOptionsLoading || recipeOptions.length === 0}>
+            {recipeOptionsLoading && <option value="">Loading catalog recipes…</option>}
+            {!recipeOptionsLoading && recipeOptions.length === 0 && <option value="">No eligible recipes found</option>}
+            {recipeOptions.map((recipe) => <option key={recipe.id} value={recipe.id}>{recipe.title}{recipe.cuisine ? ` · ${recipe.cuisine}` : ''}</option>)}
+          </select></div>
+          <div className="meal-plan-form-grid">
+            <div className="field"><label htmlFor="meal-plan-add-type">Meal or snack</label><select id="meal-plan-add-type" value={addType} onChange={changeAddType} disabled={savingAction !== ''}><option value="breakfast">Breakfast</option><option value="lunch">Lunch</option><option value="dinner">Dinner</option><option value="snack">Snack</option></select></div>
+            <div className="field"><label htmlFor="meal-plan-add-time">Time</label><input id="meal-plan-add-time" type="time" value={addTime} onChange={(event) => setAddTime(event.target.value)} required /></div>
+            <div className="field"><label htmlFor="meal-plan-add-servings">Servings</label><input id="meal-plan-add-servings" type="number" min="0.5" max="10" step="0.5" value={addServings} onChange={(event) => setAddServings(event.target.value)} required /></div>
+          </div>
+          <div className="meal-plan-message">Adding to <time dateTime={addDate}>{addDate}</time> · Nutrition comes from the recipe ingredients.</div>
+          <div className="meal-plan-actions"><button className="btn btn-ghost" type="button" onClick={() => setAddDate('')}>Cancel</button><button className="btn btn-primary" type="submit" disabled={savingAction !== '' || generating || recipeOptionsLoading || !selectedRecipeId || !addTime || !addServings}>{savingAction.endsWith('/meals') ? 'Adding…' : 'Add to plan'}</button></div>
+        </form>
+      </section>
+    </div>}
   </div>
 }

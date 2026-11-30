@@ -20,8 +20,6 @@ The backend calculates values such as BMI, wellness score, and goal progress. AI
 | 🩺 Health Profile | Manage health details, fitness goals, preferences, and limitations |
 | 📈 Progress | Explore charts, activity history, habit trends, and goal progress |
 | 🕘 History | Review health and profile changes over time |
-| 🍲 Recipes | Search the recipe catalog and inspect recipe details |
-| 🗓️ Meal Planner | Generate a daily or weekly plan from saved preferences and catalog recipes |
 | ⚙️ Privacy & Settings | Choose which fields can be shared with AI and manage account settings |
 | 📥 Export Data | Download your health data in JSON or CSV format |
 
@@ -237,7 +235,9 @@ To confirm PostgreSQL TLS is active, run `SELECT ssl FROM pg_stat_ssl WHERE pid 
 
 </details>
 
-## Optional Google and GitHub sign-in
+<details>
+<summary><strong>Optional Google and GitHub sign-in</strong></summary>
+<br>
 
 Skip this section to use the demo email account. Set up only the provider you want to use. For a deployed app, replace the local callback URLs below with your deployed backend URL.
 
@@ -273,6 +273,8 @@ Skip this section to use the demo email account. Set up only the provider you wa
 
 After changing `.env`, restart the backend. For Docker, run `docker compose up -d --force-recreate backend`. For a manual run, stop and restart Uvicorn.
 
+</details>
+
 ## 🧭 Usage Guide
 
 1. Create an account or sign in with the demo account.
@@ -282,7 +284,6 @@ After changing `.env`, restart the backend. For Docker, run `docker compose up -
 5. Use Progress and History to review changes over time.
 6. Enable AI recommendations in Privacy & Settings, choose the fields to share, and refresh AI insights.
 7. Export your data from **Export Data** when you need a copy.
-8. Open **Meal Planner**, choose a daily or weekly plan, confirm the saved meal and snack counts, and generate a catalog-based plan.
 
 ## ✅ Core Features
 
@@ -293,29 +294,10 @@ After changing `.env`, restart the backend. For Docker, run `docker compose up -
 | 📝 Health tracking | Weight, activity, and lifestyle habit logs |
 | 🧮 Calculations | Backend-calculated BMI, wellness score, and goal progress |
 | 📊 Progress | Historical charts, comparisons, activity heatmap, and goal tracking |
-| 🍽️ Nutrition | Recipe search and database-backed daily and weekly meal planning |
 | 🤖 AI insights | Weekly and monthly summaries, recommendations, saved results during provider outages, and refresh limits |
 | 🔒 Privacy | Field-level AI sharing choices and a shared-fields preview; names, emails, age, gender, and free-text notes are never shared |
 | 🕘 History | Timestamped profile, goal, and health metric snapshots over time |
 | 📤 Export | JSON and CSV data downloads |
-
-## 🍽️ Meal Planning
-
-Meal plans use the saved profile for meal counts, preferred times, timezone, food preferences, restrictions, and nutrition targets. The backend calculates BMI-based calorie targets using the existing weight-goal and activity-level logic. It retrieves eligible recipe records from PostgreSQL and calculates meal portions and nutrition in Python from the ingredient profiles.
-
-### Prompt sequence
-
-1. The assessment prompt creates a short strategy from the saved plan settings, calculated targets, and retrieved recipes.
-2. The structure prompt selects catalog recipe IDs for each requested slot and suggests alternatives. Its few-shot examples use complete records from the same eligible catalog retrieval.
-3. Python calculates the proposed plan nutrition. During refinement, the model must call the meal plan nutrition function before it returns selections; Python validates the IDs and calculates the final saved nutrition again.
-
-The assessment, structure, and refinement calls use temperatures of `0.35`, `0.25`, and `0.15`, top-p values of `0.85`, `0.9`, and `0.8`, and output limits of `700`, `6000`, and `6000` tokens. The lower temperature in later steps favors consistent structured selections. The existing provider chain is reused for each step; OpenAI remains conditional on the existing paid-fallback setting.
-
-### Data model and errors
-
-`meal_plans` stores an owner-scoped daily or weekly plan as JSONB, including ISO 8601 meal times, selected catalog recipe IDs, alternatives, targets, and Python-calculated nutrition. The catalog recipe and ingredient tables remain unchanged.
-
-The API reports missing profile values, timezone settings, privacy sharing, or eligible catalog results before saving. Each prompt step uses the existing provider fallback and error handling. If a step fails or returns an invalid recipe ID, the plan is not saved and the user receives an error message to retry.
 
 ## 🎁 Extra Functionality
 

@@ -1,5 +1,6 @@
 # Run the schema bootstrap and expose the health and authentication API
 import base64
+from copy import deepcopy
 import csv
 import hashlib
 import hmac
@@ -334,6 +335,30 @@ class MealPlanGenerationInput(BaseModel):
     start_date: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
     meals_per_day: int | None = Field(default=None, ge=2, le=5)
     snacks_per_day: int | None = Field(default=None, ge=0, le=3)
+
+
+class MealPlanPositionInput(BaseModel):
+    date: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+    meal_index: int = Field(ge=0, le=55)
+
+
+class MealPlanAlternativeInput(MealPlanPositionInput):
+    recipe_id: str = Field(min_length=1, max_length=120)
+
+
+class MealPlanSwapInput(BaseModel):
+    source_date: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+    source_index: int = Field(ge=0, le=55)
+    target_date: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+    target_index: int = Field(ge=0, le=55)
+
+
+class MealPlanAddInput(BaseModel):
+    date: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+    meal_type: Literal["breakfast", "lunch", "dinner", "snack"]
+    time: str = Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+    recipe_id: str = Field(min_length=1, max_length=120)
+    servings: float = Field(default=1, gt=0, le=10)
 
 
 class WeightLogInput(BaseModel):
@@ -2160,6 +2185,113 @@ def build_meal_plan_days(selections, slots, candidates_by_type, targets):
     return days
 
 
+# Read the saved food rules used to keep added recipes within the user's profile
+def meal_plan_food_rules(conn, user_id):
+    profile_row = conn.execute("SELECT * FROM health_profiles WHERE user_id = %s", (user_id,)).fetchone()
+    profile = decrypt_row(profile_row, PROFILE_ENCRYPTED_FIELDS, PROFILE_NUMBER_FIELDS, PROFILE_JSON_FIELDS) or {}
+    if isinstance(profile.get("extra"), dict):
+        profile.update(profile["extra"])
+    dietary_values = profile.get("dietary_preferences") if isinstance(profile.get("dietary_preferences"), list) else []
+    restriction_values = profile.get("dietary_restrictions") if isinstance(profile.get("dietary_restrictions"), list) else []
+    disliked_values = profile.get("disliked_ingredients") if isinstance(profile.get("disliked_ingredients"), list) else []
+    dietary_tags = [value.strip().casefold().replace("_", "-") for value in dietary_values if isinstance(value, str) and value.strip()]
+    active_allergens = [value.strip().casefold().replace(" ", "_") for value in restriction_values if isinstance(value, str) and value.strip()]
+    disliked_ingredients = [value.strip().casefold() for value in disliked_values if isinstance(value, str) and value.strip()]
+    return dietary_tags, active_allergens, disliked_ingredients
+
+
+# Calculate a selected catalog recipe from its stored ingredient profiles
+def meal_plan_catalog_recipe(conn, recipe_id, meal_type, food_rules):
+    dietary_tags, active_allergens, disliked_ingredients = food_rules
+    eligible_ids = eligible_recipe_ids(conn, active_allergens, disliked_ingredients, [tag for tag in dietary_tags if tag in RECIPE_DIET_TAGS], meal=meal_type)
+    if recipe_id not in eligible_ids:
+        raise HTTPException(status_code=422, detail="Choose a catalog recipe that matches this meal slot and your saved food restrictions.")
+    recipe = catalog_recipe_prompt_record(conn, recipe_id)
+    ingredient_lines = conn.execute(
+        "SELECT line_number, ingredient_id, quantity_metric, unit_metric, quantity_status, note FROM recipe_ingredients WHERE recipe_id = %s AND included_in_nutrition ORDER BY line_number",
+        (recipe_id,),
+    ).fetchall()
+    from app.nutrition import NutritionDataIncomplete, calculate_ingredient_nutrition
+
+    try:
+        calculated = calculate_ingredient_nutrition(conn, ingredient_lines, recipe["servings"])
+    except (NutritionDataIncomplete, KeyError, TypeError, ValueError):
+        raise HTTPException(status_code=422, detail="That catalog recipe does not have complete nutrition and cannot be added to a meal plan.") from None
+    per_serving = dict(calculated["per_serving"])
+    per_serving.update({key: value["amount"] for key, value in calculated["micronutrients_per_serving"].items()})
+    recipe["nutrition_per_serving"] = per_serving
+    recipe["nutrition_units"] = calculated["nutrient_units"]
+    return recipe
+
+
+# Build a meal entry from Python-calculated recipe nutrition and its saved slot
+def meal_plan_edit_meal(recipe, meal_type, slot, planned_at, servings, reason):
+    scaled_nutrition = {key: round(float(value) * servings, 2) for key, value in recipe["nutrition_per_serving"].items()}
+    return {
+        "id": str(uuid.uuid4()),
+        "recipe_id": recipe["id"],
+        "title": recipe["title"],
+        "meal_type": meal_type,
+        "slot": slot,
+        "planned_at": planned_at,
+        "servings": servings,
+        "nutrition": scaled_nutrition,
+        "reason": reason,
+        "source": recipe.get("source_attribution"),
+        "alternatives": [],
+    }
+
+
+# Keep each day total in sync after a saved meal edit
+def refresh_meal_plan_nutrition(plan):
+    for day in plan.get("days", []):
+        totals = {key: 0.0 for key in ("calories", "protein", "carbs", "fats", "iron", "vitamin_d", "vitamin_b12", "calcium", "magnesium", "potassium", "omega_3", "vitamin_c")}
+        for meal in day.get("meals", []):
+            for key in totals:
+                totals[key] += float((meal.get("nutrition") or {}).get(key) or 0)
+        day["nutrition"] = {key: round(value, 1) for key, value in totals.items()}
+
+
+# Keep the API meal indexes in the same chronological order shown by the planner
+def sort_meal_plan_meals(plan):
+    for day in plan.get("days", []):
+        day.get("meals", []).sort(key=lambda meal: datetime.fromisoformat(meal["planned_at"]))
+
+
+# Load a plan only when it belongs to the signed-in user
+def owned_meal_plan(conn, user_id, plan_id):
+    row = conn.execute(
+        "SELECT id, duration, start_date, plan_data, created_at FROM meal_plans WHERE id = %s AND user_id = %s",
+        (plan_id, user_id),
+    ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="That saved meal plan was not found.")
+    plan = deepcopy(dict(row["plan_data"]))
+    plan.update({"id": str(row["id"]), "duration": row["duration"], "start_date": row["start_date"].isoformat(), "created_at": row["created_at"].isoformat()})
+    sort_meal_plan_meals(plan)
+    return plan, row["duration"], row["start_date"]
+
+
+# Save every edit or restore as a new snapshot so earlier plans remain available
+def save_meal_plan_snapshot(conn, user_id, plan, duration, start_date):
+    plan_id = uuid.uuid4()
+    created_at = datetime.now(timezone.utc)
+    plan.update({"id": str(plan_id), "duration": duration, "start_date": start_date.isoformat(), "created_at": created_at.isoformat()})
+    conn.execute(
+        "INSERT INTO meal_plans (id, user_id, duration, start_date, plan_data, created_at) VALUES (%s, %s, %s, %s, %s, %s)",
+        (plan_id, user_id, duration, start_date, Jsonb(plan), created_at),
+    )
+    return jsonable_encoder(plan)
+
+
+# Find a meal position inside the selected plan snapshot
+def meal_plan_position(plan, date_value, meal_index):
+    day = next((item for item in plan.get("days", []) if item.get("date") == date_value), None)
+    if day is None or meal_index >= len(day.get("meals", [])):
+        raise HTTPException(status_code=404, detail="That meal slot was not found in this plan.")
+    return day, day["meals"][meal_index]
+
+
 # Read the latest saved plan and the profile values used by the planner
 @app.get("/api/meal-plans/current")
 def get_current_meal_plan(authorization: str | None = Header(default=None)):
@@ -2176,10 +2308,12 @@ def get_current_meal_plan(authorization: str | None = Header(default=None)):
     if row:
         plan = dict(row["plan_data"])
         plan.update({"id": str(row["id"]), "duration": row["duration"], "start_date": row["start_date"].isoformat(), "created_at": row["created_at"].isoformat()})
+        sort_meal_plan_meals(plan)
+    saved_meal_times = profile.get("preferred_meal_times") if isinstance(profile.get("preferred_meal_times"), dict) else {}
     settings = {
         "meals_per_day": profile.get("meals_per_day") or 3,
         "snacks_per_day": profile.get("snacks_per_day") if profile.get("snacks_per_day") is not None else 0,
-        "preferred_meal_times": profile.get("preferred_meal_times") or {},
+        "preferred_meal_times": {key: saved_meal_times.get(key) or value for key, value in RECOMMENDED_MEAL_TIMES.items()},
         "timezone": profile.get("timezone"),
         "dietary_preferences": profile.get("dietary_preferences") or [],
         "dietary_restrictions": profile.get("dietary_restrictions") or [],
@@ -2190,6 +2324,73 @@ def get_current_meal_plan(authorization: str | None = Header(default=None)):
         "ready": targets is not None,
     }
     return {"settings": jsonable_encoder(settings), "plan": jsonable_encoder(plan)}
+
+
+# List real catalog recipes that fit the requested meal slot and saved restrictions
+@app.get("/api/meal-plans/recipe-options")
+def meal_plan_recipe_options(
+    meal_type: Literal["breakfast", "lunch", "dinner", "snack"],
+    q: str = "",
+    authorization: str | None = Header(default=None),
+):
+    user = get_authenticated_user(authorization)
+    query = q.strip()
+    if len(query) > 120:
+        raise HTTPException(status_code=422, detail="Recipe search text must be 120 characters or fewer.")
+    with get_conn() as conn:
+        food_rules = meal_plan_food_rules(conn, user["id"])
+        dietary_tags, active_allergens, disliked_ingredients = food_rules
+        eligible_ids = eligible_recipe_ids(conn, active_allergens, disliked_ingredients, [tag for tag in dietary_tags if tag in RECIPE_DIET_TAGS], meal=meal_type)
+        if not eligible_ids:
+            return {"recipes": []}
+        if query:
+            pattern = f"%{query}%"
+            rows = conn.execute(
+                "SELECT id, title, cuisine, meal_type, total_minutes FROM recipes WHERE id = ANY(%s) AND calculated_nutrition_per_serving->>'complete' = 'true' "
+                "AND (title ILIKE %s OR COALESCE(cuisine, '') ILIKE %s OR EXISTS ("
+                "SELECT 1 FROM recipe_ingredients ri WHERE ri.recipe_id = recipes.id AND ri.name ILIKE %s)) "
+                "ORDER BY LOWER(title) LIMIT 100",
+                (eligible_ids, pattern, pattern, pattern),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT id, title, cuisine, meal_type, total_minutes FROM recipes WHERE id = ANY(%s) AND calculated_nutrition_per_serving->>'complete' = 'true' ORDER BY LOWER(title) LIMIT 100",
+                (eligible_ids,),
+            ).fetchall()
+    return {"recipes": [dict(row) for row in rows]}
+
+
+# Read saved plans so the user can restore an earlier database snapshot
+@app.get("/api/meal-plans/versions")
+def get_meal_plan_versions(authorization: str | None = Header(default=None)):
+    user = get_authenticated_user(authorization)
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT id, duration, start_date, plan_data, created_at FROM meal_plans WHERE user_id = %s ORDER BY created_at DESC",
+            (user["id"],),
+        ).fetchall()
+    versions = []
+    for row in rows:
+        plan_data = row["plan_data"] or {}
+        versions.append({
+            "id": str(row["id"]),
+            "duration": row["duration"],
+            "start_date": row["start_date"].isoformat(),
+            "created_at": row["created_at"].isoformat(),
+            "meals_per_day": plan_data.get("meals_per_day", 3),
+            "snacks_per_day": plan_data.get("snacks_per_day", 0),
+        })
+    return {"versions": versions}
+
+
+# Restore a saved plan by writing a new snapshot and keeping all earlier rows
+@app.post("/api/meal-plans/{plan_id}/restore")
+def restore_meal_plan(plan_id: uuid.UUID, authorization: str | None = Header(default=None)):
+    user = get_authenticated_user(authorization)
+    with get_conn() as conn:
+        plan, duration, start_date = owned_meal_plan(conn, user["id"], plan_id)
+        restored = save_meal_plan_snapshot(conn, user["id"], plan, duration, start_date)
+    return {"plan": restored}
 
 
 # Generate a database-grounded daily or weekly plan in three prompt steps
@@ -2370,12 +2571,261 @@ def generate_meal_plan(data: MealPlanGenerationInput, authorization: str | None 
         "days": days,
         "ai_metadata": {"prompt_version": "slice5-v1", "steps": [strategy_metadata, structure_metadata, refine_metadata]},
     })
+    sort_meal_plan_meals(plan_data)
     with get_conn() as conn:
         conn.execute(
             "INSERT INTO meal_plans (id, user_id, duration, start_date, plan_data, created_at) VALUES (%s, %s, %s, %s, %s, %s)",
             (plan_id, user["id"], data.duration, start_date, Jsonb(plan_data), created_at),
         )
     return {"plan": plan_data}
+
+
+# Replace a meal with one of its saved database-backed alternatives
+@app.post("/api/meal-plans/{plan_id}/alternatives")
+def choose_meal_plan_alternative(plan_id: uuid.UUID, data: MealPlanAlternativeInput, authorization: str | None = Header(default=None)):
+    user = get_authenticated_user(authorization)
+    with get_conn() as conn:
+        plan, duration, start_date = owned_meal_plan(conn, user["id"], plan_id)
+        day, meal = meal_plan_position(plan, data.date, data.meal_index)
+        alternatives = meal.get("alternatives") or []
+        if not any(item.get("recipe_id") == data.recipe_id for item in alternatives):
+            raise HTTPException(status_code=422, detail="Choose one of the alternatives shown for this meal.")
+        food_rules = meal_plan_food_rules(conn, user["id"])
+        recipe = meal_plan_catalog_recipe(conn, data.recipe_id, meal["meal_type"], food_rules)
+        old_calories = float((meal.get("nutrition") or {}).get("calories") or 0)
+        calories_per_serving = float(recipe["nutrition_per_serving"].get("calories") or 0)
+        servings = meal.get("servings", 1)
+        if old_calories > 0 and calories_per_serving > 0:
+            servings = max(0.5, min(2.0, old_calories / calories_per_serving))
+        replacement = meal_plan_edit_meal(recipe, meal["meal_type"], meal["slot"], meal["planned_at"], round(float(servings), 2), "Selected from the meal alternatives")
+        previous = {key: deepcopy(meal[key]) for key in ("recipe_id", "title", "meal_type", "slot", "planned_at", "servings", "nutrition", "source") if key in meal}
+        previous["alternatives"] = []
+        replacement["alternatives"] = [previous, *[deepcopy(item) for item in alternatives if item.get("recipe_id") != data.recipe_id]]
+        day["meals"][data.meal_index] = replacement
+        refresh_meal_plan_nutrition(plan)
+        saved_plan = save_meal_plan_snapshot(conn, user["id"], plan, duration, start_date)
+    return {"plan": saved_plan}
+
+
+# Exchange meal contents between two saved positions to reorder or swap days
+@app.post("/api/meal-plans/{plan_id}/swaps")
+def swap_meal_plan_positions(plan_id: uuid.UUID, data: MealPlanSwapInput, authorization: str | None = Header(default=None)):
+    user = get_authenticated_user(authorization)
+    if data.source_date == data.target_date and data.source_index == data.target_index:
+        raise HTTPException(status_code=422, detail="Choose a different meal slot to swap.")
+    with get_conn() as conn:
+        plan, duration, start_date = owned_meal_plan(conn, user["id"], plan_id)
+        _, source_meal = meal_plan_position(plan, data.source_date, data.source_index)
+        target_day, target_meal = meal_plan_position(plan, data.target_date, data.target_index)
+        content_fields = ("id", "recipe_id", "title", "servings", "nutrition", "reason", "source", "alternatives", "manual")
+        source_content = {key: deepcopy(source_meal[key]) for key in content_fields if key in source_meal}
+        target_content = {key: deepcopy(target_meal[key]) for key in content_fields if key in target_meal}
+        for key in content_fields:
+            source_meal.pop(key, None)
+            target_meal.pop(key, None)
+        source_meal.update(target_content)
+        target_meal.update(source_content)
+        refresh_meal_plan_nutrition(plan)
+        saved_plan = save_meal_plan_snapshot(conn, user["id"], plan, duration, start_date)
+    return {"plan": saved_plan}
+
+
+# Add a chosen catalog recipe to one day using its Python-calculated nutrition
+@app.post("/api/meal-plans/{plan_id}/meals")
+def add_meal_to_plan(plan_id: uuid.UUID, data: MealPlanAddInput, authorization: str | None = Header(default=None)):
+    user = get_authenticated_user(authorization)
+    try:
+        added_date = datetime.strptime(data.date, "%Y-%m-%d").date()
+        added_time = datetime.strptime(data.time, "%H:%M").time()
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Choose a valid meal date and time.") from None
+    with get_conn() as conn:
+        plan, duration, start_date = owned_meal_plan(conn, user["id"], plan_id)
+        day = next((item for item in plan.get("days", []) if item.get("date") == data.date), None)
+        if day is None:
+            raise HTTPException(status_code=422, detail="Choose a date inside this meal plan.")
+        food_rules = meal_plan_food_rules(conn, user["id"])
+        recipe = meal_plan_catalog_recipe(conn, data.recipe_id, data.meal_type, food_rules)
+        local_time = datetime.combine(added_date, added_time, tzinfo=ZoneInfo(plan["timezone"]))
+        meal = meal_plan_edit_meal(recipe, data.meal_type, f"{data.meal_type.title()} · Added", local_time.isoformat(), round(float(data.servings), 2), "Manually added from the recipe catalog")
+        meal["manual"] = True
+        day["meals"].append(meal)
+        day["meals"].sort(key=lambda item: datetime.fromisoformat(item["planned_at"]))
+        refresh_meal_plan_nutrition(plan)
+        saved_plan = save_meal_plan_snapshot(conn, user["id"], plan, duration, start_date)
+    return {"plan": saved_plan}
+
+
+# Regenerate one meal with the saved profile, eligible catalog recipes, and Python nutrition
+@app.post("/api/meal-plans/{plan_id}/regenerate-meal")
+def regenerate_meal_plan_meal(plan_id: uuid.UUID, data: MealPlanPositionInput, authorization: str | None = Header(default=None)):
+    user = get_authenticated_user(authorization)
+    with get_conn() as conn:
+        plan, duration, start_date = owned_meal_plan(conn, user["id"], plan_id)
+        day, meal = meal_plan_position(plan, data.date, data.meal_index)
+    meal_type = meal.get("meal_type")
+    if meal_type not in {"breakfast", "lunch", "dinner", "snack"}:
+        raise HTTPException(status_code=422, detail="This meal type cannot be regenerated from the recipe catalog.")
+
+    profile_data = get_profile(authorization)
+    profile = profile_data.get("profile") or {}
+    targets = meal_plan_targets(profile, profile_data.get("goals") or [], authorization)
+    if targets is None:
+        raise HTTPException(status_code=422, detail="Complete your Health Profile before regenerating a meal.")
+    with get_conn() as conn:
+        privacy = conn.execute("SELECT allow_ai_processing, ai_allowed_fields FROM privacy_settings WHERE user_id = %s", (user["id"],)).fetchone()
+        if not privacy or not privacy["allow_ai_processing"]:
+            raise HTTPException(status_code=403, detail="Enable AI processing in Privacy & Settings to regenerate a meal.")
+        allowed_fields = set(privacy["ai_allowed_fields"] or [])
+        if not {"height_cm", "weight_kg", "activity_level", "goals"}.issubset(allowed_fields):
+            raise HTTPException(status_code=403, detail="Allow sharing of height, weight, activity level, and goals in Privacy & Settings to regenerate a meal.")
+        _, preferences, active_allergens, disliked_ingredients = recipe_ai_profile(conn, user["id"])
+
+    saved_diets = preferences.get("dietary_preferences", [])
+    saved_diets = [value.strip().casefold().replace("_", "-") for value in saved_diets if isinstance(value, str)]
+    soft_preferences = [value for value in [*saved_diets, *preferences.get("cuisine_preferences", [])] if isinstance(value, str) and value.strip()]
+    try:
+        query_vector = embed_query_vector(f"{duration} {meal_type} meal {meal.get('slot', '')}", soft_preferences)
+    except EmbeddingError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from None
+
+    candidates_by_type = {meal_type: []}
+    try:
+        from app.nutrition import NutritionDataIncomplete, calculate_ingredient_nutrition
+
+        with get_conn() as conn:
+            eligible_ids = eligible_recipe_ids(conn, active_allergens, disliked_ingredients, [tag for tag in saved_diets if tag in RECIPE_DIET_TAGS], meal=meal_type)
+            nutrition_rows = conn.execute("SELECT id, calculated_nutrition_per_serving FROM recipes WHERE id = ANY(%s)", (eligible_ids,)).fetchall() if eligible_ids else []
+            numeric_ids = []
+            for row in nutrition_rows:
+                nutrition = row["calculated_nutrition_per_serving"] or {}
+                per_serving = nutrition.get("per_serving") or {}
+                try:
+                    calories = float(per_serving.get("calories") or 0)
+                except (TypeError, ValueError):
+                    calories = 0
+                if nutrition.get("complete") is True and calories > 0:
+                    numeric_ids.append(row["id"])
+            ranked = rank_eligible_recipes(conn, f"{meal_type} meal {meal.get('slot', '')}", numeric_ids, soft_preferences=soft_preferences, limit=6, query_vector=query_vector) if numeric_ids else []
+            for result in ranked:
+                recipe = catalog_recipe_prompt_record(conn, result["id"])
+                if recipe is None:
+                    continue
+                ingredient_lines = conn.execute(
+                    "SELECT line_number, ingredient_id, quantity_metric, unit_metric, quantity_status, note FROM recipe_ingredients WHERE recipe_id = %s AND included_in_nutrition ORDER BY line_number",
+                    (result["id"],),
+                ).fetchall()
+                try:
+                    calculated = calculate_ingredient_nutrition(conn, ingredient_lines, recipe["servings"])
+                except (NutritionDataIncomplete, KeyError, TypeError, ValueError):
+                    continue
+                per_serving = dict(calculated["per_serving"])
+                per_serving.update({key: value["amount"] for key, value in calculated["micronutrients_per_serving"].items()})
+                recipe["nutrition_per_serving"] = per_serving
+                recipe["nutrition_units"] = calculated["nutrient_units"]
+                recipe["similarity"] = result.get("similarity")
+                candidates_by_type[meal_type].append(jsonable_encoder(recipe))
+    except EmbeddingError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from None
+    if not candidates_by_type[meal_type]:
+        raise HTTPException(status_code=422, detail="No complete, eligible catalog recipes were found for this meal type.")
+
+    daily_targets = {"calories": targets["calorie_target"], **targets["macronutrient_targets"]}
+    previous_calories = float((meal.get("nutrition") or {}).get("calories") or 0)
+    if previous_calories <= 0:
+        previous_calories = daily_targets["calories"] / max(1, len(day.get("meals", [])))
+    ratio = previous_calories / max(1, daily_targets["calories"])
+    meal_targets = {
+        "calorie_target": previous_calories,
+        "macronutrient_targets": {key: round(value * ratio, 1) for key, value in targets["macronutrient_targets"].items()},
+    }
+    slot = {
+        "slot_key": f"{data.date}:{data.meal_index}",
+        "date": data.date,
+        "label": meal.get("slot") or meal_type.title(),
+        "meal_type": meal_type,
+        "planned_at": meal["planned_at"],
+        "weight": 1,
+    }
+    examples = [{
+        "slot": {"slot_key": f"example:{meal_type}", "meal_type": meal_type},
+        "retrieved_recipe_records": candidates_by_type[meal_type][:2],
+        "selection": {
+            "slot_key": f"example:{meal_type}",
+            "recipe_id": candidates_by_type[meal_type][0]["id"],
+            "alternative_recipe_ids": [candidates_by_type[meal_type][1]["id"]] if len(candidates_by_type[meal_type]) > 1 else [],
+            "reason": "This retrieved catalog recipe matches the example meal type.",
+        },
+    }]
+    plan_context = jsonable_encoder({
+        "duration": duration,
+        "date": data.date,
+        "slot": {key: slot[key] for key in ("slot_key", "date", "label", "meal_type", "planned_at")},
+        "shared_food_preferences": {key: preferences[key] for key in ("dietary_preferences", "cuisine_preferences") if key in preferences},
+        "daily_targets": daily_targets,
+        "meal_targets": {"calories": meal_targets["calorie_target"], **meal_targets["macronutrient_targets"]},
+        "restrictions": "The server filtered retrieved recipes against saved allergies and disliked ingredients.",
+        "retrieved_recipes_by_meal_type": candidates_by_type,
+        "few_shot_examples": examples,
+    })
+    from app.ai import generate_ai_response, generate_meal_plan_response
+
+    strategy, strategy_metadata, error = generate_ai_response(
+        plan_context,
+        system_prompt=MEAL_PLAN_ASSESSMENT_PROMPT,
+        response_schema=MEAL_PLAN_STRATEGY_SCHEMA,
+        response_name="wellnessai_meal_regeneration_strategy",
+        response_validator=validate_meal_plan_strategy,
+        generation_settings={"temperature": 0.35, "top_p": 0.85, "max_tokens": 700},
+    )
+    if strategy is None:
+        raise HTTPException(status_code=503, detail=error or "Meal regeneration is temporarily unavailable.")
+    structure, structure_metadata, error = generate_ai_response(
+        {"plan_context": plan_context, "strategy": strategy, "slots": [slot]},
+        system_prompt=MEAL_PLAN_STRUCTURE_PROMPT,
+        response_schema=MEAL_PLAN_SELECTION_SCHEMA,
+        response_name="wellnessai_meal_regeneration_structure",
+        response_validator=lambda value: validate_meal_plan_selection(value, [slot], candidates_by_type),
+        generation_settings={"temperature": 0.25, "top_p": 0.9, "max_tokens": 1200},
+    )
+    if structure is None:
+        raise HTTPException(status_code=503, detail=error or "Meal regeneration is temporarily unavailable.")
+    preview = meal_plan_nutrition_review(structure, [slot], candidates_by_type, meal_targets)
+
+    def calculate_meal_nutrition_tool(arguments):
+        selections = validate_meal_plan_selection({"slots": arguments["slots"]}, [slot], candidates_by_type)
+        return meal_plan_nutrition_review(selections, [slot], candidates_by_type, meal_targets)
+
+    refined, refine_metadata, error = generate_meal_plan_response(
+        {"strategy": strategy, "proposed_slots": structure["slots"], "python_nutrition_review": preview, "meal_targets": {"calories": meal_targets["calorie_target"], **meal_targets["macronutrient_targets"]}, "retrieved_recipes_by_meal_type": candidates_by_type, "few_shot_examples": examples},
+        calculate_meal_nutrition_tool,
+        system_prompt=MEAL_PLAN_REFINEMENT_PROMPT,
+        response_schema=MEAL_PLAN_SELECTION_SCHEMA,
+        response_name="wellnessai_meal_regeneration_refinement",
+        response_validator=lambda value: validate_meal_plan_selection(value, [slot], candidates_by_type),
+        generation_settings={"temperature": 0.15, "top_p": 0.8, "max_tokens": 1200},
+    )
+    if refined is None:
+        raise HTTPException(status_code=503, detail=error or "Meal regeneration is temporarily unavailable.")
+
+    recipes_by_id = {recipe["id"]: recipe for recipe in candidates_by_type[meal_type]}
+    selection = refined["slots"][0]
+    replacement = meal_plan_recipe_portion(slot, recipes_by_id[selection["recipe_id"]], meal_targets, 1)
+    replacement.update({"id": meal.get("id") or str(uuid.uuid4()), "reason": selection["reason"], "alternatives": []})
+    replacement["manual"] = False
+    for recipe_id in selection["alternative_recipe_ids"]:
+        replacement["alternatives"].append(meal_plan_recipe_portion(slot, recipes_by_id[recipe_id], meal_targets, 1))
+    day["meals"][data.meal_index] = replacement
+    plan["daily_targets"] = daily_targets
+    refresh_meal_plan_nutrition(plan)
+    plan.setdefault("ai_metadata", {}).setdefault("meal_regenerations", []).append({
+        "date": data.date,
+        "slot": replacement["slot"],
+        "steps": [strategy_metadata, structure_metadata, refine_metadata],
+    })
+    with get_conn() as conn:
+        saved_plan = save_meal_plan_snapshot(conn, user["id"], plan, duration, start_date)
+    return {"plan": saved_plan}
 
 
 # Suggest only food preferences and meal times the user chose to share
