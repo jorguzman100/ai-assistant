@@ -90,7 +90,7 @@ function displayValue(value: number | string | null, unit: UnitPreference, kind?
   return Number(shown.toFixed(1)).toString()
 }
 
-// Load profile data, save edits through the backend, and render the prototype sections
+// Load the saved profile and render its editable sections
 function HealthProfile({ onDataChanged, onNavigate, profileSection }: HealthProfileProps) {
   const [data, setData] = useState<ApiObject | null>(null)
   const [form, setForm] = useState<ProfileForm | null>(null)

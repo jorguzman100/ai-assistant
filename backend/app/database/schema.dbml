@@ -1,4 +1,4 @@
-// Complete schema for MVP1
+// Describe the PostgreSQL tables used by WellnessAI
 
 Project wellnessai_wellness_platform {
   database_type: 'PostgreSQL'

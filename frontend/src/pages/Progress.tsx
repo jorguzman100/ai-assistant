@@ -91,7 +91,7 @@ function NutritionPeriodComparison({ current, previous, targets }: { current: Ap
   </div>
 }
 
-// Load the same Chart.js browser build used by the prototype
+// Load the Chart.js browser build used by the app
 
 function Progress({ dataVersion, onDataChanged }: ProgressProps) {
   const [data, setData] = useState<ProgressData | null>(null)
@@ -334,7 +334,7 @@ function Progress({ dataVersion, onDataChanged }: ProgressProps) {
     return null
   }
 
-  // Keep the prototype's Chart.js chart types, labels, targets, and colors
+  // Use the app chart types, labels, targets, and colors
   useEffect(() => {
     const Chart = chartLibrary()
     if (!chartReady || !Chart || !data) return

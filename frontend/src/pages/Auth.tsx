@@ -8,7 +8,7 @@ import type { ApiObject, AuthErrors, AuthProps, AuthValues, SessionData } from '
 const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 
 
-// Score passwords for the prototype's four-part strength meter
+// Score passwords for the four-part strength meter
 function passwordScore(value: string) {
   let score = 0
   if (value.length >= 8) score += 1

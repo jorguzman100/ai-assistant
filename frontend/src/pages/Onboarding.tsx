@@ -225,7 +225,7 @@ export default function Onboarding({ onComplete, onSignOut }: OnboardingProps) {
     }
   }
 
-  // Save the completed profile and enabled goals before opening the dashboard placeholder
+  // Save the completed profile and enabled goals before opening the dashboard
   async function finishOnboarding() {
     const data = { ...wizardData }
     const requiredProfileFields: Array<[string, number]> = [['age', 0], ['gender', 0], ['height_cm', 1], ['weight_kg', 1], ['endurance_run_minutes', 3], ['endurance_walk_minutes', 3], ['strength_pushups', 3], ['strength_squats', 3]]
@@ -335,7 +335,7 @@ export default function Onboarding({ onComplete, onSignOut }: OnboardingProps) {
     })
   }
 
-  // Add a custom chip using the same normalized value format as the prototype
+  // Keep custom preferences in the format expected by the profile schema
   function addCustomWizardChip(field: string) {
     const value = customChips[field].trim().toLowerCase().replace(/\s+/g, '_')
     if (!value) return
@@ -343,7 +343,7 @@ export default function Onboarding({ onComplete, onSignOut }: OnboardingProps) {
     setCustomChips((current) => ({ ...current, [field]: '' }))
   }
 
-  // Render the active step using the prototype's fields and class names
+  // Render the active onboarding step and its matching fields
   function renderWizard() {
     const step = wizardSteps[currentStep]
     const unit = wizardData.unit_preference

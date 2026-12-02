@@ -23,7 +23,7 @@ ACHIEVEMENT_DEFINITIONS = [
 ]
 
 
-# Keep the raw SQL aligned with the prototype schema
+# Create the PostgreSQL tables used by the app
 SCHEMA_SQL = """
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
 

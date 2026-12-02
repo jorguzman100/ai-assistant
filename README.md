@@ -39,9 +39,8 @@ The backend calculates values such as BMI, wellness score, and goal progress. AI
 
 ### ✅ Prerequisites
 
-- Docker Desktop or Docker Engine with Compose for the Docker setup
+- Docker Desktop with Compose v2 on Windows or macOS, or Docker Engine with the Compose v2 plugin on Linux; the app runs in Linux containers on all three
 - Python, Node.js, and PostgreSQL only if you choose the manual setup
-- AI provider credentials only for AI-generated recipes, meal plans, or insights
 
 ### 🐳 Run With Docker
 
@@ -52,7 +51,7 @@ The backend calculates values such as BMI, wellness score, and goal progress. AI
    docker compose up --build
    ```
 
-2. Compose reads the tracked `.env.example` defaults. A project-root `.env` file is optional and overrides those defaults. Add an AI provider key there only if you want AI-generated content or insights.
+2. Compose reads the tracked `.env.example` defaults. A project-root `.env` file is optional and overrides those defaults.
 
 3. Wait for the green terminal message `WellnessAI Frontend ready — open https://localhost:5173/`, then open `https://localhost:5173`. Compose starts the frontend only after the backend has completed startup and passed its readiness check.
 
@@ -71,7 +70,8 @@ The backend calculates values such as BMI, wellness score, and goal progress. AI
 
 **Choose how to sign in**
 
-- **Email and password:** Use the demo account above. No API key or provider setup is needed.
+- **Email and password:** Sign in with the demo account above.
+- **AI features:** Provider options, setup, and keyless use are described in [Prompt Strategy And Model Choices](#-prompt-strategy-and-model-choices).
 - **Google or GitHub:** Optional. Set up the provider below before using its sign-in button.
 
 
@@ -310,9 +310,11 @@ The React and TypeScript frontend calls the FastAPI backend. FastAPI validates r
 | Nutrition | Ingredient profiles store macros and micronutrients; recipe nutrition is calculated from included catalog ingredients and standardized quantities |
 | Search | 1536-dimensional `text-embedding-3-small` vectors are stored with catalog records; exact restrictions and numeric filters run before vector relevance ranking |
 | Meal plans | Plan metadata and dated meal slots are stored with versions; shopping lists reference a selected plan or meal |
-| Community feedback | Reviews have pending, approved, and rejected states; moderated high-rated recipes can receive retrieval priority and verified highlighting |
+| Community feedback | Member reviews and ratings are stored; ratings of 4 or higher can boost recipes in semantic search |
 
 Catalog quantities use grams for solids and milliliters for liquids. Energy uses kilocalories and durations use minutes. The eight tracked micronutrients are iron, vitamin D, vitamin B12, calcium, magnesium, potassium, omega-3, and vitamin C. Source and assumption labels distinguish estimated values from sourced values. Enhanced recipe and meal-plan fields are nullable; the app leaves them empty until a documented source or calculation exists.
+
+Recipe content comes from [UniTools World Recipes](https://theunitools.com/en/data) under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). Ingredient nutrition uses [USDA FoodData Central](https://fdc.nal.usda.gov/) under [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) when a matching record is available. Unmatched ingredients use labeled AI estimates or catalog proxies; each ingredient keeps its nutrition source label.
 
 ## 🧠 Prompt Strategy And Model Choices
 
@@ -322,9 +324,18 @@ Meal-plan generation uses three sequential prompts: assess saved profile and tar
 
 Meal-plan examples use the first retrieved breakfast and dinner recipes when those meal types are available. They demonstrate the required response shape and use eligible catalog IDs without introducing a recipe that retrieval did not return.
 
-Generation defaults try the configured free providers before the optional paid OpenAI fallback, keeping local calls cost-conscious. The generation models are used for structured recipe and plan content and for text-only nutrition explanations; Python calculates every nutrition value. The embedding model is separate and fixed at `text-embedding-3-small` with 1536 dimensions so stored recipe and ingredient vectors remain compatible across retrieval calls.
+The provider defaults target fast responses and valid structured output for interactive recipe and plan requests. Each provider has a different role in the fallback chain:
 
-The configured generation order is Groq, OpenRouter, Gemini, then OpenAI when `PAID_AI_FALLBACK_ENABLED=true`. Defaults are `openai/gpt-oss-20b`, `openrouter/free`, `gemini-3.5-flash-lite`, and `gpt-4o-mini`; environment variables can override them. Provider calls require valid credentials and depend on provider availability; configuration alone does not guarantee a successful call. Catalog embeddings use OpenAI `text-embedding-3-small` at 1536 dimensions, with OpenRouter attempted for the same model if the direct request fails.
+- **Groq — `openai/gpt-oss-20b`:** Fast inference with reasoning, function calling, and JSON schema support makes it a good first choice for responsive, structured requests.
+- **OpenRouter — `openrouter/free`:** Routes to a currently available free model that supports the request's features, adding another free route without locking the app to one model. The selected model's quality and speed can vary.
+- **Gemini — `gemini-3.5-flash-lite`:** A lightweight, high-throughput model suited to keeping routine recipe and plan requests responsive.
+- **OpenAI — `gpt-4o-mini`:** The optional paid fallback provides fast, cost-efficient responses with function calling and structured output when free-tier providers are limited.
+
+When a provider is rate-limited or unavailable, the request continues to the next configured provider. The backend validates provider output, and Python calculates nutrition values.
+
+OpenAI `gpt-4o-mini` is the optional paid fallback. To reduce interruptions when free-tier limits are reached, copy `.env.example` to `.env`, add an `OPENAI_API_KEY`, and set `PAID_AI_FALLBACK_ENABLED=true`. Without a provider key, users can still browse the seeded catalog and use the profile, meal plans, and nutrition tracking; AI actions explain that a provider is not configured. Provider availability still depends on each service. Model names can be changed through environment variables.
+
+The embedding model is separate and fixed at `text-embedding-3-small` with 1536 dimensions so stored recipe and ingredient vectors remain compatible across retrieval calls. Catalog embeddings try OpenAI first, then OpenRouter for the same model if the direct request fails.
 
 ## 🛟 Validation And Error Handling
 
@@ -335,6 +346,8 @@ The backend validates request fields, recipe structure, allowed catalog ingredie
 | Flow | Extra benefit | Why it helps |
 | --- | --- | --- |
 | AI | Configurable provider chain | Groq, OpenRouter, and Gemini are attempted before optional OpenAI fallback; runtime availability depends on credentials and provider responses |
+| Dockerization | One-command local setup | Docker Compose builds the frontend and backend and starts PostgreSQL and Mailpit with persistent database storage |
 | Email | Safer email testing | Preview verification, password-reset, and export emails locally in Mailpit before enabling real inbox delivery with SMTP |
-| Community recipes | Reviewed catalog | User reviews pass through moderation; approved high-rated recipes can receive retrieval priority and verified highlighting |
-| Nutrition data | Expanded analysis | Ingredient and recipe records include eight labeled micronutrients; additional recipe and plan schema fields remain nullable until supported by evidence |
+| Micronutrients | Ingredient-level nutrition detail | Tracks iron, vitamin D, vitamin B12, calcium, magnesium, potassium, omega-3, and vitamin C with source labels |
+| Enhanced nutritional data | Extended recipe and meal-plan schema | Includes glycemic index, antioxidant profile, nutrient density, processing level, environmental impact, satiety, plan balance, diversity, micronutrient coverage, weekly trends, and sustainability fields; values remain nullable until supported by data |
+| Community-driven RAG | Community ratings guide recipe retrieval | Ratings of 4 or higher boost reviewed recipes in semantic search |

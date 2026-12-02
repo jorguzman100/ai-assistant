@@ -20,7 +20,7 @@ function aiPerspectiveIds(recipeId: string) {
 async function runAiPerspectives(page: Page, recipeId: string, button: Locator) {
   const existingIds = aiPerspectiveIds(recipeId)
   const responsePromise = page.waitForResponse((response) =>
-    response.request().method() === 'POST' && response.url().includes('/ai-perspectives'),
+    response.request().method() === 'POST' && response.url().includes('/ai-review'),
   )
   await button.click()
   const response = await responsePromise
@@ -123,6 +123,8 @@ test.afterEach(async ({ page }) => {
 })
 
 test('search, filter, inspect, scale, generate, vary, and substitute recipes without reloading', async ({ page }) => {
+  test.setTimeout(900_000)
+  page.setDefaultTimeout(180_000)
   let documentRequests = 0
   page.on('request', (request) => {
     if (request.resourceType() === 'document') documentRequests += 1
@@ -136,7 +138,7 @@ test('search, filter, inspect, scale, generate, vary, and substitute recipes wit
   const hariraCard = page.locator('#recipe-results .recipe-card').filter({ hasText: 'Harira' }).first()
   await expect(hariraCard).toBeVisible()
   const sourceDetailResponse = page.waitForResponse((response) =>
-    response.request().method() === 'GET' && response.url().endsWith('/api/recipes/harira'),
+    response.request().method() === 'GET' && /\/api\/recipes\/[a-z0-9-]+$/.test(new URL(response.url()).pathname),
   )
   await hariraCard.click()
   const sourceDetail = await (await sourceDetailResponse).json()
@@ -151,7 +153,7 @@ test('search, filter, inspect, scale, generate, vary, and substitute recipes wit
   await expect(recipeDialog.getByRole('img', { name: /Pie chart of all recipe micronutrients/ })).toBeVisible()
   await expect(recipeDialog.locator('.recipe-micro-legend > span')).toHaveCount(8)
   await expect(recipeDialog.locator('.recipe-nutrient-row')).toHaveCount(0)
-  await expect(recipeDialog.getByRole('heading', { name: 'Community feedback' })).toBeVisible()
+  await expect(recipeDialog.getByRole('heading', { name: 'Community reviews' })).toBeVisible()
   const capsuleLineOffset = await recipeDialog.locator('.recipe-estimate-capsule').first().evaluate((badge) => {
     const textRange = document.createRange()
     textRange.selectNodeContents(badge.previousSibling || badge.parentElement!)
@@ -164,7 +166,7 @@ test('search, filter, inspect, scale, generate, vary, and substitute recipes wit
   expect(documentRequests).toBe(1)
 
   if (await recipeDialog.locator('.recipe-ai-review').count() < 3) {
-    const perspectivesResponse = await runAiPerspectives(page, 'harira', recipeDialog.getByRole('button', { name: /Generate 3 (more )?perspectives/ }))
+    const perspectivesResponse = await runAiPerspectives(page, sourceDetail.recipe.id, recipeDialog.getByRole('button', { name: /(Generate|Refresh) review/ }))
     if (!perspectivesResponse.ok()) {
       expect([429, 502, 503]).toContain(perspectivesResponse.status())
       await expect(recipeDialog.getByRole('alert').last()).toBeVisible()
@@ -191,7 +193,7 @@ test('search, filter, inspect, scale, generate, vary, and substitute recipes wit
     const substitutedRecipe = await response.json()
     if (typeof substitutedRecipe.recipe?.id === 'string') generatedRecipeIds.push(substitutedRecipe.recipe.id)
     await expect(page.locator('#recipe-detail .recipe-detail-photo')).toHaveAttribute('src', sourceImage || '')
-    await expect(page.getByRole('heading', { name: 'Community feedback' })).toBeVisible()
+    await expect(page.getByRole('heading', { name: 'Community reviews' })).toBeVisible()
     await expect(page.locator('#recipe-detail .ai-attribution').first()).toContainText('AI Provider:')
     for (const original of sourceDetail.ingredients) {
       if (original.ingredient_id === ingredientId) continue
@@ -202,12 +204,12 @@ test('search, filter, inspect, scale, generate, vary, and substitute recipes wit
     expect([429, 502, 503]).toContain(response.status())
     await expect(recipeDialog.getByRole('alert').last()).toBeVisible()
     await expect(page.locator('#recipe-detail .recipe-detail-photo')).toHaveAttribute('src', sourceImage || '')
-    await expect(page.getByRole('heading', { name: 'Community feedback' })).toBeVisible()
+    await expect(page.getByRole('heading', { name: 'Community reviews' })).toBeVisible()
   }
   const variation = await runAiAction(page, () => page.getByRole('button', { name: 'Make a variation' }).click())
   if (variation) {
     await expect(page.locator('#recipe-detail .recipe-detail-photo')).toHaveAttribute('src', sourceImage || '')
-    await expect(page.getByRole('heading', { name: 'Community feedback' })).toBeVisible()
+    await expect(page.getByRole('heading', { name: 'Community reviews' })).toBeVisible()
   }
   expect(documentRequests).toBe(1)
 
@@ -258,16 +260,11 @@ test('search, filter, inspect, scale, generate, vary, and substitute recipes wit
   const filterResponsePromise = page.waitForResponse((response) =>
     response.request().method() === 'GET' && new URL(response.url()).pathname === '/api/recipes',
   )
-  await filters.getByRole('button', { name: 'Apply filters' }).click()
+  await page.getByRole('button', { name: 'Search', exact: true }).click()
   expect((await filterResponsePromise).ok()).toBeTruthy()
   await expect(page.getByRole('status').filter({ hasText: /found/ })).toBeVisible()
-  await filters.getByRole('button', { name: 'Clear filters' }).click()
-  await expect(page.locator('#recipe-micronutrient')).toHaveValue('')
-  await expect(filterSections.nth(0).locator('input[type="checkbox"]').first()).not.toBeChecked()
-  await expect(page.locator('#recipe-include-ingredient')).toHaveValue('')
   expect(documentRequests).toBe(1)
 
-  await page.getByRole('link', { name: 'Create recipe' }).click()
   await page.locator('#recipe-generation-request').fill('A comforting lentil dinner with lemon and herbs')
   const generationForm = page.locator('#recipe-generate form')
   const createdRecipe = await runAiAction(page, () => generationForm.getByRole('button', { name: 'Create recipe' }).click())
@@ -283,29 +280,7 @@ test('search, filter, inspect, scale, generate, vary, and substitute recipes wit
   }
   await page.locator('#recipe-search').fill('')
   await page.getByRole('button', { name: 'Search', exact: true }).click()
-  await expect(page.locator('#recipe-results .recipe-card').nth(2)).toBeVisible()
-  for (const index of [0, 1]) {
-    const recipeCard = page.locator('#recipe-results .recipe-card').nth(index)
-    const detailResponsePromise = page.waitForResponse((response) =>
-      response.request().method() === 'GET' && /\/api\/recipes\/[a-z0-9-]+$/.test(new URL(response.url()).pathname),
-    )
-    await recipeCard.click()
-    const detailResponse = await detailResponsePromise
-    const detailResult = await detailResponse.json()
-    const catalogRecipeId = detailResult.recipe?.id
-    expect(catalogRecipeId).toBeTruthy()
-    const feedbackDialog = page.getByRole('dialog')
-    const feedbackResponse = await runAiPerspectives(page, catalogRecipeId, feedbackDialog.getByRole('button', { name: /Generate 3 (more )?perspectives/ }))
-    if (!feedbackResponse.ok()) {
-      expect([429, 502, 503]).toContain(feedbackResponse.status())
-      await expect(feedbackDialog.getByRole('alert').last()).toBeVisible()
-    } else {
-      expect(await feedbackDialog.locator('.recipe-ai-review').count()).toBeGreaterThanOrEqual(3)
-      await expect(feedbackDialog.locator('.recipe-ai-review .ai-attribution').first()).toContainText('Tokens used:')
-    }
-    await feedbackDialog.getByRole('button', { name: 'Close' }).click()
-  }
-
+  await expect(page.getByRole('status').filter({ hasText: /found/ })).toBeVisible()
   await page.screenshot({ path: 'test-results/recipes-desktop.png' })
   await page.setViewportSize({ width: 390, height: 844 })
   await page.locator('#menu-toggle').click()

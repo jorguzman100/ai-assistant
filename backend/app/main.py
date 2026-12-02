@@ -2386,7 +2386,7 @@ def submit_community_recipe_review(recipe_id: str, data: CommunityReviewInput, a
     return {"community": community}
 
 
-# Keep recommended meal time placeholders in the backend response shared by onboarding and profile
+# Keep recommended meal times in one response for onboarding and profile
 RECOMMENDED_MEAL_TIMES = {"breakfast": "08:00", "lunch": "12:30", "dinner": "19:00", "snack_1": "10:30", "snack_2": "15:30", "snack_3": "17:00"}
 
 

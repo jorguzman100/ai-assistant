@@ -1,3 +1,4 @@
+/* Shared dark theme styles for app pages, forms, and responsive layouts */
 :root,
 [data-theme="dark"] {
   --bg: #0a0e1a;
