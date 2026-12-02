@@ -481,6 +481,12 @@ CREATE TABLE IF NOT EXISTS recipes (
     source_attribution text NOT NULL,
     source_nutrition_per_serving jsonb,
     calculated_nutrition_per_serving jsonb,
+    glycemic_index numeric(5,2),
+    antioxidant_profile jsonb,
+    nutrient_density_score numeric(5,2),
+    processing_level text,
+    environmental_impact jsonb,
+    satiety_index numeric(5,2),
     assumptions jsonb NOT NULL DEFAULT '{}'::jsonb,
     embedding vector(1536),
     embedding_model text,
@@ -493,6 +499,12 @@ CREATE TABLE IF NOT EXISTS recipes (
 );
 
 ALTER TABLE recipes ADD COLUMN IF NOT EXISTS calculated_nutrition_per_serving jsonb;
+ALTER TABLE recipes ADD COLUMN IF NOT EXISTS glycemic_index numeric(5,2);
+ALTER TABLE recipes ADD COLUMN IF NOT EXISTS antioxidant_profile jsonb;
+ALTER TABLE recipes ADD COLUMN IF NOT EXISTS nutrient_density_score numeric(5,2);
+ALTER TABLE recipes ADD COLUMN IF NOT EXISTS processing_level text;
+ALTER TABLE recipes ADD COLUMN IF NOT EXISTS environmental_impact jsonb;
+ALTER TABLE recipes ADD COLUMN IF NOT EXISTS satiety_index numeric(5,2);
 ALTER TABLE recipes ADD COLUMN IF NOT EXISTS assumptions jsonb NOT NULL DEFAULT '{}'::jsonb;
 ALTER TABLE recipes ADD COLUMN IF NOT EXISTS embedding vector(1536);
 ALTER TABLE recipes ADD COLUMN IF NOT EXISTS embedding_model text;
@@ -609,8 +621,19 @@ CREATE TABLE IF NOT EXISTS meal_plans (
     duration text NOT NULL CHECK (duration IN ('daily', 'weekly')),
     start_date date NOT NULL,
     plan_data jsonb NOT NULL,
+    nutritional_balance_score numeric(5,2),
+    diversity_index numeric(5,2),
+    micronutrient_coverage jsonb,
+    weekly_trends jsonb,
+    sustainability_metrics jsonb,
     created_at timestamptz NOT NULL DEFAULT now()
 );
+
+ALTER TABLE meal_plans ADD COLUMN IF NOT EXISTS nutritional_balance_score numeric(5,2);
+ALTER TABLE meal_plans ADD COLUMN IF NOT EXISTS diversity_index numeric(5,2);
+ALTER TABLE meal_plans ADD COLUMN IF NOT EXISTS micronutrient_coverage jsonb;
+ALTER TABLE meal_plans ADD COLUMN IF NOT EXISTS weekly_trends jsonb;
+ALTER TABLE meal_plans ADD COLUMN IF NOT EXISTS sustainability_metrics jsonb;
 
 CREATE INDEX IF NOT EXISTS meal_plans_user_created_idx ON meal_plans (user_id, created_at DESC);
 
@@ -618,12 +641,15 @@ CREATE TABLE IF NOT EXISTS meal_plan_shopping_lists (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     plan_id uuid NOT NULL REFERENCES meal_plans(id) ON DELETE CASCADE,
-    scope text NOT NULL CHECK (scope IN ('plan', 'meal')),
+    scope text NOT NULL CHECK (scope IN ('plan', 'day', 'meal')),
     scope_key text NOT NULL,
     list_data jsonb NOT NULL,
     updated_at timestamptz NOT NULL DEFAULT now(),
     UNIQUE (user_id, plan_id, scope_key)
 );
+
+ALTER TABLE meal_plan_shopping_lists DROP CONSTRAINT IF EXISTS meal_plan_shopping_lists_scope_check;
+ALTER TABLE meal_plan_shopping_lists ADD CONSTRAINT meal_plan_shopping_lists_scope_check CHECK (scope IN ('plan', 'day', 'meal'));
 
 CREATE INDEX IF NOT EXISTS meal_plan_shopping_lists_user_plan_idx ON meal_plan_shopping_lists (user_id, plan_id);
     """

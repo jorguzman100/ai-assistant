@@ -486,6 +486,12 @@ Table recipes {
   source_attribution text [not null]
   source_nutrition_per_serving jsonb
   calculated_nutrition_per_serving jsonb [note: 'Python-calculated per-serving calories, macros, and eight requested micronutrients']
+  glycemic_index numeric(5,2)
+  antioxidant_profile jsonb [note: 'polyphenols, flavonoids, and carotenoids']
+  nutrient_density_score numeric(5,2)
+  processing_level text
+  environmental_impact jsonb [note: 'carbon_footprint and water_usage']
+  satiety_index numeric(5,2)
   assumptions jsonb [not null, default: `'{}'::jsonb`, note: 'Labeled estimated cook times and inferred dietary tags']
   image_url text
   image_author text
@@ -578,6 +584,11 @@ Table meal_plans {
   duration text [not null, note: 'daily | weekly']
   start_date date [not null]
   plan_data jsonb [not null, note: 'Meal slots, selected catalog recipe IDs, alternatives, ISO 8601 times, and Python-calculated nutrition']
+  nutritional_balance_score numeric(5,2)
+  diversity_index numeric(5,2)
+  micronutrient_coverage jsonb [note: 'percentage, deficiencies, and excess']
+  weekly_trends jsonb [note: 'protein_consistency, fiber_trend, and sugar_trend']
+  sustainability_metrics jsonb [note: 'plant_to_animal_ratio and seasonal_ingredient_percentage']
   created_at timestamptz [not null, default: `now()`]
   indexes {
     (user_id, created_at)
@@ -588,7 +599,7 @@ Table meal_plan_shopping_lists {
   id uuid [pk, default: `gen_random_uuid()`]
   user_id uuid [not null, ref: > users.id]
   plan_id uuid [not null, ref: > meal_plans.id]
-  scope text [not null, note: 'plan | meal']
+  scope text [not null, note: 'plan | day | meal']
   scope_key text [not null, note: 'Unique list source within the saved plan']
   list_data jsonb [not null, note: 'Catalog-derived ingredient quantities with user adjustments and exclusions']
   updated_at timestamptz [not null, default: `now()`]

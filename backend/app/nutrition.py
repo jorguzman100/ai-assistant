@@ -68,7 +68,7 @@ def calculate_ingredient_nutrition(conn, ingredient_lines, base_servings, servin
     for line_number, line in enumerate(ingredient_lines, start=1):
         ingredient_id = line['ingredient_id']
         ingredient = profiles[ingredient_id]
-        name = ingredient['name']
+        name = line.get('name') or ingredient['name']
         if line.get('quantity_metric') is None or line.get('unit_metric') not in {'g', 'ml'}:
             raise NutritionDataIncomplete(f'Quantity is unresolved for {name}')
         quantity = Decimal(str(line['quantity_metric']))
@@ -77,6 +77,11 @@ def calculate_ingredient_nutrition(conn, ingredient_lines, base_servings, servin
         grams = ingredient_grams(quantity, unit, profile)
         if grams is None:
             raise NutritionDataIncomplete(f'Quantity is unresolved for {name}')
+        # Scale the catalog's dry rice profile to the cooked weight before summing nutrients
+        if 'cooked rice' in name.casefold():
+            raw_calories = (profile.get('nutrition_per_100g') or {}).get('calories', {}).get('amount')
+            if raw_calories:
+                grams *= Decimal('130') / Decimal(str(raw_calories))
         quantity_status = line.get('quantity_status', 'assumed')
         if quantity_status == 'assumed' or (unit == 'ml' and profile.get('density_source') != 'USDA FoodData Central'):
             assumed_quantity_lines.append({
@@ -141,7 +146,7 @@ def calculate_recipe_nutrition(conn, recipe_id, servings=None):
     if recipe is None:
         raise ValueError('Recipe was not found')
     rows = conn.execute(
-        'SELECT line_number, ingredient_id, quantity_metric, unit_metric, quantity_status, note, included_in_nutrition '
+        'SELECT line_number, ingredient_id, name, quantity_metric, unit_metric, quantity_status, note, included_in_nutrition '
         'FROM recipe_ingredients WHERE recipe_id = %s ORDER BY line_number',
         (recipe_id,),
     ).fetchall()

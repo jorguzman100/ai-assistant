@@ -121,10 +121,104 @@ def allergen_display_label(tags, status):
     return "No listed allergens identified from ingredient wording — product label and cross-contact not checked"
 
 
-# Import the complete recipe and ingredient catalog from its single seed file
+# Seed the catalog and refresh changed nutrition inputs without rebuilding its vectors
 def seed_recipe_catalog():
     recipe_data = json.loads((DATA_FOLDER / "recipes.json").read_text(encoding="utf-8"))
     source_recipes = recipe_data["recipes"]
+    with get_conn() as conn:
+        existing_catalog = conn.execute(
+            "SELECT EXISTS (SELECT 1 FROM recipes) OR EXISTS (SELECT 1 FROM ingredients) AS has_catalog"
+        ).fetchone()
+        if existing_catalog["has_catalog"]:
+            recipes_by_id = {recipe["slug"]: recipe for recipe in source_recipes}
+            refresh_recipe_ids = set()
+            corrected_ingredient_ids = []
+            profile_corrections = {
+                ingredient["id"]: {
+                    "nutrition_per_100g": ingredient["nutrition_per_100g"],
+                    "density_g_per_ml": ingredient["density_g_per_ml"],
+                    "density_source": ingredient["density_source"],
+                    "profile_source": ingredient["profile_source"],
+                    "profile_note": ingredient["profile_note"],
+                }
+                for ingredient in recipe_data.get("ingredients", [])
+                if (ingredient.get("profile_note") or "").startswith("Catalog nutrition correction:")
+            }
+            stored_profiles = conn.execute(
+                "SELECT id, nutrition_profile FROM ingredients WHERE id = ANY(%s)",
+                (list(profile_corrections),),
+            ).fetchall() if profile_corrections else []
+            for stored in stored_profiles:
+                profile_values = profile_corrections[stored["id"]]
+                current_profile = dict(stored["nutrition_profile"] or {})
+                if any(current_profile.get(key) != value for key, value in profile_values.items()):
+                    current_profile.update(profile_values)
+                    conn.execute(
+                        "UPDATE ingredients SET nutrition_profile = %s, updated_at = now() WHERE id = %s",
+                        (Jsonb(current_profile), stored["id"]),
+                    )
+                    corrected_ingredient_ids.append(stored["id"])
+            if corrected_ingredient_ids:
+                affected_recipes = conn.execute(
+                    "SELECT DISTINCT recipe_id FROM recipe_ingredients WHERE ingredient_id = ANY(%s) AND included_in_nutrition",
+                    (corrected_ingredient_ids,),
+                ).fetchall()
+                refresh_recipe_ids.update(row["recipe_id"] for row in affected_recipes)
+            for recipe in source_recipes:
+                for line_number, ingredient in enumerate(recipe.get("ingredients", []), start=1):
+                    note = ingredient.get("note")
+                    note = note.get("en") if isinstance(note, dict) else note
+                    if not note or not note.startswith("Catalog nutrition correction:"):
+                        continue
+                    updated = conn.execute(
+                        "UPDATE recipe_ingredients AS stored SET ingredient_id = %s, name = %s, quantity_metric = %s, "
+                        "unit_metric = %s, quantity_status = %s, note = %s, included_in_nutrition = %s "
+                        "WHERE stored.recipe_id = %s AND stored.line_number = %s AND "
+                        "ROW(stored.ingredient_id, stored.name, stored.quantity_metric, stored.unit_metric, stored.quantity_status, stored.note, stored.included_in_nutrition) "
+                        "IS DISTINCT FROM ROW(%s, %s, %s, %s, %s, %s, %s)",
+                        (
+                            ingredient["id"], ingredient.get("name", {}).get("en", ingredient["id"]),
+                            ingredient.get("quantity_metric"), ingredient.get("unit_metric"),
+                            ingredient.get("quantity_status", "assumed"), note,
+                            ingredient.get("included_in_nutrition", True), recipe["slug"], line_number,
+                            ingredient["id"], ingredient.get("name", {}).get("en", ingredient["id"]),
+                            ingredient.get("quantity_metric"), ingredient.get("unit_metric"),
+                            ingredient.get("quantity_status", "assumed"), note,
+                            ingredient.get("included_in_nutrition", True),
+                        ),
+                    )
+                    if updated.rowcount:
+                        refresh_recipe_ids.add(recipe["slug"])
+            for recipe_id in refresh_recipe_ids:
+                nutrition = save_recipe_nutrition(conn, recipe_id)
+                recipe = recipes_by_id[recipe_id]
+                diets = set(recipe.get("diets", [])) - {"keto", "low-carb", "high-protein"}
+                sources = dict((recipe.get("assumptions") or {}).get("dietary_tag_sources", {}))
+                for tag in ("keto", "low-carb", "high-protein"):
+                    sources.pop(tag, None)
+                carbs = nutrition["per_serving"]["carbs"]
+                protein = nutrition["per_serving"]["protein"]
+                if carbs <= 10:
+                    diets.add("keto")
+                    sources["keto"] = "Python-calculated total carbohydrates at or below 10 g per serving."
+                if carbs <= 20:
+                    diets.add("low-carb")
+                    sources["low-carb"] = "Python-calculated total carbohydrates at or below 20 g per serving."
+                if protein >= 20:
+                    diets.add("high-protein")
+                    sources["high-protein"] = "Python-calculated protein at or above 20 g per serving."
+                if not diets:
+                    diets.add("flexitarian")
+                    sources["flexitarian"] = "AI-suggested broad fallback because no narrower tag met the available-data rules."
+                current = conn.execute("SELECT assumptions FROM recipes WHERE id = %s", (recipe_id,)).fetchone()
+                assumptions = dict(current["assumptions"] or {})
+                assumptions["dietary_tag_sources"] = sources
+                conn.execute(
+                    "UPDATE recipes SET dietary_tags = %s, assumptions = %s, updated_at = now() WHERE id = %s",
+                    (sorted(diets), Jsonb(assumptions), recipe_id),
+                )
+            return
+
     source_ingredients = recipe_data.get("ingredients", [])
     required_nutrients = set(recipe_data["nutrition_profile_fields"])
     allowed_diets = {
@@ -298,31 +392,6 @@ def seed_recipe_catalog():
             )
 
         load_catalog_embeddings(conn, recipe_data, ingredient_metadata)
-
-# Use only these account tables when clearing the previous demo timeline
-def clear_demo_data(conn, user_id):
-    conn.execute("DELETE FROM goal_milestones WHERE goal_id IN (SELECT id FROM goals WHERE user_id = %s)", (user_id,))
-    for table in (
-        "user_achievements",
-        "goal_history",
-        "health_profile_history",
-        "health_metrics",
-        "meal_plans",
-        "nutrition_logs",
-        "activity_logs",
-        "habit_logs",
-        "consent_records",
-        "settings_history",
-        "ai_recommendations",
-        "ai_insights",
-        "refresh_tokens",
-        "auth_tokens",
-        "goals",
-        "health_profiles",
-        "privacy_settings",
-    ):
-        conn.execute(f"DELETE FROM {table} WHERE user_id = %s", (user_id,))
-
 
 # Remember table rows so generated timestamps can match their simulated event dates
 def capture_seed_rows(user_id):
@@ -560,25 +629,19 @@ def seed_demo_community_review(user_id):
         )
 
 
-# Recreate Ana's profile and timeline through the live endpoint handler functions
+# Seed Ana's profile and history only when her account is not already in the database
 def seed_demo_user():
     from app import main
 
     with get_conn() as conn:
         user = conn.execute("SELECT id FROM users WHERE email = %s", (DEMO_EMAIL,)).fetchone()
         if user:
-            user_id = user["id"]
-            clear_demo_data(conn, user_id)
-            conn.execute(
-                "UPDATE users SET email_verified = true, password_hash = %s, display_name = %s, unit_preference = 'metric', created_at = %s, updated_at = %s, last_login_at = NULL WHERE id = %s",
-                (main.password_hasher.hash(DEMO_PASSWORD), encrypt_value("Ana Rivera"), datetime(2026, 10, 1, tzinfo=timezone.utc), datetime(2026, 10, 1, tzinfo=timezone.utc), user_id),
-            )
-        else:
-            user = conn.execute(
-                "INSERT INTO users (email, email_verified, password_hash, display_name, unit_preference, created_at, updated_at) VALUES (%s, true, %s, %s, 'metric', %s, %s) RETURNING id",
-                (DEMO_EMAIL, main.password_hasher.hash(DEMO_PASSWORD), encrypt_value("Ana Rivera"), datetime(2026, 10, 1, tzinfo=timezone.utc), datetime(2026, 10, 1, tzinfo=timezone.utc)),
-            ).fetchone()
-            user_id = user["id"]
+            return
+        user = conn.execute(
+            "INSERT INTO users (email, email_verified, password_hash, display_name, unit_preference, created_at, updated_at) VALUES (%s, true, %s, %s, 'metric', %s, %s) RETURNING id",
+            (DEMO_EMAIL, main.password_hasher.hash(DEMO_PASSWORD), encrypt_value("Ana Rivera"), datetime(2026, 10, 1, tzinfo=timezone.utc), datetime(2026, 10, 1, tzinfo=timezone.utc)),
+        ).fetchone()
+        user_id = user["id"]
 
     authorization = f"Bearer {main.create_access_token({'id': user_id, 'email': DEMO_EMAIL})}"
     onboarding_time = datetime(2026, 10, 1, 8, tzinfo=timezone.utc)

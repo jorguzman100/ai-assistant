@@ -130,7 +130,7 @@ NUTRITION_PREFERENCE_SCHEMA = {
     "required": ["dietary_preferences", "cuisine_preferences", "meals_per_day", "snacks_per_day", "preferred_meal_times"],
     "additionalProperties": False,
 }
-RECIPE_PROMPT = """Follow the requested recipe task and ground the result in the retrieved catalog recipes. Use only ingredient IDs in the supplied eligible ingredient list. Quantities must be positive and use grams for solids or milliliters for liquids. For a substitution, replace only the requested ingredient and preserve the other ingredient IDs and quantities. Before returning the recipe, call calculate_recipe_nutrition with the complete ingredient list and serving count. Use the returned database calculation without changing ingredient IDs, amounts, servings, or nutrition. Never include an ingredient outside the eligible list or conflict with the supplied restrictions. Return the final recipe object only."""
+RECIPE_PROMPT = """Follow the requested recipe task and ground the result in the retrieved catalog recipes. Use only ingredient IDs in the supplied eligible ingredient list. Quantities must be positive and use grams for solids or milliliters for liquids. For a substitution, replace only the requested ingredient and preserve the other ingredient IDs and quantities. Before returning the recipe, call calculate_recipe_nutrition with the complete ingredient list and serving count. Use the returned database calculation without changing ingredient IDs, amounts, servings, or nutrition. In each preparation step, list ingredient IDs from the final calculated ingredient list, not ingredient names. Never include an ingredient outside the eligible list or conflict with the supplied restrictions. Return the final recipe object only."""
 RECIPE_RESPONSE_SCHEMA = {
     "type": "object",
     "properties": {
@@ -223,10 +223,10 @@ MEAL_PLAN_NUTRITION_TOOL = {
                     "items": {
                         "type": "object",
                         "properties": {
-                            "slot_key": {"type": "string"},
-                            "recipe_id": {"type": "string"},
-                            "alternative_recipe_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 2},
-                            "reason": {"type": "string", "minLength": 1, "maxLength": 300},
+                            "slot_key": {"type": "string", "description": "Copy this exact slot key from the supplied meal plan slot"},
+                            "recipe_id": {"type": "string", "description": "Use one exact catalog recipe ID offered for this meal type"},
+                            "alternative_recipe_ids": {"type": "array", "description": "Use up to two different catalog recipe IDs offered for this meal type; use an empty array when none are available", "items": {"type": "string"}, "maxItems": 2},
+                            "reason": {"type": "string", "description": "Briefly explain the catalog choice", "minLength": 1, "maxLength": 300},
                         },
                         "required": ["slot_key", "recipe_id", "alternative_recipe_ids", "reason"],
                         "additionalProperties": False,
@@ -247,6 +247,23 @@ class InvalidAIJSONError(ValueError):
 
 class AIRestrictionConflictError(ValueError):
     pass
+
+
+# Keep Gemini's request schema small and enforce these limits in Python after the response
+def gemini_compatible_schema(schema):
+    omitted_keys = {
+        "exclusiveMinimum", "exclusiveMaximum", "minimum", "maximum",
+        "minLength", "maxLength", "minItems", "maxItems", "pattern",
+    }
+    if isinstance(schema, dict):
+        return {
+            key: gemini_compatible_schema(value)
+            for key, value in schema.items()
+            if key not in omitted_keys
+        }
+    if isinstance(schema, list):
+        return [gemini_compatible_schema(value) for value in schema]
+    return schema
 
 
 # Keep AI preference suggestions within the fields and options the profile can save
@@ -974,7 +991,17 @@ def validate_ai_response(value, restrictions=None, payload=None):
             item for item in value["recommendations"] if item["topic"] == priority_category
         )
         if not mentions_goal_values(primary_recommendation, priority_goal):
-            raise ValueError("The lead recommendation did not mention the priority goal's current value and target.")
+            goal_parts = priority_goal.get("parts") or []
+            unmet_parts = [part for part in goal_parts if part.get("target_met") is False]
+            checkable_parts = [part for part in (unmet_parts or goal_parts) if part.get("current") is not None and part.get("target") is not None]
+            if checkable_parts:
+                part = checkable_parts[0]
+                metric = str(part.get("metric") or "goal").replace("_kg", "").replace("_", " ")
+                unit = " kg" if str(part.get("metric") or "").endswith("_kg") else ""
+                current = f"{round(float(part['current']), 1):g}"
+                target = f"{round(float(part['target']), 1):g}"
+                note = f" Your current {metric} is {current}{unit}, and your target is {target}{unit}."
+                primary_recommendation["body"] = f"{primary_recommendation['body'][:1200 - len(note)].rstrip()}{note}"
         value["recommendations"] = [
             primary_recommendation,
             *[item for item in value["recommendations"] if item["topic"] != priority_category],
@@ -1009,6 +1036,7 @@ def get_ai_restrictions(user_id):
 
 # Send provider-specific JSON requests and return a shared result shape
 def request_provider(name, api_key, url, model, payload, restrictions, system_prompt=SYSTEM_PROMPT, response_schema=AI_RESPONSE_SCHEMA, response_name="wellnessai_insights", response_validator=None, generation_settings=None):
+    provider_timeout = 45 if name == "OpenAI" else 15
     if name == "Gemini":
         request_body = {
             "model": model,
@@ -1017,7 +1045,7 @@ def request_provider(name, api_key, url, model, payload, restrictions, system_pr
             "response_format": {
                 "type": "text",
                 "mime_type": "application/json",
-                "schema": response_schema,
+                "schema": gemini_compatible_schema(response_schema),
             },
         }
         if generation_settings:
@@ -1030,7 +1058,7 @@ def request_provider(name, api_key, url, model, payload, restrictions, system_pr
             url,
             headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
             json=request_body,
-            timeout=15,
+            timeout=provider_timeout,
         )
     else:
         request_body = {
@@ -1039,7 +1067,7 @@ def request_provider(name, api_key, url, model, payload, restrictions, system_pr
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
             ],
-            "response_format": {
+            "response_format": {"type": "json_object"} if name == "Groq" else {
                 "type": "json_schema",
                 "json_schema": {
                     "name": response_name,
@@ -1061,7 +1089,7 @@ def request_provider(name, api_key, url, model, payload, restrictions, system_pr
             url,
             headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
             json=request_body,
-            timeout=15,
+            timeout=provider_timeout,
         )
     response.raise_for_status()
     response_data = response.json()
@@ -1271,8 +1299,10 @@ class MealPlanToolCallError(ValueError):
 
 # Make one function call, calculate from database ingredient profiles, then request the recipe result
 def request_recipe_provider(name, api_key, url, model, payload, calculate_nutrition):
+    provider_timeout = 45 if name == "OpenAI" else 30
     if name == "Gemini":
         function_tool = {"type": "function", **RECIPE_NUTRITION_TOOL["function"]}
+        function_tool["parameters"] = gemini_compatible_schema(function_tool["parameters"])
         prompt_text = f"{RECIPE_PROMPT}\n\nRecipe request and eligible catalog records (JSON):\n{json.dumps(payload, ensure_ascii=False)}"
         user_input = {"type": "user_input", "content": [{"type": "text", "text": prompt_text}]}
         request_body = {
@@ -1290,7 +1320,7 @@ def request_recipe_provider(name, api_key, url, model, payload, calculate_nutrit
             },
         }
         headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
-        tool_response = httpx.post(url, headers=headers, json=request_body, timeout=30)
+        tool_response = httpx.post(url, headers=headers, json=request_body, timeout=provider_timeout)
         tool_response.raise_for_status()
         tool_data = tool_response.json()
         tool_interaction = tool_data.get("interaction") or tool_data
@@ -1312,7 +1342,7 @@ def request_recipe_provider(name, api_key, url, model, payload, calculate_nutrit
             nutrition = calculate_nutrition(arguments)
         except (KeyError, TypeError, ValueError) as error:
             raise RecipeToolCallError("The nutrition function could not validate the generated ingredients.") from error
-        if not isinstance(tool_call.get("id"), str) or not tool_interaction.get("id"):
+        if not isinstance(tool_call.get("id"), str) or not tool_call["id"]:
             raise RecipeToolCallError("The provider returned an invalid nutrition function result ID.")
 
         function_result = {
@@ -1329,10 +1359,10 @@ def request_recipe_provider(name, api_key, url, model, payload, calculate_nutrit
             "response_format": {
                 "type": "text",
                 "mime_type": "application/json",
-                "schema": RECIPE_RESPONSE_SCHEMA,
+                "schema": gemini_compatible_schema(RECIPE_RESPONSE_SCHEMA),
             },
         }
-        final_response = httpx.post(url, headers=headers, json=final_body, timeout=30)
+        final_response = httpx.post(url, headers=headers, json=final_body, timeout=provider_timeout)
         final_response.raise_for_status()
         final_data = final_response.json()
         final_interaction = final_data.get("interaction") or final_data
@@ -1371,27 +1401,43 @@ def request_recipe_provider(name, api_key, url, model, payload, calculate_nutrit
     if name == "OpenRouter":
         request_body["provider"] = {"require_parameters": True}
 
-    tool_response = httpx.post(url, headers=headers, json=request_body, timeout=30)
-    tool_response.raise_for_status()
-    tool_data = tool_response.json()
-    tool_message = tool_data["choices"][0]["message"]
-    tool_calls = tool_message.get("tool_calls") or []
-    if len(tool_calls) != 1:
-        raise RecipeToolCallError("The provider did not return one valid nutrition function call.")
-    tool_call = tool_calls[0]
-    function = tool_call.get("function") or {}
-    if function.get("name") != "calculate_recipe_nutrition":
-        raise RecipeToolCallError("The provider requested an unsupported recipe function.")
-    try:
-        arguments = json.loads(function.get("arguments", ""))
-    except (TypeError, json.JSONDecodeError) as error:
-        raise RecipeToolCallError("The provider returned invalid nutrition function arguments.") from error
-    if not isinstance(arguments, dict) or set(arguments) != {"ingredients", "servings"}:
-        raise RecipeToolCallError("The provider returned incomplete nutrition function arguments.")
-    try:
-        nutrition = calculate_nutrition(arguments)
-    except (KeyError, TypeError, ValueError) as error:
-        raise RecipeToolCallError("The nutrition function could not validate the generated ingredients.") from error
+    tool_tokens = 0
+    for attempt in range(2 if name == "OpenAI" else 1):
+        tool_response = httpx.post(url, headers=headers, json=request_body, timeout=provider_timeout)
+        tool_response.raise_for_status()
+        tool_data = tool_response.json()
+        tool_message = tool_data["choices"][0]["message"]
+        tool_calls = tool_message.get("tool_calls") or []
+        if len(tool_calls) != 1:
+            raise RecipeToolCallError("The provider did not return one valid nutrition function call.")
+        tool_call = tool_calls[0]
+        function = tool_call.get("function") or {}
+        if function.get("name") != "calculate_recipe_nutrition":
+            raise RecipeToolCallError("The provider requested an unsupported recipe function.")
+        tool_usage = tool_data.get("usage") or {}
+        tool_tokens += tool_usage.get("total_tokens") or 0
+        try:
+            raw_arguments = function.get("arguments", "")
+            arguments = json.loads(raw_arguments) if isinstance(raw_arguments, str) else raw_arguments
+            if not isinstance(arguments, dict) or set(arguments) != {"ingredients", "servings"}:
+                raise ValueError("The nutrition function arguments were incomplete")
+            nutrition = calculate_nutrition(arguments)
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
+            call_id = tool_call.get("id")
+            if str(error) == "The nutrition function arguments were incomplete":
+                failure_message = "The provider returned incomplete nutrition function arguments."
+            elif isinstance(error, json.JSONDecodeError):
+                failure_message = "The provider returned invalid nutrition function arguments."
+            else:
+                failure_message = "The nutrition function could not validate the generated ingredients."
+            if name != "OpenAI" or attempt > 0 or not isinstance(call_id, str) or not call_id:
+                raise RecipeToolCallError(failure_message) from error
+            messages.extend([
+                tool_message,
+                {"role": "tool", "tool_call_id": call_id, "content": "The calculation was rejected. Use only eligible catalog ingredient IDs and their listed units, positive quantities, the requested servings, and a complete ingredient list. Call calculate_recipe_nutrition again with corrected arguments."},
+            ])
+            continue
+        break
 
     messages.extend([
         tool_message,
@@ -1400,7 +1446,7 @@ def request_recipe_provider(name, api_key, url, model, payload, calculate_nutrit
     final_body = {
         "model": model,
         "messages": messages,
-        "response_format": {
+        "response_format": {"type": "json_object"} if name == "Groq" else {
             "type": "json_schema",
             "json_schema": {
                 "name": "wellnessai_recipe",
@@ -1412,7 +1458,7 @@ def request_recipe_provider(name, api_key, url, model, payload, calculate_nutrit
     }
     if name == "OpenRouter":
         final_body["provider"] = {"require_parameters": True}
-    final_response = httpx.post(url, headers=headers, json=final_body, timeout=30)
+    final_response = httpx.post(url, headers=headers, json=final_body, timeout=provider_timeout)
     final_response.raise_for_status()
     final_data = final_response.json()
     content = final_data["choices"][0]["message"].get("content")
@@ -1421,12 +1467,10 @@ def request_recipe_provider(name, api_key, url, model, payload, calculate_nutrit
     recipe = parse_ai_response(content)
     if not isinstance(recipe, dict):
         raise RecipeToolCallError("The provider returned an invalid recipe object.")
-    usage = tool_data.get("usage") or {}
     final_usage = final_data.get("usage") or {}
-    first_tokens = usage.get("total_tokens") or 0
     second_tokens = final_usage.get("total_tokens") or 0
     actual_model = final_data.get("model") or model
-    return recipe, actual_model, first_tokens + second_tokens
+    return recipe, actual_model, tool_tokens + second_tokens
 
 
 # Keep recipe function calling on the existing OpenAI-compatible provider chain
@@ -1478,9 +1522,11 @@ def generate_recipe_with_nutrition_tool(payload, calculate_nutrition):
 
 
 # Request a Python nutrition calculation before returning the refined meal plan
-def request_meal_plan_provider(name, api_key, url, model, payload, calculate_nutrition, system_prompt, response_schema, response_name, response_validator, generation_settings):
+def request_meal_plan_provider(name, api_key, url, model, payload, calculate_nutrition, system_prompt, response_schema, response_name, response_validator, generation_settings, return_function_selection=False):
+    provider_timeout = 45 if name == "OpenAI" else 15
     if name == "Gemini":
         function_tool = {"type": "function", **MEAL_PLAN_NUTRITION_TOOL["function"]}
+        function_tool["parameters"] = gemini_compatible_schema(function_tool["parameters"])
         user_input = {"type": "user_input", "content": [{"type": "text", "text": f"{system_prompt}\n\nMeal plan request and retrieved catalog records (JSON):\n{json.dumps(payload, ensure_ascii=False)}"}]}
         request_body = {
             "model": model,
@@ -1494,7 +1540,7 @@ def request_meal_plan_provider(name, api_key, url, model, payload, calculate_nut
                 "max_output_tokens": generation_settings.get("max_tokens", 1200),
             },
         }
-        tool_response = httpx.post(url, headers={"Content-Type": "application/json", "x-goog-api-key": api_key}, json=request_body, timeout=15)
+        tool_response = httpx.post(url, headers={"Content-Type": "application/json", "x-goog-api-key": api_key}, json=request_body, timeout=provider_timeout)
         tool_response.raise_for_status()
         tool_data = tool_response.json()
         tool_interaction = tool_data.get("interaction") or tool_data
@@ -1516,7 +1562,11 @@ def request_meal_plan_provider(name, api_key, url, model, payload, calculate_nut
             nutrition = calculate_nutrition(arguments)
         except (KeyError, TypeError, ValueError) as error:
             raise MealPlanToolCallError("The meal plan nutrition function could not validate selected recipes.") from error
-        if not isinstance(tool_call.get("id"), str) or not tool_interaction.get("id"):
+        if return_function_selection:
+            result = response_validator(arguments) if response_validator else arguments
+            usage = (tool_interaction.get("usage") or {}).get("total_tokens") or 0
+            return result, tool_interaction.get("model") or model, usage
+        if not isinstance(tool_call.get("id"), str) or not tool_call["id"]:
             raise MealPlanToolCallError("The provider returned an invalid meal plan function result ID.")
         function_result = {
             "type": "function_result",
@@ -1529,14 +1579,14 @@ def request_meal_plan_provider(name, api_key, url, model, payload, calculate_nut
             "store": False,
             "input": [user_input, *tool_steps, function_result],
             "tools": [function_tool],
-            "response_format": {"type": "text", "mime_type": "application/json", "schema": response_schema},
+            "response_format": {"type": "text", "mime_type": "application/json", "schema": gemini_compatible_schema(response_schema)},
             "generation_config": {
                 "temperature": generation_settings.get("temperature", 0.2),
                 "top_p": generation_settings.get("top_p", 0.9),
                 "max_output_tokens": generation_settings.get("max_tokens", 1200),
             },
         }
-        final_response = httpx.post(url, headers={"Content-Type": "application/json", "x-goog-api-key": api_key}, json=final_body, timeout=15)
+        final_response = httpx.post(url, headers={"Content-Type": "application/json", "x-goog-api-key": api_key}, json=final_body, timeout=provider_timeout)
         final_response.raise_for_status()
         final_data = final_response.json()
         final_interaction = final_data.get("interaction") or final_data
@@ -1570,7 +1620,7 @@ def request_meal_plan_provider(name, api_key, url, model, payload, calculate_nut
     }
     if name == "OpenRouter":
         tool_body["provider"] = {"require_parameters": True}
-    tool_response = httpx.post(url, headers=headers, json=tool_body, timeout=15)
+    tool_response = httpx.post(url, headers=headers, json=tool_body, timeout=provider_timeout)
     tool_response.raise_for_status()
     tool_data = tool_response.json()
     tool_message = tool_data["choices"][0]["message"]
@@ -1591,6 +1641,10 @@ def request_meal_plan_provider(name, api_key, url, model, payload, calculate_nut
         nutrition = calculate_nutrition(arguments)
     except (KeyError, TypeError, ValueError) as error:
         raise MealPlanToolCallError("The meal plan nutrition function could not validate selected recipes.") from error
+    if return_function_selection:
+        result = response_validator(arguments) if response_validator else arguments
+        usage = (tool_data.get("usage") or {}).get("total_tokens") or 0
+        return result, tool_data.get("model") or model, usage
     messages.extend([
         tool_message,
         {"role": "tool", "tool_call_id": tool_call["id"], "content": json.dumps(nutrition, ensure_ascii=False)},
@@ -1598,14 +1652,14 @@ def request_meal_plan_provider(name, api_key, url, model, payload, calculate_nut
     final_body = {
         "model": model,
         "messages": messages,
-        "response_format": {"type": "json_schema", "json_schema": {"name": response_name, "strict": True, "schema": response_schema}},
+        "response_format": {"type": "json_object"} if name == "Groq" else {"type": "json_schema", "json_schema": {"name": response_name, "strict": True, "schema": response_schema}},
         "temperature": generation_settings.get("temperature", 0.2),
         "top_p": generation_settings.get("top_p", 0.9),
         "max_tokens": generation_settings.get("max_tokens", 1200),
     }
     if name == "OpenRouter":
         final_body["provider"] = {"require_parameters": True}
-    final_response = httpx.post(url, headers=headers, json=final_body, timeout=15)
+    final_response = httpx.post(url, headers=headers, json=final_body, timeout=provider_timeout)
     final_response.raise_for_status()
     final_data = final_response.json()
     content = final_data["choices"][0]["message"].get("content")
@@ -1619,7 +1673,7 @@ def request_meal_plan_provider(name, api_key, url, model, payload, calculate_nut
 
 
 # Keep meal plan function calls on the existing provider chain
-def generate_meal_plan_response(payload, calculate_nutrition, system_prompt, response_schema, response_name, response_validator, generation_settings):
+def generate_meal_plan_response(payload, calculate_nutrition, system_prompt, response_schema, response_name, response_validator, generation_settings, return_function_selection=False):
     providers = [
         ("Groq", GROQ_API_KEY, "https://api.groq.com/openai/v1/chat/completions", GROQ_MODEL),
         ("OpenRouter", OPENROUTER_API_KEY, "https://openrouter.ai/api/v1/chat/completions", OPENROUTER_MODEL),
@@ -1633,7 +1687,7 @@ def generate_meal_plan_response(payload, calculate_nutrition, system_prompt, res
         if not api_key:
             continue
         try:
-            result, actual_model, tokens_used = request_meal_plan_provider(name, api_key, url, model, payload, calculate_nutrition, system_prompt, response_schema, response_name, response_validator, generation_settings)
+            result, actual_model, tokens_used = request_meal_plan_provider(name, api_key, url, model, payload, calculate_nutrition, system_prompt, response_schema, response_name, response_validator, generation_settings, return_function_selection)
             metadata = {"provider": name, "model": actual_model, "tokens_used": tokens_used or None, "latency_ms": round((time.perf_counter() - started_at) * 1000)}
             return result, metadata, None
         except Exception as error:

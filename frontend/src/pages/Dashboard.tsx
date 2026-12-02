@@ -7,6 +7,7 @@ import ActivityLogModal from '../components/ActivityLogModal'
 import LifestyleLogModal from '../components/LifestyleLogModal'
 import WeightLogModal from '../components/WeightLogModal'
 import NutritionLogModal from '../components/NutritionLogModal'
+import AiAttribution from '../components/AiAttribution'
 
 const activityIcons: Record<string, string> = { walk: '🚶', run: '🏃', cycle: '🚴', strength: '🏋️', yoga: '🧘', swim: '🏊', sport: '⚽', other: '➕' }
 const aiGoalLabels: Record<string, string> = { weight_loss: 'Weight loss', muscle_gain: 'Muscle gain', endurance: 'Endurance', activity_level: 'Activity level', habits: 'Habits' }
@@ -22,6 +23,10 @@ function timeValue(value: string, timezone?: string) {
 
 function displayWeight(value: number, unit: UnitPreference) {
   return unit === 'imperial' ? (Number(value) * 2.20462).toFixed(1) : Number(value).toFixed(1)
+}
+
+function percentOfTarget(value: number, target: number | null | undefined) {
+  return target == null || target <= 0 ? null : Math.round((Number(value || 0) / target) * 100)
 }
 
 function goalPartLabel(metric: string) {
@@ -49,7 +54,7 @@ function Dashboard({ user, dataVersion, onDataChanged, onNavigate }: DashboardPr
   async function refreshAi() {
     setAiLoading(true)
     try {
-      const result = await api<ApiObject>('/api/ai/refresh', { method: 'POST', timeout: 65000 })
+      const result = await api<ApiObject>('/api/ai/refresh', { method: 'POST', timeout: 300000 })
       setData((current) => current ? { ...current, insights: result.insights || [], recommendations: result.recommendations || [], ai_metadata: result.metadata || null, nutrition_analysis: result.nutrition_analysis || null } : current)
       setToast(result.available ? 'AI insights refreshed' : 'AI is temporarily unavailable. Showing cached insights.')
     } catch (error) {
@@ -137,7 +142,6 @@ function Dashboard({ user, dataVersion, onDataChanged, onNavigate }: DashboardPr
   const progressEval = aiInsights.find((insight) => insight.kind === 'progress_eval')
   const selectedSummary = summaryPeriod === 'monthly' ? monthlySummary : statusAnalysis
   const aiMetadata = data.ai_metadata || {}
-  const aiLatency = aiMetadata.latency_ms == null ? '—' : `${(aiMetadata.latency_ms / 1000).toFixed(2)}s`
   const nutrition = data.nutrition || {}
   const dashboardNutritionPeriod = nutrition.periods?.weekly?.current || {}
   const dashboardNutritionProgress = dashboardNutritionPeriod.goal_progress || null
@@ -227,13 +231,20 @@ function Dashboard({ user, dataVersion, onDataChanged, onNavigate }: DashboardPr
       <section className="card dashboard-nutrition-card mb-24" data-topic="nutrition">
         <div className="card-header"><div><div className="card-title"><span className="topic-dot" />Today's nutrition</div>{nutrition.meals?.length > 0 && <div className="card-sub">Daily meal progress is part of your Health Dashboard.</div>}</div>{nutrition.meals?.length > 0 && <button className="btn btn-ghost btn-sm" onClick={() => onNavigate?.('progress')}>Nutrition progress →</button>}</div>
         {nutrition.meals?.length ? <>
-          <div className="dashboard-nutrition-summary">{dashboardNutritionMetrics.map((item) => <div className="dashboard-nutrition-stat" key={item.key}>
+          <div className="dashboard-nutrition-summary">{dashboardNutritionMetrics.map((item) => {
+            const calorieStatus = Number(item.percent || 0) < 90 ? 'below' : Number(item.percent || 0) > 110 ? 'above' : 'on-target'
+            return <div className="dashboard-nutrition-stat" key={item.key}>
             <span>{item.label}</span>
             <strong>{Number(item.amount || 0).toFixed(item.key === 'calories' ? 0 : 1)} / {item.target == null ? '—' : Number(item.target).toFixed(0)} {item.unit}{item.percent == null ? '' : ` · ${Math.round(item.percent)}%`}</strong>
-            <div className="nutrition-progress-track"><div className="nutrition-progress-fill" style={{ width: `${Math.min(100, Number(item.percent || 0))}%` }} /></div>
-            {item.key === 'calories' && item.percent != null && <span className="badge badge-success">{item.percent <= 100 ? 'Within target' : 'Above target'}</span>}
-          </div>)}</div>
-          <details className="dashboard-meals-details"><summary>Logged meals ({nutrition.meals.length})</summary><div className="dashboard-meal-list">{nutrition.meals.map((meal) => <div className="dashboard-meal-row" key={meal.id}><div><strong>{meal.title}</strong><span>{meal.meal_type} · {timeValue(meal.logged_at, data.profile?.extra?.timezone)} · {Number(meal.servings).toFixed(1)} serving{Number(meal.servings) === 1 ? '' : 's'}</span><span>{Number(meal.nutrition?.protein || 0).toFixed(1)} g protein · {Number(meal.nutrition?.carbs || 0).toFixed(1)} g carbs · {Number(meal.nutrition?.fats || 0).toFixed(1)} g fat</span></div><strong>{Math.round(meal.nutrition?.calories || 0)} kcal</strong></div>)}</div></details>
+            <div className="nutrition-progress-track"><div className="nutrition-progress-fill" data-status={item.key === 'calories' ? calorieStatus : undefined} style={{ width: `${Math.min(100, Number(item.percent || 0))}%` }} /></div>
+            {item.key === 'calories' && item.percent != null && <span className={`badge ${calorieStatus === 'on-target' ? 'badge-success' : calorieStatus === 'below' ? 'badge-warning' : 'badge-danger'}`}>{calorieStatus === 'below' ? 'Below target' : calorieStatus === 'above' ? 'Above target' : 'Near target'}</span>}
+          </div>})}</div>
+          <details className="dashboard-meals-details"><summary>Logged meals ({nutrition.meals.length})</summary><div className="dashboard-meal-list">{nutrition.meals.map((meal) => {
+            const proteinPercent = percentOfTarget(meal.nutrition?.protein, nutrition.targets?.protein)
+            const carbsPercent = percentOfTarget(meal.nutrition?.carbs, nutrition.targets?.carbs)
+            const fatsPercent = percentOfTarget(meal.nutrition?.fats, nutrition.targets?.fats)
+            return <div className="dashboard-meal-row" key={meal.id}><div><strong>{meal.title}</strong><span>{meal.meal_type} · {timeValue(meal.logged_at, data.profile?.extra?.timezone)} · {Number(meal.servings).toFixed(1)} serving{Number(meal.servings) === 1 ? '' : 's'}</span><span>{Number(meal.nutrition?.protein || 0).toFixed(1)} g protein{proteinPercent == null ? '' : ` (${proteinPercent}% daily target)`} · {Number(meal.nutrition?.carbs || 0).toFixed(1)} g carbs{carbsPercent == null ? '' : ` (${carbsPercent}% daily target)`} · {Number(meal.nutrition?.fats || 0).toFixed(1)} g fat{fatsPercent == null ? '' : ` (${fatsPercent}% daily target)`}</span></div><strong>{Math.round(meal.nutrition?.calories || 0)} kcal</strong></div>
+          })}</div></details>
         </> : <div className="nutrition-empty"><span>No nutrition data today.</span></div>}
         {nutrition.meals?.length > 0 && <div className="flex gap-8 center wrap mt-16"><span className="card-sub">Targets use your saved weight goal, BMI, and activity level.</span><button className="btn btn-ghost btn-sm" onClick={() => onNavigate?.('health_profile', 'nutrition-targets')}>Review nutrition preferences</button></div>}
       </section>
@@ -248,9 +259,7 @@ function Dashboard({ user, dataVersion, onDataChanged, onNavigate }: DashboardPr
             </button>
           </div>
         </div>
-        {Object.keys(aiMetadata).length > 0 && <div className="muted" style={{ fontSize: 12, margin: '8px 0 12px' }}>
-          AI Provider: {aiMetadata.provider} · AI model: {aiMetadata.model} · Tokens used: {aiMetadata.tokens_used ?? '—'} · Time: {aiLatency}
-        </div>}
+        <AiAttribution metadata={aiMetadata} />
         <div id="ai-summary-container">
           {aiLoading ? <div className="ai-summary-skeleton" aria-label="Generating AI insights"><div className="ai-skeleton-line tall" /><div className="ai-skeleton-line" /><div className="ai-skeleton-line medium" /></div> : selectedSummary || progressEval ? <div className="ai-summary">
             <div className="flex gap-8 center wrap" style={{ justifyContent: 'space-between' }}><strong>{summaryPeriod === 'monthly' ? 'Monthly health summary' : 'Weekly health summary'}</strong><div className="compare-toggle"><button className={summaryPeriod === 'weekly' ? 'active' : ''} aria-pressed={summaryPeriod === 'weekly'} onClick={() => setSummaryPeriod('weekly')}>Weekly</button><button className={summaryPeriod === 'monthly' ? 'active' : ''} aria-pressed={summaryPeriod === 'monthly'} onClick={() => setSummaryPeriod('monthly')}>Monthly</button></div></div>

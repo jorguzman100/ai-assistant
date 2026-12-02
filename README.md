@@ -16,9 +16,11 @@ The backend calculates values such as BMI, wellness score, and goal progress. AI
 
 | Area | What you can do |
 | --- | --- |
-| 📊 Dashboard | Review your latest health metrics, wellness score, goals, and AI insights |
-| 🩺 Health Profile | Manage health details, fitness goals, preferences, and limitations |
-| 📈 Progress | Explore charts, activity history, habit trends, and goal progress |
+| 📊 Dashboard | Review health metrics, wellness score, goals, daily nutrition, and health insights |
+| 🩺 Health Profile | Manage health details, fitness goals, food preferences, restrictions, and nutrition targets |
+| 🍲 Recipes | Search and filter catalog recipes, review calculated nutrition, generate variations, and submit reviews |
+| 🗓️ Meal Planner | Generate daily or weekly plans, edit meals, restore versions, and manage shopping lists |
+| 📈 Progress | Explore health, activity, habit, nutrition, and micronutrient trends |
 | 🕘 History | Review health and profile changes over time |
 | ⚙️ Privacy & Settings | Choose which fields can be shared with AI and manage account settings |
 | 📥 Export Data | Download your health data in JSON or CSV format |
@@ -29,36 +31,30 @@ The backend calculates values such as BMI, wellness score, and goal progress. AI
 | --- | --- |
 | 🎛️ Frontend | React, TypeScript, Vite, Chart.js, and CSS |
 | ⚙️ Backend | Python, FastAPI, Pydantic, and psycopg |
-| 🗄️ Database | PostgreSQL |
-| 🤖 AI requests | REST APIs with httpx |
+| 🗄️ Database | PostgreSQL, pgvector, and psycopg |
+| 🤖 AI requests | Configured provider REST APIs with httpx |
 | 🐳 Local services | Docker Compose and Mailpit for email previews |
 
 ## 🚀 Setup And Run
 
 ### ✅ Prerequisites
 
-- Docker Desktop or Docker Engine with Compose for Option 1; Python, Node.js, and PostgreSQL for Option 2
-- An AI provider API key only if you want AI insights
+- Docker Desktop or Docker Engine with Compose for the Docker setup
+- Python, Node.js, and PostgreSQL only if you choose the manual setup
+- AI provider credentials only for AI-generated recipes, meal plans, or insights
 
 ### 🐳 Run With Docker
 
-1. Copy the example environment file:
+1. Start the app from the project root:
 
    ```bash
-   # Copy the prefilled local settings
-   cp .env.example .env
-   ```
-
-2. The local database, email preview, and encryption settings are preconfigured. Add an AI provider key to `.env` only if you want AI insights.
-
-3. Start the app from the project root:
-
-   ```bash
-   # Build and start the app and its local services
+   # Build and start the complete app
    docker compose up --build
    ```
 
-4. Wait for the green terminal message `WellnessAI Frontend ready — open https://localhost:5173/`, then open `https://localhost:5173`. Compose starts the frontend only after the backend has completed startup and passed its readiness check.
+2. Compose reads the tracked `.env.example` defaults. A project-root `.env` file is optional and overrides those defaults. Add an AI provider key there only if you want AI-generated content or insights.
+
+3. Wait for the green terminal message `WellnessAI Frontend ready — open https://localhost:5173/`, then open `https://localhost:5173`. Compose starts the frontend only after the backend has completed startup and passed its readiness check.
 
    Sign in with the demo account:
 
@@ -278,12 +274,12 @@ After changing `.env`, restart the backend. For Docker, run `docker compose up -
 ## 🧭 Usage Guide
 
 1. Create an account or sign in with the demo account.
-2. Complete onboarding and review the data-sharing choices.
-3. Add or update your health profile and goals.
-4. Log weight, activities, and lifestyle habits from the Dashboard.
-5. Use Progress and History to review changes over time.
-6. Enable AI recommendations in Privacy & Settings, choose the fields to share, and refresh AI insights.
-7. Export your data from **Export Data** when you need a copy.
+2. Complete onboarding and confirm your health profile, food preferences, restrictions, meal schedule, and nutrition targets.
+3. Use **Recipes** to search the catalog, set dietary and nutrition filters, inspect recipe details, and adjust servings.
+4. Use **Meal Planner** to create a daily or weekly plan, select alternatives, move or add meals, and build a shopping list.
+5. Log meals from the Dashboard and use Dashboard and Progress to review nutrition and micronutrient trends.
+6. Enable AI recommendations in Privacy & Settings, choose the fields to share, and request insights.
+7. Use History to review changes and **Export Data** to download a copy of your data.
 
 ## ✅ Core Features
 
@@ -292,16 +288,53 @@ After changing `.env`, restart the backend. For Docker, run `docker compose up -
 | 🔐 Account | Email and password sign-in, email verification, password reset, optional two-factor authentication, and sign-out after 15 minutes without user activity |
 | 🧭 Onboarding | Consent choices and a guided health profile setup |
 | 📝 Health tracking | Weight, activity, and lifestyle habit logs |
-| 🧮 Calculations | Backend-calculated BMI, wellness score, and goal progress |
-| 📊 Progress | Historical charts, comparisons, activity heatmap, and goal tracking |
-| 🤖 AI insights | Weekly and monthly summaries, recommendations, saved results during provider outages, and refresh limits |
+| 🧮 Calculations | Backend-calculated BMI, wellness score, nutrition values, and goal progress |
+| 🍲 Recipe catalog | Database-backed search, restriction/nutrition filters, details, portion updates, and micronutrients |
+| 🤖 Recipe generation | Catalog-grounded generation and substitutions with Python-calculated nutrition |
+| 🗓️ Meal planning | Daily/weekly plans, alternatives, edits, saved versions, and categorized shopping lists |
+| 🥗 Nutrition tracking | Per-meal/day calories and macros, goals, trends, and micronutrient comparisons |
+| 📊 Progress | Historical charts, comparisons, activity heatmap, nutrition, and goal tracking |
+| 🤖 AI insights | Weekly/monthly summaries and recommendations based only on permitted profile data |
 | 🔒 Privacy | Field-level AI sharing choices and a shared-fields preview; names, emails, age, gender, and free-text notes are never shared |
 | 🕘 History | Timestamped profile, goal, and health metric snapshots over time |
 | 📤 Export | JSON and CSV data downloads |
+
+## 🏗️ Architecture And Data Model
+
+The React and TypeScript frontend calls the FastAPI backend. FastAPI validates requests, reads and writes PostgreSQL through psycopg, and performs nutrition calculations in Python. PostgreSQL stores profile data, health and nutrition logs, catalog records, meal plans, shopping lists, reviews, and history. pgvector stores recipe and ingredient vectors alongside their source records.
+
+| Data | Storage decision |
+| --- | --- |
+| User and health profile | User-specific profile, goal, consent, and history tables; nutrition preferences extend the existing profile instead of asking for Project 1 details again |
+| Recipe catalog | Stable recipe and ingredient IDs; recipe ingredient lines and ordered preparation steps are stored separately |
+| Nutrition | Ingredient profiles store macros and micronutrients; recipe nutrition is calculated from included catalog ingredients and standardized quantities |
+| Search | 1536-dimensional `text-embedding-3-small` vectors are stored with catalog records; exact restrictions and numeric filters run before vector relevance ranking |
+| Meal plans | Plan metadata and dated meal slots are stored with versions; shopping lists reference a selected plan or meal |
+| Community feedback | Reviews have pending, approved, and rejected states; moderated high-rated recipes can receive retrieval priority and verified highlighting |
+
+Catalog quantities use grams for solids and milliliters for liquids. Energy uses kilocalories and durations use minutes. The eight tracked micronutrients are iron, vitamin D, vitamin B12, calcium, magnesium, potassium, omega-3, and vitamin C. Source and assumption labels distinguish estimated values from sourced values. Enhanced recipe and meal-plan fields are nullable; the app leaves them empty until a documented source or calculation exists.
+
+## 🧠 Prompt Strategy And Model Choices
+
+Recipe generation first filters eligible catalog ingredients and retrieves relevant recipes, then adds those database records to the prompt. The model must use eligible ingredient IDs and request the nutrition function. The backend validates IDs and quantities and calculates nutrition from PostgreSQL; the model does not do nutrition math.
+
+Meal-plan generation uses three sequential prompts: assess saved profile and targets, choose recipes for the requested slots, then refine those choices using Python-calculated nutrition. Each step receives the previous result. Few-shot examples show the required slot structure. Temperature, top-p, and token limits are set per step: the assessment allows more variation, while recipe selection and refinement use lower temperatures for consistent structured output.
+
+Meal-plan examples use the first retrieved breakfast and dinner recipes when those meal types are available. They demonstrate the required response shape and use eligible catalog IDs without introducing a recipe that retrieval did not return.
+
+Generation defaults try the configured free providers before the optional paid OpenAI fallback, keeping local calls cost-conscious. The generation models are used for structured recipe and plan content and for text-only nutrition explanations; Python calculates every nutrition value. The embedding model is separate and fixed at `text-embedding-3-small` with 1536 dimensions so stored recipe and ingredient vectors remain compatible across retrieval calls.
+
+The configured generation order is Groq, OpenRouter, Gemini, then OpenAI when `PAID_AI_FALLBACK_ENABLED=true`. Defaults are `openai/gpt-oss-20b`, `openrouter/free`, `gemini-3.5-flash-lite`, and `gpt-4o-mini`; environment variables can override them. Provider calls require valid credentials and depend on provider availability; configuration alone does not guarantee a successful call. Catalog embeddings use OpenAI `text-embedding-3-small` at 1536 dimensions, with OpenRouter attempted for the same model if the direct request fails.
+
+## 🛟 Validation And Error Handling
+
+The backend validates request fields, recipe structure, allowed catalog ingredient IDs, standardized quantities, and calculated nutrition before saving generated recipes or plans. Nutrition and wellness calculations run in Python, not in the model. Provider responses are checked against JSON schemas. Invalid responses and provider errors can move to the next configured provider; timeouts, rate limits, connectivity failures, and invalid output produce clear API errors when no provider succeeds. Recipe search excludes items that fail exact restrictions before semantic ranking; unknown allergen information is not treated as proof that a recipe is safe. The UI shows loading, empty, and error states instead of sample records.
 
 ## 🎁 Extra Functionality
 
 | Flow | Extra benefit | Why it helps |
 | --- | --- | --- |
-| AI | 4 AI providers enabled | Free providers are tried first—Groq → OpenRouter → Gemini—with optional paid OpenAI fallback when enabled |
+| AI | Configurable provider chain | Groq, OpenRouter, and Gemini are attempted before optional OpenAI fallback; runtime availability depends on credentials and provider responses |
 | Email | Safer email testing | Preview verification, password-reset, and export emails locally in Mailpit before enabling real inbox delivery with SMTP |
+| Community recipes | Reviewed catalog | User reviews pass through moderation; approved high-rated recipes can receive retrieval priority and verified highlighting |
+| Nutrition data | Expanded analysis | Ingredient and recipe records include eight labeled micronutrients; additional recipe and plan schema fields remain nullable until supported by evidence |

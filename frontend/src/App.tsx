@@ -27,6 +27,13 @@ export default function App() {
     setDataVersion((version) => version + 1)
   }
 
+  // Close the mobile drawer whenever navigation changes the active page
+  function navigateTo(nextPage: PageName, section?: string) {
+    document.getElementById('sidebar')?.classList.remove('open')
+    if (section !== undefined) setProfileSection(section)
+    setPage(nextPage)
+  }
+
   useEffect(() => {
     const accessToken = localStorage.getItem('wellnessai_access') || sessionStorage.getItem('wellnessai_access')
     const refreshToken = localStorage.getItem('wellnessai_refresh') || sessionStorage.getItem('wellnessai_refresh')
@@ -162,16 +169,16 @@ export default function App() {
         <div className="brand"><div className="brand-mark">W</div><div className="brand-name">WellnessAI</div></div>
         <nav className="nav">
           <div className="nav-group">Health</div>
-          <a className={`nav-item ${page === 'dashboard' ? 'active' : ''}`} onClick={() => setPage('dashboard')}><span className="ico">📊</span>Dashboard</a>
-          <a className={`nav-item ${page === 'progress' ? 'active' : ''}`} onClick={() => setPage('progress')}><span className="ico">📈</span>Progress</a>
-          <a className={`nav-item ${page === 'health_profile' ? 'active' : ''}`} onClick={() => { setProfileSection(''); setPage('health_profile') }}><span className="ico">🩺</span>Health Profile</a>
-          <a className={`nav-item ${page === 'history' ? 'active' : ''}`} onClick={() => setPage('history')}><span className="ico">🕘</span>History</a>
+          <a className={`nav-item ${page === 'dashboard' ? 'active' : ''}`} onClick={() => navigateTo('dashboard')}><span className="ico">📊</span>Dashboard</a>
+          <a className={`nav-item ${page === 'progress' ? 'active' : ''}`} onClick={() => navigateTo('progress')}><span className="ico">📈</span>Progress</a>
+          <a className={`nav-item ${page === 'health_profile' ? 'active' : ''}`} onClick={() => navigateTo('health_profile', '')}><span className="ico">🩺</span>Health Profile</a>
+          <a className={`nav-item ${page === 'history' ? 'active' : ''}`} onClick={() => navigateTo('history')}><span className="ico">🕘</span>History</a>
           <div className="nav-group">Nutrition</div>
-          <a className={`nav-item ${page === 'meal_planner' ? 'active' : ''}`} onClick={() => setPage('meal_planner')}><span className="ico">🗓️</span>Meal Planner</a>
-          <a className={`nav-item ${page === 'recipes' ? 'active' : ''}`} onClick={() => setPage('recipes')}><span className="ico">🍲</span>Recipes</a>
+          <a className={`nav-item ${page === 'meal_planner' ? 'active' : ''}`} onClick={() => navigateTo('meal_planner')}><span className="ico">🗓️</span>Meal Planner</a>
+          <a className={`nav-item ${page === 'recipes' ? 'active' : ''}`} onClick={() => navigateTo('recipes')}><span className="ico">🍲</span>Recipes</a>
           <div className="nav-group">Account</div>
-          <a className={`nav-item ${page === 'settings' ? 'active' : ''}`} onClick={() => setPage('settings')}><span className="ico">⚙️</span>Privacy &amp; Settings</a>
-          <a className={`nav-item ${page === 'export' ? 'active' : ''}`} onClick={() => setPage('export')}><span className="ico">📥</span>Export Data</a>
+          <a className={`nav-item ${page === 'settings' ? 'active' : ''}`} onClick={() => navigateTo('settings')}><span className="ico">⚙️</span>Privacy &amp; Settings</a>
+          <a className={`nav-item ${page === 'export' ? 'active' : ''}`} onClick={() => navigateTo('export')}><span className="ico">📥</span>Export Data</a>
         </nav>
         <div className="sidebar-footer">
           <div className="user-chip"><div className="avatar">{(session.display_name || session.email).split(' ').map((part) => part[0]).join('').toUpperCase()}</div><div><div>{session.display_name || 'Wellness user'}</div><div className="muted">{session.email}</div></div></div>
@@ -179,14 +186,14 @@ export default function App() {
         </div>
       </aside>
       <div className="main" style={{ overflow: 'clip' }}>
-        {page === 'dashboard' ? <Dashboard user={session} dataVersion={dataVersion} onDataChanged={markDataChanged} onNavigate={(nextPage, section) => { setProfileSection(section || ''); setPage(nextPage) }} />
+        {page === 'dashboard' ? <Dashboard user={session} dataVersion={dataVersion} onDataChanged={markDataChanged} onNavigate={(nextPage, section) => navigateTo(nextPage, section || '')} />
           : page === 'recipes' ? <Recipes />
-          : page === 'meal_planner' ? <MealPlanner onNavigate={(nextPage, section) => { setProfileSection(section || ''); setPage(nextPage) }} />
+          : page === 'meal_planner' ? <MealPlanner dataVersion={dataVersion} onDataChanged={markDataChanged} onNavigate={(nextPage, section) => navigateTo(nextPage, section || '')} />
           : page === 'progress' ? <Progress dataVersion={dataVersion} onDataChanged={markDataChanged} />
-            : page === 'history' ? <History dataVersion={dataVersion} onNavigate={setPage} onDataChanged={markDataChanged} />
+            : page === 'history' ? <History dataVersion={dataVersion} onNavigate={(nextPage) => navigateTo(nextPage)} onDataChanged={markDataChanged} />
               : page === 'settings' ? <PrivacyAndSettings user={session} onDataChanged={markDataChanged} onUserUpdated={setSession} onAccountDeleted={() => { clearSession(); setSession(null); setPage('onboarding') }} />
                 : page === 'export' ? <Export user={session} />
-                  : <HealthProfile user={session} onDataChanged={markDataChanged} profileSection={profileSection} onNavigate={(nextPage) => { setProfileSection(''); setPage(nextPage) }} />}
+                  : <HealthProfile user={session} onDataChanged={markDataChanged} profileSection={profileSection} onNavigate={(nextPage) => navigateTo(nextPage, '')} />}
       </div>
       <style>{'@media (max-width: 900px) { #sidebar.open { transform: translateX(0); } }'}</style>
     </div>

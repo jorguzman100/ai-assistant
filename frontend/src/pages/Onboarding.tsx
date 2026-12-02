@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react'
 import type { ReactNode } from 'react'
 import { api } from '../lib/api'
 import ConsentScreen from '../components/ConsentScreen'
+import AiAttribution from '../components/AiAttribution'
 import { errorMessage } from '../types'
 import type { ApiObject, ConsentChoices, OnboardingProps, UnitPreference } from '../types'
 
@@ -114,6 +115,7 @@ export default function Onboarding({ onComplete, onSignOut }: OnboardingProps) {
   const [customChips, setCustomChips] = useState<Record<string, string>>({ dietary_preferences: '', dietary_restrictions: '', health_limitations: '' })
   const [nutritionTab, setNutritionTab] = useState('preferences')
   const [nutritionSuggestions, setNutritionSuggestions] = useState<ApiObject | null>(null)
+  const [nutritionSuggestionMetadata, setNutritionSuggestionMetadata] = useState<ApiObject | null>(null)
   const [nutritionSuggestionMessage, setNutritionSuggestionMessage] = useState('')
   const [nutritionSuggestionBusy, setNutritionSuggestionBusy] = useState(false)
   const [catalogSearch, setCatalogSearch] = useState({ cuisine: '', ingredient: '' })
@@ -302,6 +304,7 @@ export default function Onboarding({ onComplete, onSignOut }: OnboardingProps) {
     try {
       const result = await api('/api/nutrition-preferences/suggestions', { method: 'POST', body: JSON.stringify({}) })
       setNutritionSuggestions(result.suggestions)
+      setNutritionSuggestionMetadata(result.ai_metadata)
       setNutritionSuggestionMessage('Suggestions are ready to review.')
     } catch (error) {
       setNutritionSuggestionMessage(errorMessage(error))
@@ -461,7 +464,7 @@ export default function Onboarding({ onComplete, onSignOut }: OnboardingProps) {
           <h3 className="nutrition-panel-title">Food preferences and restrictions</h3>
           <button type="button" className="btn btn-ghost btn-sm" onClick={suggestNutritionDefaults} disabled={nutritionSuggestionBusy}>{nutritionSuggestionBusy ? 'Thinking…' : 'Suggest defaults'}</button>
           {nutritionSuggestionMessage && <p className="card-sub" role="status">{nutritionSuggestionMessage}</p>}
-          {nutritionSuggestions && <div className="info-box"><strong>Suggested preferences:</strong> {[...nutritionSuggestions.dietary_preferences, ...nutritionSuggestions.cuisine_preferences].map(optionLabel).join(', ')} · {nutritionSuggestions.meals_per_day} meals and {nutritionSuggestions.snacks_per_day} snacks per day <button type="button" className="btn btn-ghost btn-xs" onClick={applyNutritionSuggestions}>Use suggestions</button></div>}
+          {nutritionSuggestions && <div className="info-box"><strong>Suggested preferences:</strong> {[...nutritionSuggestions.dietary_preferences, ...nutritionSuggestions.cuisine_preferences].map(optionLabel).join(', ')} · {nutritionSuggestions.meals_per_day} meals and {nutritionSuggestions.snacks_per_day} snacks per day <button type="button" className="btn btn-ghost btn-xs" onClick={applyNutritionSuggestions}>Use suggestions</button><AiAttribution metadata={nutritionSuggestionMetadata as { provider?: string; model?: string; tokens_used?: number; latency_ms?: number; steps?: { provider?: string; model?: string; tokens_used?: number; latency_ms?: number }[] | undefined } | null} /></div>}
           <div className="nutrition-panel-section"><div className="wizard-subsection-grid">
             <div>{nutritionChipField('dietary_preferences', 'Dietary preferences', dietaryOptions)}{nutritionChipField('cuisine_preferences', 'Cuisine preferences', [])}</div>
             <div>{nutritionChipField('dietary_restrictions', 'Allergies and intolerances', allergyOptions)}{nutritionChipField('disliked_ingredients', 'Ingredients to avoid', [])}</div>
