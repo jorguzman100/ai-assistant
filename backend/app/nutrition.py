@@ -22,6 +22,17 @@ MICRONUTRIENTS = {
     'omega_3': 'g',
 }
 
+MICRONUTRIENT_REFERENCES = {
+    'iron': 18,
+    'vitamin_d': 20,
+    'vitamin_b12': 2.4,
+    'calcium': 1300,
+    'magnesium': 420,
+    'potassium': 4700,
+    'vitamin_c': 90,
+    'omega_3': 1.6,
+}
+
 NUTRIENTS = {**MACRONUTRIENTS, **MICRONUTRIENTS}
 
 
@@ -113,12 +124,20 @@ def calculate_ingredient_nutrition(conn, ingredient_lines, base_servings, servin
 
     totals = {name: float(value * scale_factor) for name, value in base_totals.items()}
     per_serving = {name: float(value / base_servings) for name, value in base_totals.items()}
+    micronutrient_reference_total = sum(
+        per_serving[name] / reference for name, reference in MICRONUTRIENT_REFERENCES.items()
+    )
     micronutrients_per_serving = {
         name: {
             'amount': per_serving[name],
             'unit': unit,
             'estimated_ingredients': len(estimated_ingredients[name]),
             'total_ingredients': len(ingredient_lines),
+            'reference_amount': MICRONUTRIENT_REFERENCES[name],
+            'reference_percent': round(per_serving[name] / MICRONUTRIENT_REFERENCES[name] * 100, 1),
+            'chart_percent': round(
+                per_serving[name] / MICRONUTRIENT_REFERENCES[name] / micronutrient_reference_total * 100, 2
+            ) if micronutrient_reference_total else 0,
         }
         for name, unit in MICRONUTRIENTS.items()
     }

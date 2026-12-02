@@ -1,4 +1,4 @@
-# Seed the shared recipe catalog, then rebuild the demo account through live handlers
+# Seed the catalog and Ana's development demo account
 import json
 import re
 from datetime import datetime, time, timedelta, timezone
@@ -6,6 +6,7 @@ from pathlib import Path
 
 from psycopg.types.json import Jsonb
 
+from app.config import APP_ENV
 from app.database.db import encrypt_value, get_conn
 from app.embeddings import load_catalog_embeddings
 from app.nutrition import save_recipe_nutrition
@@ -14,6 +15,7 @@ from app.nutrition import save_recipe_nutrition
 DATA_FOLDER = Path(__file__).parent
 DEMO_EMAIL = "ana.rivera@example.com"
 DEMO_PASSWORD = "demo-password"
+DEMO_SEED_VERSION = 2
 ALLERGEN_LABELS = {
     "milk": "milk",
     "lactose": "lactose",
@@ -125,6 +127,7 @@ def allergen_display_label(tags, status):
 def seed_recipe_catalog():
     recipe_data = json.loads((DATA_FOLDER / "recipes.json").read_text(encoding="utf-8"))
     source_recipes = recipe_data["recipes"]
+    source_ingredients = recipe_data.get("ingredients", [])
     with get_conn() as conn:
         existing_catalog = conn.execute(
             "SELECT EXISTS (SELECT 1 FROM recipes) OR EXISTS (SELECT 1 FROM ingredients) AS has_catalog"
@@ -132,6 +135,31 @@ def seed_recipe_catalog():
         if existing_catalog["has_catalog"]:
             recipes_by_id = {recipe["slug"]: recipe for recipe in source_recipes}
             refresh_recipe_ids = set()
+            stored_ingredient_ids = {row["id"] for row in conn.execute("SELECT id FROM ingredients").fetchall()}
+            for ingredient in source_ingredients:
+                if ingredient["id"] in stored_ingredient_ids:
+                    continue
+                allergen_tags, allergen_status, shopping_category, allergen_source = ingredient_metadata([ingredient["name"], *ingredient.get("aliases", [])])
+                conn.execute(
+                    "INSERT INTO ingredients (id, name, aliases, shopping_category, allergen_tags, allergen_status, nutrition_profile) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s) ON CONFLICT (id) DO NOTHING",
+                    (
+                        ingredient["id"], ingredient["name"], ingredient.get("aliases", []), shopping_category,
+                        allergen_tags, allergen_status, Jsonb({
+                            "nutrition_per_100g": ingredient["nutrition_per_100g"],
+                            "density_g_per_ml": ingredient["density_g_per_ml"],
+                            "density_source": ingredient["density_source"],
+                            "profile_source": ingredient["profile_source"],
+                            "profile_note": ingredient.get("profile_note"),
+                            "allergen_classification": {
+                                "tags": allergen_tags,
+                                "status": allergen_status,
+                                "source": allergen_source,
+                                "display_label": allergen_display_label(allergen_tags, allergen_status),
+                            },
+                        }),
+                    ),
+                )
             corrected_ingredient_ids = []
             profile_corrections = {
                 ingredient["id"]: {
@@ -217,9 +245,9 @@ def seed_recipe_catalog():
                     "UPDATE recipes SET dietary_tags = %s, assumptions = %s, updated_at = now() WHERE id = %s",
                     (sorted(diets), Jsonb(assumptions), recipe_id),
                 )
+            load_catalog_embeddings(conn, recipe_data, ingredient_metadata)
             return
 
-    source_ingredients = recipe_data.get("ingredients", [])
     required_nutrients = set(recipe_data["nutrition_profile_fields"])
     allowed_diets = {
         "vegetarian", "vegan", "pescatarian", "keto", "mediterranean", "flexitarian", "paleo",
@@ -500,49 +528,41 @@ def onboarding_values(main):
     return profile, goal_inputs
 
 
-# Build one dated schedule so every handler sees only earlier simulated entries
-def demo_events():
+# Use recent dated demo records so every page has current database-backed examples
+def demo_events(today, zone):
     events = []
     weights = [74.8, 74.2, 73.7, 73.1, 72.5, 71.9, 71.1, 70.0]
-    weight_dates = ["2026-10-01", "2026-10-08", "2026-10-15", "2026-10-22", "2026-10-29", "2026-11-05", "2026-11-12", "2026-11-18"]
-    for day, weight in zip(weight_dates, weights):
-        time = "09:00:00" if day == "2026-10-01" else "07:30:00"
-        events.append((f"{day}T{time}+00:00", "weight", {"weight_kg": weight, "note": "Morning weigh-in"}))
+    weight_offsets = [55, 48, 41, 34, 27, 20, 13, 6]
+    for day_offset, weight in zip(weight_offsets, weights):
+        event_time = datetime.combine(today - timedelta(days=day_offset), time(hour=7, minute=30), tzinfo=zone)
+        events.append((event_time, "weight", {"weight_kg": weight, "note": "Morning weigh-in"}))
 
-    events.append(("2026-11-01T10:00:00+00:00", "profile", {"weight_kg": 72.4}))
+    profile_time = datetime.combine(today - timedelta(days=30), time(hour=10), tzinfo=zone)
+    events.append((profile_time, "profile", {"weight_kg": 72.4}))
 
     activity_weeks = [
-        ("2026-10-03", "2026-10-05", "2026-10-07", 9, 14, 12),
-        ("2026-10-10", "2026-10-12", "2026-10-14", 10, 16, 14),
-        ("2026-10-17", "2026-10-19", "2026-10-21", 11, 18, 16),
-        ("2026-10-24", "2026-10-26", "2026-10-28", 12, 20, 18),
-        ("2026-10-31", "2026-11-02", "2026-11-04", 13, 22, 20),
-        ("2026-11-07", "2026-11-09", "2026-11-11", 14, 24, 23),
-        ("2026-11-14", "2026-11-16", "2026-11-18", 15, 26, 27),
+        (9, 14, 12), (10, 16, 14), (11, 18, 16), (12, 20, 18),
+        (13, 22, 20), (14, 24, 23), (15, 26, 25), (16, 28, 27),
     ]
-    for run_day, strength_day, walk_day, pushups, squats, run_minutes in activity_weeks:
-        events.append((f"{run_day}T09:00:00+00:00", "activity", {"activity_type": "run", "intensity": "moderate", "duration_minutes": 25 + run_minutes // 2, "endurance_run_minutes": run_minutes, "note": "Easy neighborhood run"}))
-        events.append((f"{strength_day}T18:00:00+00:00", "activity", {"activity_type": "strength", "intensity": "moderate", "duration_minutes": 30, "strength_pushups": pushups, "strength_squats": squats, "note": "Short bodyweight strength session"}))
-        events.append((f"{walk_day}T17:30:00+00:00", "activity", {"activity_type": "walk", "intensity": "light", "duration_minutes": 35 + (run_minutes - 12), "endurance_walk_minutes": 30 + (run_minutes - 12), "note": "Brisk evening walk"}))
+    for week_index, (pushups, squats, run_minutes) in enumerate(activity_weeks):
+        week_end = today - timedelta(days=49 - week_index * 7)
+        run_day = week_end - timedelta(days=3)
+        strength_day = week_end - timedelta(days=2)
+        walk_day = week_end - timedelta(days=1)
+        events.append((datetime.combine(run_day, time(hour=9), tzinfo=zone), "activity", {"activity_type": "run", "intensity": "moderate", "duration_minutes": 25 + run_minutes // 2, "endurance_run_minutes": run_minutes, "note": "Easy neighborhood run"}))
+        events.append((datetime.combine(strength_day, time(hour=18), tzinfo=zone), "activity", {"activity_type": "strength", "intensity": "moderate", "duration_minutes": 30, "strength_pushups": pushups, "strength_squats": squats, "note": "Short bodyweight strength session"}))
+        events.append((datetime.combine(walk_day, time(hour=17, minute=30), tzinfo=zone), "activity", {"activity_type": "walk", "intensity": "light", "duration_minutes": 35 + (run_minutes - 12), "endurance_walk_minutes": 30 + (run_minutes - 12), "note": "Brisk evening walk"}))
 
     habit_weeks = [
-        ("2026-10-02", 7.0, 7, 10, 8),
-        ("2026-10-09", 7.2, 8, 15, 9),
-        ("2026-10-16", 7.3, 8, 20, 10),
-        ("2026-10-23", 7.5, 8, 25, 11),
-        ("2026-10-30", 7.6, 9, 30, 12),
-        ("2026-11-06", 7.8, 8, 45, 13),
-        ("2026-11-13", 8.0, 9, 60, 15),
+        (7.0, 7, 10, 8), (7.2, 8, 15, 9), (7.3, 8, 20, 10), (7.5, 8, 25, 11),
+        (7.6, 9, 30, 12), (7.8, 8, 45, 13), (8.0, 9, 60, 15), (7.7, 8, 35, 14),
     ]
-    for day, sleep, water, outdoor, meditation in habit_weeks:
-        events.append((f"{day}T08:00:00+00:00", "habit", {"habit_type": "sleep_hours", "value": sleep, "unit": "hours", "note": "Sleep check-in"}))
-        date = datetime.fromisoformat(day).date()
-        water_day = date + timedelta(days=1)
-        events.append((f"{water_day.isoformat()}T12:00:00+00:00", "habit", {"habit_type": "water_glasses", "value": water, "unit": "glasses", "note": "Kept a water bottle nearby"}))
-        outdoor_day = date + timedelta(days=3)
-        events.append((f"{outdoor_day.isoformat()}T16:00:00+00:00", "habit", {"habit_type": "outdoor_minutes", "value": outdoor, "unit": "minutes", "note": "Fresh air after work"}))
-        meditation_day = date + timedelta(days=5)
-        events.append((f"{meditation_day.isoformat()}T20:30:00+00:00", "habit", {"habit_type": "meditation_minutes", "value": meditation, "unit": "minutes", "note": "Evening wind-down"}))
+    for week_index, (sleep, water, outdoor, meditation) in enumerate(habit_weeks):
+        week_start = today - timedelta(days=55 - week_index * 7)
+        events.append((datetime.combine(week_start, time(hour=8), tzinfo=zone), "habit", {"habit_type": "sleep_hours", "value": sleep, "unit": "hours", "note": "Sleep check-in"}))
+        events.append((datetime.combine(week_start + timedelta(days=1), time(hour=12), tzinfo=zone), "habit", {"habit_type": "water_glasses", "value": water, "unit": "glasses", "note": "Kept a water bottle nearby"}))
+        events.append((datetime.combine(week_start + timedelta(days=3), time(hour=16), tzinfo=zone), "habit", {"habit_type": "outdoor_minutes", "value": outdoor, "unit": "minutes", "note": "Fresh air after work"}))
+        events.append((datetime.combine(week_start + timedelta(days=5), time(hour=20, minute=30), tzinfo=zone), "habit", {"habit_type": "meditation_minutes", "value": meditation, "unit": "minutes", "note": "Evening wind-down"}))
 
     return sorted(events, key=lambda event: event[0])
 
@@ -572,7 +592,7 @@ def seed_demo_meal_plans(main, user_id, authorization, today, timezone_name, mea
             candidates = []
             for row in rows:
                 try:
-                    candidates.append(main.meal_plan_catalog_recipe(conn, row["id"], meal_type, food_rules))
+                    candidates.append(main.meal_plan_catalog_recipe(conn, row["id"], meal_type, food_rules, user_id))
                 except main.HTTPException:
                     continue
                 if len(candidates) == 8:
@@ -618,33 +638,73 @@ def seed_demo_meal_plans(main, user_id, authorization, today, timezone_name, mea
     save_plan("weekly", today)
 
 
-# Add one approved community example to Ana's demo account without changing the catalog
-def seed_demo_community_review(user_id):
+# Add member reviews from Ana's demo account on catalog recipes
+def seed_demo_community_reviews(user_id):
+    reviews = [
+        ("harira", 5, "The tomato, lentils, and lemon make this filling, and the instructions are easy to follow."),
+        ("ackee-and-saltfish", 4, "A satisfying breakfast with a good balance of savory flavors."),
+        ("vitumbua", 5, "Soft, lightly sweet, and simple to serve warm."),
+    ]
     with get_conn() as conn:
-        conn.execute(
-            "INSERT INTO community_recipe_reviews (user_id, recipe_id, rating, review_text, status) "
-            "VALUES (%s, 'harira', 5, %s, 'approved') "
-            "ON CONFLICT (recipe_id, user_id) DO NOTHING",
-            (user_id, "The tomato, lentils, and lemon make this filling, and the instructions are easy to follow."),
-        )
+        for recipe_id, rating, review_text in reviews:
+            conn.execute(
+                "INSERT INTO community_recipe_reviews (user_id, recipe_id, rating, review_text, status) "
+                "VALUES (%s, %s, %s, %s, 'approved') ON CONFLICT (recipe_id, user_id) DO NOTHING",
+                (user_id, recipe_id, rating, review_text),
+            )
 
 
-# Seed Ana's profile and history only when her account is not already in the database
+# Remove only Ana's saved demo feature records before rebuilding her demo data
+def clear_demo_user_data(conn, user_id):
+    conn.execute("DELETE FROM ai_recommendations WHERE user_id = %s", (user_id,))
+    conn.execute("DELETE FROM ai_insights WHERE user_id = %s", (user_id,))
+    conn.execute("DELETE FROM user_achievements WHERE user_id = %s", (user_id,))
+    conn.execute("DELETE FROM goal_milestones WHERE goal_id IN (SELECT id FROM goals WHERE user_id = %s)", (user_id,))
+    conn.execute("DELETE FROM goal_history WHERE user_id = %s", (user_id,))
+    conn.execute("DELETE FROM nutrition_logs WHERE user_id = %s", (user_id,))
+    conn.execute("DELETE FROM activity_logs WHERE user_id = %s", (user_id,))
+    conn.execute("DELETE FROM habit_logs WHERE user_id = %s", (user_id,))
+    conn.execute("DELETE FROM health_metrics WHERE user_id = %s", (user_id,))
+    conn.execute("DELETE FROM health_profile_history WHERE user_id = %s", (user_id,))
+    conn.execute("DELETE FROM community_recipe_reviews WHERE user_id = %s", (user_id,))
+    conn.execute("DELETE FROM user_generated_recipes WHERE user_id = %s", (user_id,))
+    conn.execute("DELETE FROM meal_plans WHERE user_id = %s", (user_id,))
+    conn.execute("DELETE FROM goals WHERE user_id = %s", (user_id,))
+    conn.execute("DELETE FROM health_profiles WHERE user_id = %s", (user_id,))
+    conn.execute("DELETE FROM privacy_settings WHERE user_id = %s", (user_id,))
+    conn.execute("DELETE FROM settings_history WHERE user_id = %s", (user_id,))
+    conn.execute("DELETE FROM consent_records WHERE user_id = %s", (user_id,))
+
+
+# Seed Ana's development profile when the saved demo version is out of date
 def seed_demo_user():
+    if APP_ENV != "development":
+        return
     from app import main
 
+    seed_created_at = datetime.now(timezone.utc) - timedelta(days=60)
     with get_conn() as conn:
-        user = conn.execute("SELECT id FROM users WHERE email = %s", (DEMO_EMAIL,)).fetchone()
-        if user:
+        user = conn.execute("SELECT id, created_at, demo_seed_version FROM users WHERE email = %s", (DEMO_EMAIL,)).fetchone()
+        if user and user["demo_seed_version"] is not None and user["demo_seed_version"] >= DEMO_SEED_VERSION:
             return
-        user = conn.execute(
-            "INSERT INTO users (email, email_verified, password_hash, display_name, unit_preference, created_at, updated_at) VALUES (%s, true, %s, %s, 'metric', %s, %s) RETURNING id",
-            (DEMO_EMAIL, main.password_hasher.hash(DEMO_PASSWORD), encrypt_value("Ana Rivera"), datetime(2026, 10, 1, tzinfo=timezone.utc), datetime(2026, 10, 1, tzinfo=timezone.utc)),
-        ).fetchone()
-        user_id = user["id"]
+        if user:
+            user_id = user["id"]
+            created_at = user["created_at"]
+            clear_demo_user_data(conn, user_id)
+            conn.execute(
+                "UPDATE users SET email_verified = true, display_name = %s, unit_preference = 'metric', updated_at = now() WHERE id = %s",
+                (encrypt_value("Ana Rivera"), user_id),
+            )
+        else:
+            created_at = seed_created_at
+            user = conn.execute(
+                "INSERT INTO users (email, email_verified, password_hash, display_name, unit_preference, created_at, updated_at) VALUES (%s, true, %s, %s, 'metric', %s, %s) RETURNING id",
+                (DEMO_EMAIL, main.password_hasher.hash(DEMO_PASSWORD), encrypt_value("Ana Rivera"), created_at, created_at),
+            ).fetchone()
+            user_id = user["id"]
 
     authorization = f"Bearer {main.create_access_token({'id': user_id, 'email': DEMO_EMAIL})}"
-    onboarding_time = datetime(2026, 10, 1, 8, tzinfo=timezone.utc)
+    onboarding_time = created_at.replace(hour=8)
     consent_rows = capture_seed_rows(user_id)["consent_records"]
     main.update_profile(
         main.ProfileUpdateInput(consents=main.ConsentInput(terms_of_service=True, health_data=True, ai_processing=True)),
@@ -684,7 +744,7 @@ def seed_demo_user():
     _, nutrition_zone = main.nutrition_timezone(nutrition_profile)
     local_now = datetime.now(nutrition_zone)
     meal_times = [("breakfast", 8), ("lunch", 13), ("dinner", 19)]
-    nutrition_days = [*range(14), 20, 26, 29, 44, 58]
+    nutrition_days = [*range(1, 14), 20, 26, 29, 44, 58]
     nutrition_menus = [
         ("vitumbua", "ceviche", "nyama-choma"),
         ("ackee-and-saltfish", "tom-yum-goong", "harira"),
@@ -710,15 +770,10 @@ def seed_demo_user():
         day_entries = []
         for (meal_type, hour), recipe_id in zip(meal_times, menu):
             logged_at = datetime.combine(log_date, time(hour=hour), tzinfo=nutrition_zone)
-            if day_offset == 0 and logged_at > local_now:
-                continue
             day_entries.append((logged_at, meal_type, recipe_id))
-        if day_offset == 0 and not day_entries:
-            day_entries.append((local_now - timedelta(minutes=2), "breakfast", menu[0]))
         nutrition_entries.extend(day_entries)
     # Route each dated log through the exact function called by its live API endpoint
-    for raw_time, kind, values in demo_events():
-        event_time = datetime.fromisoformat(raw_time)
+    for event_time, kind, values in demo_events(local_now.date(), nutrition_zone):
         old_rows = capture_seed_rows(user_id)
         if kind == "weight":
             main.create_health_metric(main.WeightLogInput(recorded_at=event_time, **values), authorization)
@@ -746,4 +801,6 @@ def seed_demo_user():
     with get_conn() as conn:
         main.recalculate_wellness_score(conn, user_id, authorization=authorization)
     seed_demo_meal_plans(main, user_id, authorization, local_now.date(), nutrition_zone.key, nutrition_profile.get("preferred_meal_times") or {})
-    seed_demo_community_review(user_id)
+    seed_demo_community_reviews(user_id)
+    with get_conn() as conn:
+        conn.execute("UPDATE users SET demo_seed_version = %s WHERE id = %s", (DEMO_SEED_VERSION, user_id))

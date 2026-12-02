@@ -338,7 +338,7 @@ def rank_eligible_recipes(conn, query, eligible_recipe_ids, soft_preferences=(),
         "COALESCE(c.average_rating, 0)::float8 AS average_rating, COALESCE(c.review_count, 0)::int AS review_count "
         "FROM recipes r LEFT JOIN ("
         "SELECT recipe_id, AVG(rating)::float8 AS average_rating, COUNT(*)::int AS review_count "
-        "FROM community_recipe_reviews WHERE status = 'approved' AND recipe_id = ANY(%s) GROUP BY recipe_id"
+        "FROM community_recipe_reviews WHERE recipe_id = ANY(%s) GROUP BY recipe_id"
         ") c ON c.recipe_id = r.id "
         "WHERE r.id = ANY(%s) AND r.embedding IS NOT NULL AND r.embedding_model = %s "
         "ORDER BY r.embedding <=> %s::vector LIMIT %s",

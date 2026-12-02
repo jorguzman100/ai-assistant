@@ -56,7 +56,7 @@ export default function Auth({ onAuthenticated }: AuthProps) {
   const params = new URLSearchParams(window.location.search)
   const page = window.location.pathname
   const [mode, setMode] = useState(page === '/verify' ? 'verify' : page === '/reset' ? 'reset' : 'login')
-  const [values, setValues] = useState<AuthValues>({ name: '', email: 'ana.rivera@example.com', password: 'demo-password', confirm: '', totp: '', remember: true, enableTotp: false })
+  const [values, setValues] = useState<AuthValues>({ name: '', email: '', password: '', confirm: '', totp: '', remember: true, enableTotp: false })
   const [errors, setErrors] = useState<AuthErrors>({})
   const [message, setMessage] = useState(params.get('oauth_error') || '')
   const [messageType, setMessageType] = useState('danger')

@@ -21,3 +21,7 @@ frontend/playwright-report/
 postgres_data/
 pg_data/
 .DS_Store
+
+# Keep the requested Playwright tests while ignoring their generated results
+!frontend/tests/
+!frontend/tests/**

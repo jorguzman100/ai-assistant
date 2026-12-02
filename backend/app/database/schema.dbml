@@ -142,6 +142,7 @@ Table users {
   email citext [unique, not null]
   email_verified boolean [not null, default: false]
   password_hash text
+  demo_seed_version integer [note: 'Development demo seed reset version']
   totp_secret_enc bytea
   totp_encryption_version smallint [not null, default: 1]
   totp_enabled boolean [not null, default: false]
@@ -543,9 +544,12 @@ Table nutrition_logs {
   logged_at timestamptz [not null]
   nutrition_data jsonb [not null, note: 'Python-calculated nutrient snapshot for the selected servings']
   metric_snapshot jsonb [note: 'Nutrition score and goal progress deltas calculated by the backend']
+  meal_plan_id uuid [ref: > meal_plans.id, note: 'Meal plan slot that created this consumption log']
+  plan_slot_key text
   created_at timestamptz [not null, default: `now()`]
   indexes {
     (user_id, logged_at)
+    (meal_plan_id, plan_slot_key) [unique, note: 'One consumption log per planned slot']
   }
 }
 
@@ -566,15 +570,27 @@ Table community_recipe_reviews {
   user_id uuid [not null, ref: > users.id]
   rating smallint [not null, note: '1 to 5 stars']
   review_text text [not null, default: '']
-  status text [not null, default: 'pending', note: 'pending | approved | rejected']
+  status text [not null, default: 'approved', note: 'Legacy storage field; reviews display immediately']
   moderated_by uuid [ref: > users.id]
   moderated_at timestamptz
   created_at timestamptz [not null, default: `now()`]
   updated_at timestamptz [not null, default: `now()`]
   indexes {
     (recipe_id, user_id) [unique]
-    (created_at) [note: 'Pending moderation queue']
-    (recipe_id, rating) [note: 'Approved community ratings']
+    (recipe_id, rating)
+  }
+}
+
+Table ai_recipe_perspectives {
+  id bigint [pk, increment]
+  recipe_id text [not null, ref: > recipes.id]
+  focus text [not null]
+  perspective text [not null]
+  rating smallint [note: 'AI-generated review rating from 1 to 5 stars']
+  ai_metadata json [not null]
+  created_at timestamptz [not null, default: `now()`]
+  indexes {
+    (recipe_id, created_at)
   }
 }
 

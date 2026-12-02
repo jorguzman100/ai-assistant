@@ -10,7 +10,7 @@
   "counts": {
     "recipes": 501,
     "countries": 127,
-    "ingredients": 755,
+    "ingredients": 756,
     "steps": 3242
   },
   "countries": [
@@ -189173,6 +189173,81 @@
       "density_source": "AI estimate; common ingredient density default",
       "profile_source": "USDA FoodData Central",
       "profile_note": null
+    },
+    {
+      "id": "strawberries_raw",
+      "name": "Strawberries, raw",
+      "aliases": [
+        "Strawberry, raw",
+        "Strawberries",
+        "Strawberry"
+      ],
+      "nutrition_per_100g": {
+        "calories": {
+          "amount": 32.0,
+          "unit": "kcal",
+          "source": "USDA FoodData Central SR Legacy, NDB 09316"
+        },
+        "protein": {
+          "amount": 0.67,
+          "unit": "g",
+          "source": "USDA FoodData Central SR Legacy, NDB 09316"
+        },
+        "carbs": {
+          "amount": 7.68,
+          "unit": "g",
+          "source": "USDA FoodData Central SR Legacy, NDB 09316"
+        },
+        "fats": {
+          "amount": 0.3,
+          "unit": "g",
+          "source": "USDA FoodData Central SR Legacy, NDB 09316"
+        },
+        "iron": {
+          "amount": 0.41,
+          "unit": "mg",
+          "source": "USDA FoodData Central SR Legacy, NDB 09316"
+        },
+        "vitamin_d": {
+          "amount": 0.0,
+          "unit": "µg",
+          "source": "USDA FoodData Central SR Legacy, NDB 09316"
+        },
+        "vitamin_b12": {
+          "amount": 0.0,
+          "unit": "µg",
+          "source": "USDA FoodData Central SR Legacy, NDB 09316"
+        },
+        "calcium": {
+          "amount": 16.0,
+          "unit": "mg",
+          "source": "USDA FoodData Central SR Legacy, NDB 09316"
+        },
+        "magnesium": {
+          "amount": 13.0,
+          "unit": "mg",
+          "source": "USDA FoodData Central SR Legacy, NDB 09316"
+        },
+        "potassium": {
+          "amount": 153.0,
+          "unit": "mg",
+          "source": "USDA FoodData Central SR Legacy, NDB 09316"
+        },
+        "omega_3": {
+          "amount": 0.02,
+          "unit": "g",
+          "source": "AI estimate; omega-3 is not reported by USDA SR Legacy NDB 09316"
+        },
+        "vitamin_c": {
+          "amount": 58.8,
+          "unit": "mg",
+          "source": "USDA FoodData Central SR Legacy, NDB 09316"
+        }
+      },
+      "density_g_per_ml": 1.0,
+      "density_source": "AI estimate; used only when a recipe quantity is given in milliliters",
+      "profile_source": "USDA FoodData Central SR Legacy, NDB 09316",
+      "profile_note": "Omega-3 is an AI estimate because the USDA record does not report it."
     }
   ],
   "nutrition_profile_fields": [

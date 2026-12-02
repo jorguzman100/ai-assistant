@@ -4,7 +4,7 @@ import re
 from psycopg.types.json import Jsonb
 
 from app.database.db import get_conn
-from app.config import AUTH_SECRET, DATA_ENCRYPTION_KEY
+from app.config import APP_ENV, AUTH_SECRET, DATA_ENCRYPTION_KEY
 
 
 # Keep achievement descriptions in the database while user awards come from live records
@@ -122,6 +122,7 @@ CREATE TABLE IF NOT EXISTS users (
 );
 
 ALTER TABLE users ADD COLUMN IF NOT EXISTS totp_encryption_version smallint NOT NULL DEFAULT 1;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS demo_seed_version integer;
 
 CREATE TABLE IF NOT EXISTS oauth_accounts (
     id uuid PRIMARY KEY,
@@ -591,7 +592,7 @@ CREATE TABLE IF NOT EXISTS community_recipe_reviews (
     user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     rating smallint NOT NULL CHECK (rating BETWEEN 1 AND 5),
     review_text text NOT NULL DEFAULT '',
-    status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected')),
+    status text NOT NULL DEFAULT 'approved' CHECK (status IN ('pending', 'approved', 'rejected')),
     moderated_by uuid REFERENCES users(id) ON DELETE SET NULL,
     moderated_at timestamptz,
     created_at timestamptz NOT NULL DEFAULT now(),
@@ -599,10 +600,24 @@ CREATE TABLE IF NOT EXISTS community_recipe_reviews (
     UNIQUE (recipe_id, user_id)
 );
 
-CREATE INDEX IF NOT EXISTS community_recipe_reviews_pending_idx
-    ON community_recipe_reviews (created_at) WHERE status = 'pending';
-CREATE INDEX IF NOT EXISTS community_recipe_reviews_approved_idx
-    ON community_recipe_reviews (recipe_id, rating) WHERE status = 'approved';
+ALTER TABLE community_recipe_reviews ALTER COLUMN status SET DEFAULT 'approved';
+CREATE INDEX IF NOT EXISTS community_recipe_reviews_recipe_idx
+    ON community_recipe_reviews (recipe_id, rating);
+
+CREATE TABLE IF NOT EXISTS ai_recipe_perspectives (
+    id bigserial PRIMARY KEY,
+    recipe_id text NOT NULL REFERENCES recipes(id) ON DELETE CASCADE,
+    focus text NOT NULL,
+    perspective text NOT NULL,
+    rating smallint CHECK (rating BETWEEN 1 AND 5),
+    ai_metadata jsonb NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+
+ALTER TABLE ai_recipe_perspectives ADD COLUMN IF NOT EXISTS rating smallint CHECK (rating BETWEEN 1 AND 5);
+
+CREATE INDEX IF NOT EXISTS ai_recipe_perspectives_recipe_created_idx
+    ON ai_recipe_perspectives (recipe_id, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS user_generated_recipes (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -614,6 +629,8 @@ CREATE TABLE IF NOT EXISTS user_generated_recipes (
 );
 
 CREATE INDEX IF NOT EXISTS user_generated_recipes_user_created_idx ON user_generated_recipes (user_id, created_at DESC);
+
+ALTER TABLE nutrition_logs ADD COLUMN IF NOT EXISTS generated_recipe_id uuid REFERENCES user_generated_recipes(id) ON DELETE SET NULL;
 
 CREATE TABLE IF NOT EXISTS meal_plans (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -629,6 +646,10 @@ CREATE TABLE IF NOT EXISTS meal_plans (
     created_at timestamptz NOT NULL DEFAULT now()
 );
 
+ALTER TABLE nutrition_logs ADD COLUMN IF NOT EXISTS meal_plan_id uuid REFERENCES meal_plans(id) ON DELETE SET NULL;
+ALTER TABLE nutrition_logs ADD COLUMN IF NOT EXISTS plan_slot_key text;
+CREATE UNIQUE INDEX IF NOT EXISTS nutrition_logs_plan_slot_idx ON nutrition_logs (meal_plan_id, plan_slot_key) WHERE meal_plan_id IS NOT NULL AND plan_slot_key IS NOT NULL;
+
 ALTER TABLE meal_plans ADD COLUMN IF NOT EXISTS nutritional_balance_score numeric(5,2);
 ALTER TABLE meal_plans ADD COLUMN IF NOT EXISTS diversity_index numeric(5,2);
 ALTER TABLE meal_plans ADD COLUMN IF NOT EXISTS micronutrient_coverage jsonb;
@@ -636,6 +657,22 @@ ALTER TABLE meal_plans ADD COLUMN IF NOT EXISTS weekly_trends jsonb;
 ALTER TABLE meal_plans ADD COLUMN IF NOT EXISTS sustainability_metrics jsonb;
 
 CREATE INDEX IF NOT EXISTS meal_plans_user_created_idx ON meal_plans (user_id, created_at DESC);
+
+DELETE FROM nutrition_logs nl
+USING meal_plans old_plan
+WHERE nl.meal_plan_id = old_plan.id
+  AND nl.user_id = old_plan.user_id
+  AND nl.plan_slot_key IS NOT NULL
+  AND EXISTS (
+      SELECT 1
+      FROM meal_plans new_plan
+      CROSS JOIN LATERAL jsonb_array_elements(COALESCE(new_plan.plan_data->'days', '[]'::jsonb)) AS day_row(day_data)
+      CROSS JOIN LATERAL jsonb_array_elements(COALESCE(day_row.day_data->'meals', '[]'::jsonb)) AS meal_row(meal_data)
+      WHERE new_plan.user_id = old_plan.user_id
+        AND new_plan.created_at > old_plan.created_at
+        AND meal_row.meal_data->>'slot_key' = nl.plan_slot_key
+        AND COALESCE(meal_row.meal_data->>'recipe_id', '') <> COALESCE(nl.generated_recipe_id::text, nl.recipe_id)
+  );
 
 CREATE TABLE IF NOT EXISTS meal_plan_shopping_lists (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -673,7 +710,7 @@ def clean_ai_value(value, remove_notes=False, remove_links=False):
     return value
 
 
-# Create the schema first, clean old AI rows, then seed the demo account
+# Create the schema before loading the catalog and local demo account
 def bootstrap():
     with get_conn() as conn:
         conn.execute(SCHEMA_SQL)
@@ -710,4 +747,5 @@ def bootstrap():
     from app.database.seed import seed_demo_user, seed_recipe_catalog
 
     seed_recipe_catalog()
-    seed_demo_user()
+    if APP_ENV == "development":
+        seed_demo_user()

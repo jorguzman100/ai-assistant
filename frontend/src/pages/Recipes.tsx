@@ -1,5 +1,5 @@
 // Search the stored recipe catalog and show its database-backed details
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import { api } from '../lib/api'
 import type { ApiObject } from '../types'
@@ -18,6 +18,7 @@ const micronutrients = [
   { key: 'omega_3', label: 'Omega-3', unit: 'g' },
   { key: 'vitamin_c', label: 'Vitamin C', unit: 'mg' },
 ]
+const micronutrientColors = ['var(--t-nutrition)', 'var(--primary)', '#60a5fa', '#f59e0b', '#a78bfa', '#fb7185', '#34d399', '#f97316']
 
 type IngredientOption = { id: string; label: string; value: string }
 type CuisineOption = { label: string; value: string }
@@ -70,6 +71,10 @@ export default function Recipes() {
   const [generationStatus, setGenerationStatus] = useState('idle')
   const [generationError, setGenerationError] = useState('')
   const [servingsInput, setServingsInput] = useState('2')
+  const [portionStatus, setPortionStatus] = useState('idle')
+  const [portionError, setPortionError] = useState('')
+  const [variationStatus, setVariationStatus] = useState('idle')
+  const [variationError, setVariationError] = useState('')
   const [substitutionIngredient, setSubstitutionIngredient] = useState('')
   const [substitutionPreference, setSubstitutionPreference] = useState('')
   const [substitutionStatus, setSubstitutionStatus] = useState('idle')
@@ -78,10 +83,9 @@ export default function Recipes() {
   const [reviewText, setReviewText] = useState('')
   const [reviewStatus, setReviewStatus] = useState('idle')
   const [reviewError, setReviewError] = useState('')
-  const [moderationQueue, setModerationQueue] = useState<ApiObject[]>([])
-  const [moderationStatus, setModerationStatus] = useState('loading')
-  const [moderationError, setModerationError] = useState('')
-  const [moderatingId, setModeratingId] = useState('')
+  const [aiReviewStatus, setAiReviewStatus] = useState('idle')
+  const [aiReviewError, setAiReviewError] = useState('')
+  const recipeGenerationInFlight = useRef(false)
   const activeFilterCount = dietaryTags.length + allergens.length + Number(Boolean(includeIngredient)) + excludedIngredients.length
     + Object.values(numericFilters).filter(Boolean).length + Number(Boolean(maxMinutes)) + Number(Boolean(micronutrient))
 
@@ -138,23 +142,6 @@ export default function Recipes() {
     return () => { cancelled = true; window.clearTimeout(timer) }
   }, [availableSearch])
 
-  // Load real pending reviews from other community members
-  useEffect(() => {
-    let cancelled = false
-    api('/api/community/recipes/moderation')
-      .then((result) => {
-        if (cancelled) return
-        setModerationQueue(result.reviews || [])
-        setModerationStatus('ready')
-      })
-      .catch((error) => {
-        if (cancelled) return
-        setModerationStatus('error')
-        setModerationError(error instanceof Error ? error.message : 'Community moderation is unavailable.')
-      })
-    return () => { cancelled = true }
-  }, [])
-
   useEffect(() => {
     if (!detailOpen) return
     const previousOverflow = document.body.style.overflow
@@ -163,6 +150,14 @@ export default function Recipes() {
     window.addEventListener('keydown', closeOnEscape)
     return () => { document.body.style.overflow = previousOverflow; window.removeEventListener('keydown', closeOnEscape) }
   }, [detailOpen])
+
+  useEffect(() => {
+    const closeDrawerAfterNavigation = (event: MouseEvent) => {
+      if (event.target instanceof Element && event.target.closest('#sidebar .nav-item')) setSidebarOpen(false)
+    }
+    document.addEventListener('click', closeDrawerAfterNavigation)
+    return () => document.removeEventListener('click', closeDrawerAfterNavigation)
+  }, [])
 
   function toggleValue(values: string[], value: string, update: (next: string[]) => void) {
     update(values.includes(value) ? values.filter((item) => item !== value) : [...values, value])
@@ -219,22 +214,6 @@ export default function Recipes() {
     await loadRecipeResults(recipeSearchParams())
   }
 
-  async function clearRecipeFilters() {
-    setDietaryTags([])
-    setAllergens([])
-    setIncludeIngredient(null)
-    setExcludedIngredients([])
-    setIngredientSearch({ include: '', exclude: '' })
-    setIngredientOptions({ include: [], exclude: [] })
-    setNumericFilters({})
-    setMaxMinutes('')
-    setMicronutrient('')
-    setMicronutrientMin('')
-    const params = new URLSearchParams()
-    if (query.trim()) params.set('q', query.trim())
-    await loadRecipeResults(params)
-  }
-
   async function openRecipe(recipeId: string) {
     setDetailOpen(true)
     setSelectedRecipe(null)
@@ -244,10 +223,16 @@ export default function Recipes() {
       const result = await api(`/api/recipes/${encodeURIComponent(recipeId)}`)
       setSelectedRecipe(result)
       setServingsInput(String(result.recipe?.servings || 2))
+      setPortionStatus('idle')
+      setPortionError('')
       setReviewRating(String(result.community?.my_review?.rating || ''))
       setReviewText(result.community?.my_review?.review_text || '')
       setReviewStatus('idle')
       setReviewError('')
+      setVariationStatus('idle')
+      setVariationError('')
+      setAiReviewStatus('idle')
+      setAiReviewError('')
       setSubstitutionIngredient('')
       setDetailStatus('ready')
     } catch (error) {
@@ -266,10 +251,16 @@ export default function Recipes() {
     setDetailOpen(true)
     setSelectedRecipe(result)
     setServingsInput(String(result.recipe?.servings || 2))
+    setPortionStatus('idle')
+    setPortionError('')
     setReviewRating(String(result.community?.my_review?.rating || ''))
     setReviewText(result.community?.my_review?.review_text || '')
     setReviewStatus('idle')
     setReviewError('')
+    setVariationStatus('idle')
+    setVariationError('')
+    setAiReviewStatus('idle')
+    setAiReviewError('')
     setSubstitutionIngredient('')
     setDetailStatus('ready')
     setDetailError('')
@@ -277,55 +268,55 @@ export default function Recipes() {
 
   async function generateRecipe(event?: FormEvent<HTMLFormElement>, variationOf?: string) {
     event?.preventDefault()
+    if (recipeGenerationInFlight.current) return
+    recipeGenerationInFlight.current = true
     const variationRecipe = variationOf && selectedRecipe?.recipe?.id === variationOf ? selectedRecipe.recipe : null
-    const requestText = generationRequest.trim() || (variationRecipe ? `Create a variation of ${variationRecipe.title} with a different flavor profile` : '')
-    const variationMeal = variationRecipe?.meal_type === 'breakfast' ? 'breakfast' : variationRecipe?.meal_type === 'snack' ? 'snack' : 'dinner'
-    setGenerationStatus('loading')
-    setGenerationError('')
+    const requestText = variationRecipe ? `Create a variation of ${variationRecipe.title} with a different flavor profile` : generationRequest.trim()
+    const variationMeal = ['breakfast', 'lunch', 'dinner', 'snack'].includes(variationRecipe?.meal_type) ? variationRecipe?.meal_type : variationRecipe?.meal_type === 'dessert' ? 'snack' : 'dinner'
+    if (variationOf) {
+      setVariationStatus('loading')
+      setVariationError('')
+    } else {
+      setGenerationStatus('loading')
+      setGenerationError('')
+    }
     try {
       const result = await api('/api/recipes/generate', {
         method: 'POST',
         body: JSON.stringify({
           request: requestText,
           meal: variationRecipe ? variationMeal : generationMeal,
-          cuisine: selectedCuisine?.value || null,
+          cuisine: variationRecipe?.cuisine || selectedCuisine?.value || null,
           servings: Number(variationRecipe?.servings || generationServings),
-          dietary_tags: generationTags,
+          dietary_tags: variationRecipe?.dietary_tags || generationTags,
           available_ingredient_ids: availableIngredients.map((item) => item.id),
           variation_of: variationOf || null,
         }),
         timeout: 300000,
       })
       showRecipe(result)
-      setGenerationStatus('ready')
+      if (variationOf) setVariationStatus('ready')
+      else setGenerationStatus('ready')
     } catch (error) {
-      setGenerationStatus('error')
       const message = error instanceof Error ? error.message : ''
-      setGenerationError(/429|rate.?limit|quota/i.test(message)
+      const readableMessage = /429|rate.?limit|quota/i.test(message)
         ? 'Recipe generation is temporarily rate-limited by the AI providers. The recipe catalog is still available; please try again later.'
-        : message || 'Could not generate a recipe.')
-    }
-  }
-
-  async function updateServings() {
-    const count = Number(servingsInput)
-    if (!detail?.id || !Number.isInteger(count) || count < 1 || count > 20) {
-      setDetailError('Enter a serving count from 1 to 20.')
-      return
-    }
-    setDetailStatus('loading')
-    setDetailError('')
-    try {
-      const result = await api(`/api/recipes/${encodeURIComponent(detail.id)}?servings=${count}`)
-      showRecipe(result)
-    } catch (error) {
-      setDetailStatus('ready')
-      setDetailError(error instanceof Error ? error.message : 'Could not recalculate this recipe.')
+        : message || 'Could not generate a recipe.'
+      if (variationOf) {
+        setVariationStatus('error')
+        setVariationError(readableMessage)
+      } else {
+        setGenerationStatus('error')
+        setGenerationError(readableMessage)
+      }
+    } finally {
+      recipeGenerationInFlight.current = false
     }
   }
 
   async function substituteIngredient() {
     if (!detail?.id || !substitutionIngredient) return
+    const previousRecipe = selectedRecipe
     setSubstitutionStatus('loading')
     setSubstitutionError('')
     try {
@@ -339,6 +330,8 @@ export default function Recipes() {
         }),
         timeout: 300000,
       })
+      if (!result.recipe?.img && previousRecipe?.recipe?.img) result.recipe.img = previousRecipe.recipe.img
+      if (!result.community && previousRecipe?.community) result.community = previousRecipe.community
       showRecipe(result)
       setSubstitutionStatus('ready')
     } catch (error) {
@@ -347,14 +340,15 @@ export default function Recipes() {
     }
   }
 
-  // Save the current user's review and show its moderation state
+  // Save the current user's review and update the displayed rating
   async function submitReview(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!detail?.id || !selectedRecipe?.community || !reviewRating) return
+    const reviewRecipeId = detail?.review_recipe_id || detail?.id
+    if (!reviewRecipeId || !selectedRecipe?.community || !reviewRating) return
     setReviewStatus('loading')
     setReviewError('')
     try {
-      const result = await api(`/api/recipes/${encodeURIComponent(detail.id)}/reviews`, {
+      const result = await api(`/api/recipes/${encodeURIComponent(reviewRecipeId)}/reviews`, {
         method: 'POST',
         body: JSON.stringify({ rating: Number(reviewRating), review_text: reviewText.trim() }),
       })
@@ -366,21 +360,19 @@ export default function Recipes() {
     }
   }
 
-  // Apply a moderator decision and refresh the selected recipe
-  async function moderateReview(reviewId: string, action: 'approve' | 'reject') {
-    setModeratingId(reviewId)
-    setModerationError('')
+  // Ask the live AI providers for clearly labeled recipe analysis
+  async function generateAiReview() {
+    const reviewRecipeId = community?.source_recipe_id || detail?.review_recipe_id
+    if (!reviewRecipeId) return
+    setAiReviewStatus('loading')
+    setAiReviewError('')
     try {
-      const result = await api(`/api/community/recipes/reviews/${encodeURIComponent(reviewId)}/moderation`, {
-        method: 'POST',
-        body: JSON.stringify({ action }),
-      })
-      setModerationQueue((current) => current.filter((review) => review.id !== reviewId))
-      if (detail?.id === result.recipe_id) await openRecipe(detail.id)
+      const result = await api(`/api/recipes/${encodeURIComponent(reviewRecipeId)}/ai-review`, { method: 'POST' })
+      setSelectedRecipe((current) => current ? { ...current, community: result.community } : current)
+      setAiReviewStatus('ready')
     } catch (error) {
-      setModerationError(error instanceof Error ? error.message : 'Could not update this review.')
-    } finally {
-      setModeratingId('')
+      setAiReviewStatus('error')
+      setAiReviewError(error instanceof Error ? error.message : 'Could not generate an AI review.')
     }
   }
 
@@ -395,6 +387,18 @@ export default function Recipes() {
   const carbPercent = Number(percentages?.carbs || 0)
   const fatPercent = Number(percentages?.fats || 0)
   const macroChart = `conic-gradient(var(--t-nutrition) 0 ${proteinPercent}%, var(--primary) ${proteinPercent}% ${proteinPercent + carbPercent}%, #60a5fa ${proteinPercent + carbPercent}% 100%)`
+  const microValues = micronutrients.map((item, index) => ({
+    ...item,
+    color: micronutrientColors[index],
+    value: nutrition?.micronutrients_per_serving?.[item.key],
+  }))
+  let microEnd = 0
+  const microStops = microValues.map((item) => {
+    const start = microEnd
+    microEnd += Number(item.value?.chart_percent || 0)
+    return `${item.color} ${start}% ${microEnd}%`
+  })
+  const microChart = `conic-gradient(${microStops.join(', ')}, ${micronutrientColors[7]} ${microEnd}% 100%)`
   function estimatedIngredientCount(nutrient: string) {
     return nutrition?.estimated_ingredients?.[nutrient]?.length || 0
   }
@@ -408,11 +412,34 @@ export default function Recipes() {
     return [`${ingredient.name}: ${note}`]
   }))]
 
+  // Recalculate portions after the user pauses typing
+  useEffect(() => {
+    const recipeId = detail?.id
+    const count = Number(servingsInput)
+    if (!detailOpen || !recipeId || !Number.isInteger(count) || count < 1 || count > 20 || count === Number(detail?.servings)) return
+    let active = true
+    const timer = window.setTimeout(() => {
+      setPortionStatus('loading')
+      setPortionError('')
+      api(`/api/recipes/${encodeURIComponent(recipeId)}?servings=${count}`)
+        .then((result) => {
+          if (!active) return
+          setSelectedRecipe((current) => current?.recipe?.id === recipeId ? result : current)
+          setPortionStatus('ready')
+        })
+        .catch((error) => {
+          if (!active) return
+          setPortionStatus('error')
+          setPortionError(error instanceof Error ? error.message : 'Could not recalculate this recipe.')
+        })
+    }, 300)
+    return () => { active = false; window.clearTimeout(timer) }
+  }, [detailOpen, detail?.id, detail?.servings, servingsInput])
+
   return <>
     <header className="topbar">
       <button className="icon-btn" id="menu-toggle" aria-label="Toggle menu" onClick={() => { const open = !sidebarOpen; setSidebarOpen(open); document.getElementById('sidebar')?.classList.toggle('open', open) }}>☰</button>
       <div className="topbar-title">Recipes</div>
-      <div className="topbar-actions"><a className="btn btn-primary btn-sm" href="#recipe-generate">Create recipe</a></div>
     </header>
     {sidebarOpen && <button className="drawer-backdrop" aria-label="Close menu" onClick={() => { setSidebarOpen(false); document.getElementById('sidebar')?.classList.remove('open') }} />}
     <main className="view recipes-page">
@@ -462,7 +489,6 @@ export default function Recipes() {
                 </div>
               </details>
             </div>
-            <div className="recipes-filter-actions"><button className="btn btn-ghost btn-sm" type="button" onClick={() => void clearRecipeFilters()} disabled={activeFilterCount === 0 || searchStatus === 'loading'}>Clear filters</button><button className="btn btn-primary btn-sm" type="button" onClick={() => void loadRecipeResults(recipeSearchParams())} disabled={searchStatus === 'loading'}>Apply filters</button></div>
           </div>
         </details>
       </section>
@@ -494,42 +520,76 @@ export default function Recipes() {
           <div className="recipe-detail-hero-copy"><div className="recipe-detail-heading"><div><h2 id="recipe-modal-title">{detail.title}</h2><p className="card-sub">{[detail.cuisine, detail.meal, detail.time == null ? null : `${detail.time} min`, detail.servings == null ? null : `${detail.servings} servings`, detail.difficulty_level].filter(Boolean).join(' · ')}</p><AiAttribution metadata={detail.ai_metadata} /></div><button className="btn btn-ghost btn-sm" type="button" onClick={() => setDetailOpen(false)}>Close</button></div>
             {detail.summary && <p className="recipe-detail-summary">{detail.summary}</p>}
             {detailIngredients.some((ingredient: ApiObject) => ingredient.allergen_status !== 'known') && <p className="recipe-allergen-warning" role="note">Allergen data is unknown for: {detailIngredients.filter((ingredient: ApiObject) => ingredient.allergen_status !== 'known').map((ingredient: ApiObject) => ingredient.name).join(', ')}. Check these ingredients before choosing this recipe.</p>}
-            {community && <p className="recipe-community-line">{community.review_count ? `★ ${Number(community.average_rating).toFixed(1)} · ${community.review_count} ratings` : 'No community ratings'}{community.is_verified && <span className="recipe-verified"> · Verified</span>}</p>}
-            <div className="recipe-detail-tools"><div className="recipe-serving-control"><div className="field"><label htmlFor="recipe-serving-count">Servings</label><input id="recipe-serving-count" type="number" min="1" max="20" value={servingsInput} onChange={(event) => setServingsInput(event.target.value)} /></div><button className="btn btn-ghost btn-sm" type="button" onClick={updateServings}>Update portions</button></div><button className="btn btn-ghost btn-sm" type="button" disabled={generationStatus === 'loading'} onClick={() => generateRecipe(undefined, detail.id)}>Make a variation</button></div>
+            {community?.review_count > 0 && <p className="recipe-community-line">★ {Number(community.average_rating).toFixed(1)} · {community.review_count} ratings</p>}
+            <div className="recipe-detail-tools"><div className="recipe-serving-control"><div className="field"><label htmlFor="recipe-serving-count">Servings</label><input id="recipe-serving-count" type="number" min="1" max="20" value={servingsInput} onChange={(event) => setServingsInput(event.target.value)} /></div><span className="recipe-portion-status" role="status">{portionStatus === 'loading' ? 'Updating…' : portionStatus === 'ready' ? 'Updated' : ''}</span></div><button className="btn btn-ghost btn-sm" type="button" disabled={variationStatus === 'loading'} onClick={() => generateRecipe(undefined, detail.id)}>{variationStatus === 'loading' ? 'Creating variation…' : 'Make a variation'}</button></div>
+            {portionError && <p className="recipe-inline-error" role="alert">{portionError}</p>}
+            {variationStatus === 'loading' && <p className="recipe-inline-status" role="status">Creating a new AI variation from this recipe and your saved preferences…</p>}
+            {variationStatus === 'error' && <div className="recipe-message recipe-message-error" role="alert">{variationError}<button className="btn btn-ghost btn-sm" type="button" onClick={() => generateRecipe(undefined, detail.id)}>Try again</button></div>}
           </div>
         </div>
         {detailError && <div className="recipe-message recipe-message-error" role="alert">{detailError}</div>}
         <div className="recipe-detail-grid">
-          <section className="recipe-detail-section"><h3>Ingredients</h3><ul className="recipe-ingredient-list">{detailIngredients.map((ingredient: ApiObject) => <li key={`${ingredient.line_number}-${ingredient.id}`}><span>{ingredient.name}{(ingredient.quantity_status === 'assumed' || ingredient.note) && <sup className="recipe-ingredient-assumed">†</sup>}{ingredient.allergen_status !== 'known' && <small className="recipe-allergen-ingredient">Allergen data unknown</small>}</span><strong>{ingredient.quantity == null ? 'Amount not specified' : `${ingredient.quantity} ${ingredient.unit}`}</strong></li>)}</ul></section>
+          <section className="recipe-detail-section"><h3>Ingredients</h3><ul className="recipe-ingredient-list">{detailIngredients.map((ingredient: ApiObject) => <li key={`${ingredient.line_number}-${ingredient.id}`}><span>{ingredient.name}{(ingredient.quantity_status === 'assumed' || ingredient.note) && <span className="recipe-estimate-capsule" title={ingredient.note || 'Estimated quantity'}>Est.</span>}{ingredient.allergen_status !== 'known' && <small className="recipe-allergen-ingredient">Allergen data unknown</small>}</span><strong>{ingredient.quantity == null ? 'Amount not specified' : `${ingredient.quantity} ${ingredient.unit}`}</strong></li>)}</ul></section>
           <section className="recipe-detail-section"><h3>Instructions</h3><ol className="recipe-step-list">{detailPreparation.map((step: ApiObject) => <li key={step.step}><span>{step.description}</span>{step.minutes != null && <small>{step.minutes} min</small>}</li>)}</ol></section>
         </div>
-        <section className="recipe-substitution-tools">
+        <details className="recipe-substitution-disclosure"><summary>Substitute an ingredient</summary><section className="recipe-substitution-tools">
           <div><h3>Ingredient substitution</h3><p className="recipe-filter-note">Substitute an ingredient with an option checked against your preferences.</p></div>
           <div className="field"><label htmlFor="recipe-substitution-ingredient">Ingredient to replace</label><select id="recipe-substitution-ingredient" value={substitutionIngredient} onChange={(event) => setSubstitutionIngredient(event.target.value)}><option value="">Choose an ingredient</option>{detailIngredients.map((ingredient: ApiObject) => <option key={`${ingredient.line_number}-${ingredient.id}`} value={ingredient.id}>{ingredient.name}</option>)}</select></div>
           <div className="field"><label htmlFor="recipe-substitution-preference">Preference (optional)</label><input id="recipe-substitution-preference" value={substitutionPreference} maxLength={200} onChange={(event) => setSubstitutionPreference(event.target.value)} placeholder="For example, plant-based" /></div>
           <button className="btn btn-ghost btn-sm" type="button" disabled={!substitutionIngredient || substitutionStatus === 'loading'} onClick={substituteIngredient}>{substitutionStatus === 'loading' ? 'Finding a safe substitute…' : 'Find substitute'}</button>
           {substitutionStatus === 'error' && <div className="recipe-message recipe-message-error" role="alert">{substitutionError}</div>}
           {availableIngredients.length > 0 && <p className="recipe-filter-note">Ingredients on hand from your selected list are prioritized.</p>}
-        </section>
-        <section className="recipe-detail-section recipe-nutrition-section"><div className="recipe-section-heading"><div><h3>Nutrition per serving</h3><p>Calculated from this recipe’s catalog ingredients.</p></div></div>
-          {nutrition && <p className="recipe-total-nutrition">Whole recipe · {detail.servings} servings · {Math.round(nutrition.totals.calories)} kcal · Protein {Number(nutrition.totals.protein).toFixed(1)} g · Carbs {Number(nutrition.totals.carbs).toFixed(1)} g · Fat {Number(nutrition.totals.fats).toFixed(1)} g</p>}
+        </section></details>
+        <section className="recipe-detail-section recipe-nutrition-section"><div className="recipe-section-heading"><div><h3>Nutrition per serving</h3></div></div>
           {!nutrition && <p className="recipe-empty">A complete nutrition summary is unavailable because ingredient nutrition or quantities are incomplete.</p>}
-          {nutrition && <div className="recipe-nutrition-grid"><div className="recipe-nutrition-values"><div className="recipe-calorie-total"><strong>{Math.round(perServing.calories)}</strong><span>kcal</span>{estimatedIngredientCount('calories') > 0 && <small>Estimated</small>}</div>{[['protein', 'Protein', 'g'], ['carbs', 'Carbohydrates', 'g'], ['fats', 'Fat', 'g']].map(([key, label, unit]) => <div className="recipe-nutrient-row" key={key}><span>{label}</span><strong>{Number(perServing[key]).toFixed(1)} {unit}{estimatedIngredientCount(key) > 0 && <small>† Estimated</small>}</strong></div>)}
-            <details className="recipe-micronutrients-disclosure"><summary>Micronutrients</summary>{micronutrients.map((item) => { const nutrient = nutrition.micronutrients_per_serving?.[item.key]; return <div className="recipe-nutrient-row" key={item.key}><span>{item.label}</span><strong>{nutrient ? `${Number(nutrient.amount).toFixed(2)} ${nutrient.unit}` : 'Unavailable'}{nutrient?.estimated_ingredients > 0 && <small>† Estimated</small>}</strong></div> })}</details></div>
-            {percentages && <div className="recipe-macro-chart-area"><div className="recipe-macro-chart" style={{ background: macroChart }} role="img" aria-label={`Macro energy: protein ${proteinPercent} percent, carbohydrates ${carbPercent} percent, fat ${fatPercent} percent`}><div><strong>{selectedRecipe.macro_grams_total} g</strong><span>macros</span></div></div><div className="recipe-macro-legend"><span><i className="protein" />Protein {proteinPercent}%</span><span><i className="carbs" />Carbohydrates {carbPercent}%</span><span><i className="fats" />Fat {fatPercent}%</span></div></div>}</div>}
-          {estimatedNutrition && <div className="recipe-estimate-note"><span>† Estimated nutrition or quantity</span>{ingredientNotes.length > 0 && <details><summary>Assumptions ({ingredientNotes.length})</summary><ul>{ingredientNotes.map((note) => <li key={note}>{note}</li>)}</ul></details>}</div>}
+          {nutrition && <div className="recipe-nutrition-grid">
+            <section className="recipe-nutrition-chart-card">
+              <h4>Macronutrients</h4>
+              {percentages && <div className="recipe-chart-layout">
+                <div className="recipe-macro-chart" style={{ background: macroChart }} role="img" aria-label={`Macro energy: protein ${proteinPercent} percent, carbohydrates ${carbPercent} percent, fat ${fatPercent} percent`}>
+                  <div><strong>{Math.round(perServing.calories)}</strong><span>kcal</span></div>
+                </div>
+                <div className="recipe-macro-legend">
+                  <span><i className="protein" /><span><span>Protein{estimatedIngredientCount('protein') > 0 && <span className="recipe-estimate-capsule">Est.</span>}</span><b>{Number(perServing.protein).toFixed(1)} g · {proteinPercent}%</b></span></span>
+                  <span><i className="carbs" /><span><span>Carbohydrates{estimatedIngredientCount('carbs') > 0 && <span className="recipe-estimate-capsule">Est.</span>}</span><b>{Number(perServing.carbs).toFixed(1)} g · {carbPercent}%</b></span></span>
+                  <span><i className="fats" /><span><span>Fat{estimatedIngredientCount('fats') > 0 && <span className="recipe-estimate-capsule">Est.</span>}</span><b>{Number(perServing.fats).toFixed(1)} g · {fatPercent}%</b></span></span>
+                </div>
+              </div>}
+              <p className="recipe-chart-note">Slice size shows each macro’s share of calorie energy.</p>
+            </section>
+            <section className="recipe-nutrition-chart-card">
+              <h4>Micronutrients</h4>
+              <div className="recipe-chart-layout">
+                <div className="recipe-micro-chart" style={{ background: microChart }} role="img" aria-label="Pie chart of all recipe micronutrients by share of general adult reference values">
+                  <div><strong>8</strong><span>nutrients</span></div>
+                </div>
+                <div className="recipe-micro-legend">
+                  {microValues.map((item) => <span key={item.key}>
+                    <i style={{ background: item.color }} />
+                    <span><span>{item.label}{item.value?.estimated_ingredients > 0 && <span className="recipe-estimate-capsule">Est.</span>}</span><b>{item.value ? `${Number(item.value.amount).toFixed(2)} ${item.value.unit} · ${Number(item.value.reference_percent).toFixed(1)}% ref.` : 'Unavailable'}</b></span>
+                  </span>)}
+                </div>
+              </div>
+              <p className="recipe-chart-note">Slice size compares general adult reference contributions; values are not personalized targets.</p>
+            </section>
+          </div>}
+          {estimatedNutrition && <div className="recipe-estimate-note"><span className="recipe-estimate-capsule">Est.</span> Estimated nutrition or quantity{ingredientNotes.length > 0 && <details><summary>Assumptions ({ingredientNotes.length})</summary><ul>{ingredientNotes.map((note) => <li key={note}>{note}</li>)}</ul></details>}</div>}
         </section>
-        {community && <section className="recipe-community-section recipe-detail-community"><div className="recipe-community-heading"><h3>Community reviews</h3><span>{community.review_count ? `★ ${Number(community.average_rating).toFixed(1)} · ${community.review_count} ratings` : 'No reviews yet'}{community.is_verified && ' · Verified recipe'}</span></div>
-          {community.reviews?.length ? <div className="recipe-review-list">{community.reviews.map((review: ApiObject, index: number) => <article className="recipe-review" key={`${review.created_at}-${index}`}><strong aria-label={`${review.rating} out of 5 stars`}>{'★'.repeat(review.rating)}{'☆'.repeat(5 - review.rating)}</strong>{review.review_text && <p>{review.review_text}</p>}</article>)}</div> : <p className="recipe-community-empty">No approved reviews yet.</p>}
-          {community.my_review?.status === 'pending' && <p className="recipe-community-note">Your review is waiting for moderation.</p>}{community.my_review?.status === 'approved' && <p className="recipe-community-note">Your review is published.</p>}{community.my_review?.status === 'rejected' && <p className="recipe-community-note">Your review was declined. Update it and submit it again.</p>}
-          <form className="recipe-review-form" onSubmit={submitReview}><div className="field"><label htmlFor="recipe-rating">Your rating</label><select id="recipe-rating" value={reviewRating} onChange={(event) => setReviewRating(event.target.value)} required><option value="">Choose a rating</option><option value="5">5 · Loved it</option><option value="4">4 · Really good</option><option value="3">3 · It was okay</option><option value="2">2 · Needs work</option><option value="1">1 · Not for me</option></select></div><div className="field"><label htmlFor="recipe-review">Review</label><textarea id="recipe-review" rows={2} maxLength={1000} value={reviewText} onChange={(event) => setReviewText(event.target.value)} placeholder="Add a note (optional)" /></div>{reviewError && <p className="recipe-message recipe-message-error" role="alert">{reviewError}</p>}<button className="btn btn-primary btn-sm" type="submit" disabled={reviewStatus === 'loading'}>{reviewStatus === 'loading' ? 'Saving…' : community.my_review ? 'Update review' : 'Submit review'}</button></form>
+        {community && <section className="recipe-community-section recipe-detail-community"><div className="recipe-community-heading"><h3>Community reviews</h3><strong>{community.review_count ? `★ ${Number(community.average_rating).toFixed(1)} · ${community.review_count}` : ''}</strong></div>
+          {community.source_recipe_id !== detail.id && <p className="recipe-community-note">Reviews for {community.source_recipe_title}</p>}
+          {community.reviews?.length ? <div className="recipe-review-list">{community.reviews.map((review: ApiObject, index: number) => <article className="recipe-review recipe-member-review" key={`${review.created_at}-${index}`}><span className="recipe-review-label">Member</span><strong aria-label={`${review.rating} out of 5 stars`}>{'★'.repeat(review.rating)}{'☆'.repeat(5 - review.rating)}</strong>{review.review_text && <p>{review.review_text}</p>}</article>)}</div> : null}
+          <div className="recipe-ai-review-area"><div className="recipe-ai-review-heading"><h4>AI review</h4><button className="btn btn-ghost btn-sm" type="button" disabled={aiReviewStatus === 'loading'} onClick={generateAiReview}>{aiReviewStatus === 'loading' ? 'Generating…' : community.ai_review ? 'Refresh review' : 'Generate review'}</button></div>
+            {aiReviewError && <p className="recipe-message recipe-message-error" role="alert">{aiReviewError}</p>}
+            {community.ai_review && <article className="recipe-review recipe-member-review recipe-ai-review"><span className="recipe-review-label">AI-generated</span><strong aria-label={`${community.ai_review.rating} out of 5 stars`}>{'★'.repeat(community.ai_review.rating)}{'☆'.repeat(5 - community.ai_review.rating)}</strong><p>{community.ai_review.review_text}</p><AiAttribution metadata={community.ai_review.ai_metadata} /></article>}
+          </div>
+          <form className="recipe-review-form" onSubmit={submitReview}><h4>Write a review</h4><div className="field"><label htmlFor="recipe-rating">Your rating</label><select id="recipe-rating" value={reviewRating} onChange={(event) => setReviewRating(event.target.value)} required><option value="">Choose a rating</option><option value="5">5 · Loved it</option><option value="4">4 · Really good</option><option value="3">3 · It was okay</option><option value="2">2 · Needs work</option><option value="1">1 · Not for me</option></select></div><div className="field"><label htmlFor="recipe-review">Your note</label><textarea id="recipe-review" rows={2} maxLength={1000} value={reviewText} onChange={(event) => setReviewText(event.target.value)} placeholder="Share what worked or what you changed" /></div>{reviewError && <p className="recipe-message recipe-message-error" role="alert">{reviewError}</p>}<button className="btn btn-primary btn-sm" type="submit" disabled={reviewStatus === 'loading'}>{reviewStatus === 'loading' ? 'Saving…' : community.my_review ? 'Update review' : 'Submit review'}</button></form>
         </section>}
         {detail.source && <p className="recipe-source">Source: {detail.source}{detail.source_url && <> · <a href={detail.source_url} target="_blank" rel="noreferrer">View source</a></>}</p>}
       </section>}
       </section></div>}
 
       <section className="card recipe-generation-card" id="recipe-generate">
-        <div className="recipe-section-heading"><div><span className="recipes-eyebrow">FROM YOUR INGREDIENTS</span><h2>Create a recipe</h2><p>Generated ingredients and nutrition are checked against the catalog.</p></div></div>
+        <div className="recipe-section-heading"><div><span className="recipes-eyebrow">LIVE AI GENERATION</span><h2>Create a recipe</h2></div></div>
         <form onSubmit={(event) => generateRecipe(event)}>
           <div className="field"><label htmlFor="recipe-generation-request">What would you like to cook?</label><textarea id="recipe-generation-request" required minLength={3} maxLength={500} rows={3} value={generationRequest} onChange={(event) => setGenerationRequest(event.target.value)} placeholder="A quick lentil dinner with lemon and herbs" /></div>
           <div className="recipe-generation-grid">
@@ -553,14 +613,6 @@ export default function Recipes() {
         </form>
       </section>
 
-      <details className="card recipe-community-card" id="community-moderation"><summary>Community moderation</summary>
-        <div className="recipe-community-content">
-          {moderationStatus === 'error' && <p className="recipe-message recipe-message-error" role="alert">{moderationError}</p>}
-          <section className="recipe-community-section"><div className="recipe-community-heading"><h2 className="card-title">Community moderation</h2></div>{moderationStatus === 'loading' && <p className="recipe-community-empty" role="status">Loading pending reviews…</p>}{moderationStatus === 'ready' && moderationQueue.length === 0 && <p className="recipe-community-empty">No reviews to moderate.</p>}
-            {moderationQueue.length > 0 && <div className="recipe-review-list">{moderationQueue.map((review) => <article className="recipe-review recipe-moderation-review" key={review.id}><div><h3>{review.title}</h3><strong aria-label={`${review.rating} out of 5 stars`}>{'★'.repeat(review.rating)}{'☆'.repeat(5 - review.rating)}</strong>{review.review_text && <p>{review.review_text}</p>}{review.nutrition && <p className="recipe-community-note">{Math.round(review.nutrition.calories)} kcal · Protein {Number(review.nutrition.protein).toFixed(1)} g · Carbs {Number(review.nutrition.carbs).toFixed(1)} g · Fat {Number(review.nutrition.fats).toFixed(1)} g per serving</p>}</div><div className="recipe-moderation-actions"><button className="btn btn-ghost btn-sm" type="button" onClick={() => openRecipe(review.recipe_id)}>View recipe</button><button className="btn btn-ghost btn-sm" type="button" disabled={moderatingId !== ''} onClick={() => void moderateReview(review.id, 'approve')}>{moderatingId === review.id ? 'Saving…' : 'Approve'}</button><button className="btn btn-ghost btn-sm" type="button" disabled={moderatingId !== ''} onClick={() => void moderateReview(review.id, 'reject')}>Decline</button></div></article>)}</div>}
-          </section>
-        </div>
-      </details>
     </main>
   </>
 }

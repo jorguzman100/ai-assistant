@@ -63,10 +63,6 @@ class CommunityReviewInput(BaseModel):
     review_text: str = Field(default="", max_length=1000)
 
 
-class CommunityModerationInput(BaseModel):
-    action: Literal["approve", "reject"]
-
-
 # Limit one user's AI refresh attempts within the configured time window
 def check_ai_refresh_limit(user_id):
     now = time.monotonic()
@@ -340,6 +336,17 @@ class RecipeSubstitutionInput(BaseModel):
     servings: int | None = Field(default=None, ge=1, le=20)
 
 
+RECIPE_AI_REVIEW_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "rating": {"type": "integer", "minimum": 1, "maximum": 5},
+        "review": {"type": "string"},
+    },
+    "required": ["rating", "review"],
+    "additionalProperties": False,
+}
+
+
 class MealPlanGenerationInput(BaseModel):
     duration: Literal["daily", "weekly"]
     start_date: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
@@ -419,6 +426,11 @@ class NutritionLogInput(BaseModel):
     meal_type: Literal["breakfast", "lunch", "dinner", "snack"]
     servings: float = Field(default=1, gt=0, le=10)
     logged_at: datetime | None = None
+
+
+class MealPlanConsumptionInput(BaseModel):
+    slot_key: str = Field(min_length=1, max_length=160)
+    consumed: bool
 
 
 # Hash one-time tokens before storing or looking them up
@@ -1344,7 +1356,7 @@ def recipe_ingredient_records(conn, ingredient_ids):
     if not ingredient_ids:
         return {}
     rows = conn.execute(
-        "SELECT i.id, i.name, i.nutrition_profile, COALESCE(("
+        "SELECT i.id, i.name, i.aliases, i.nutrition_profile, COALESCE(("
         "SELECT ri.unit_metric FROM recipe_ingredients ri WHERE ri.ingredient_id = i.id AND ri.unit_metric IN ('g', 'ml') "
         "GROUP BY ri.unit_metric ORDER BY COUNT(*) DESC, ri.unit_metric LIMIT 1), 'g') AS unit "
         "FROM ingredients i WHERE i.id = ANY(%s)",
@@ -1358,16 +1370,29 @@ def recipe_ingredient_records(conn, ingredient_ids):
             continue
         if row["unit"] == "ml" and (profile.get("density_g_per_ml") is None or float(profile["density_g_per_ml"]) <= 0):
             continue
-        records[row["id"]] = {"id": row["id"], "name": row["name"], "unit": row["unit"]}
+        records[row["id"]] = {"id": row["id"], "name": row["name"], "aliases": row["aliases"] or [], "unit": row["unit"]}
     return records
 
 
 # Validate AI output against the actual ingredient records and save a private recipe row
-def create_generated_recipe(user_id, authorization, payload, allowed_ingredients, cuisine_map, meal, servings, source_recipe_ids, locked_ingredients=None, replacement_ingredient_id=None, replacement_ids=None):
+def create_generated_recipe(user_id, authorization, payload, allowed_ingredients, cuisine_map, meal, servings, source_recipe_ids, locked_ingredients=None, replacement_ingredient_id=None, replacement_ids=None, image_url=None):
     from app.ai import generate_recipe_with_nutrition_tool
     from app.nutrition import calculate_ingredient_nutrition
 
     allowed_ids = set(allowed_ingredients)
+    locked_by_id = {line["ingredient_id"]: line for line in (locked_ingredients or [])}
+    requested_ingredients = {
+        ingredient_id for ingredient_id in payload.get("required_ingredient_ids", [])
+        if ingredient_id in allowed_ids
+    }
+    requested_ingredients.update(
+        item["id"] for item in payload.get("available_ingredients", [])
+        if isinstance(item, dict) and item.get("id") in allowed_ids
+    )
+    payload["required_ingredients"] = [
+        {"id": ingredient_id, "name": allowed_ingredients[ingredient_id]["name"]}
+        for ingredient_id in sorted(requested_ingredients)
+    ]
     tool_state = {}
 
     def calculate_tool(arguments):
@@ -1390,14 +1415,29 @@ def create_generated_recipe(user_id, authorization, payload, allowed_ingredients
                 raise ValueError("Nutrition function ingredient quantity was invalid")
             if item["unit"] not in {"g", "ml"} or item["unit"] != allowed_ingredients[ingredient_id]["unit"]:
                 raise ValueError("Nutrition function ingredient unit was invalid")
+            if locked_ingredients is not None:
+                if len(arguments["ingredients"]) != len(locked_ingredients):
+                    raise ValueError("The substitution changed the ingredient count")
+                original = locked_ingredients[line_number - 1]
+                if original["ingredient_id"] == replacement_ingredient_id:
+                    if ingredient_id == replacement_ingredient_id or ingredient_id not in replacement_ids:
+                        raise ValueError("The substitution did not use an eligible alternative")
+                elif (
+                    ingredient_id != original["ingredient_id"]
+                    or not math.isclose(float(quantity), float(original["quantity_metric"]), rel_tol=0.0001, abs_tol=0.0001)
+                    or item["unit"] != original["unit_metric"]
+                ):
+                    raise ValueError("The substitution changed another ingredient")
             ingredient_lines.append({
                 "line_number": line_number,
                 "ingredient_id": ingredient_id,
                 "quantity_metric": quantity,
                 "unit_metric": item["unit"],
-                "quantity_status": "assumed",
-                "note": None,
+                "quantity_status": locked_by_id.get(ingredient_id, {}).get("quantity_status", "assumed"),
+                "note": locked_by_id.get(ingredient_id, {}).get("note"),
             })
+        if not requested_ingredients.issubset({line["ingredient_id"] for line in ingredient_lines}):
+            raise ValueError("The recipe omitted an ingredient named in the request")
         with get_conn() as nutrition_conn:
             nutrition = calculate_ingredient_nutrition(nutrition_conn, ingredient_lines, requested_servings, requested_servings)
         tool_state["ingredients"] = nutrition["scaled_ingredients"]
@@ -1411,31 +1451,31 @@ def create_generated_recipe(user_id, authorization, payload, allowed_ingredients
         raise HTTPException(status_code=502, detail="The recipe provider returned an invalid recipe structure. Try again.")
     calculated_ingredients = tool_state.get("ingredients") or []
     nutrition = tool_state.get("nutrition")
-    if nutrition is None or not isinstance(ai_recipe["ingredients"], list) or len(ai_recipe["ingredients"]) != len(calculated_ingredients):
-        raise HTTPException(status_code=502, detail="The recipe provider did not return the ingredients it calculated. Try again.")
+    if nutrition is None or not isinstance(ai_recipe["ingredients"], list):
+        raise HTTPException(status_code=502, detail="The recipe provider did not return a valid ingredient list. Try again.")
     if not isinstance(ai_recipe["servings"], (int, float)) or isinstance(ai_recipe["servings"], bool) or not math.isclose(float(ai_recipe["servings"]), float(servings), abs_tol=0.001):
         raise HTTPException(status_code=502, detail="The recipe provider changed the requested serving count. Try again.")
 
     normalized_ingredients = []
-    for line_number, (item, calculated) in enumerate(zip(ai_recipe["ingredients"], calculated_ingredients), start=1):
-        if not isinstance(item, dict) or set(item) != {"id", "name", "quantity", "unit"} or not isinstance(item["id"], str):
-            raise HTTPException(status_code=502, detail="The recipe provider returned invalid ingredient fields. Try again.")
-        quantity = item["quantity"]
-        if item["id"] != calculated["ingredient_id"] or item["unit"] != calculated["unit_metric"] or isinstance(quantity, bool) or not isinstance(quantity, (int, float)) or not math.isclose(float(quantity), calculated["quantity_metric"], rel_tol=0.0001, abs_tol=0.0001):
-            raise HTTPException(status_code=502, detail="The recipe provider changed an ingredient after nutrition was calculated. Try again.")
-        ingredient_record = allowed_ingredients.get(item["id"])
+    for line_number, calculated in enumerate(calculated_ingredients, start=1):
+        ingredient_id = calculated["ingredient_id"]
+        ingredient_record = allowed_ingredients.get(ingredient_id)
         if ingredient_record is None:
             raise HTTPException(status_code=502, detail="The recipe provider used an ingredient outside the catalog. Try again.")
         normalized_ingredients.append({
-            "id": item["id"], "ingredient_id": item["id"], "name": ingredient_record["name"],
+            "id": ingredient_id, "ingredient_id": ingredient_id, "name": ingredient_record["name"],
             "quantity": calculated["quantity_metric"], "unit": calculated["unit_metric"],
             "quantity_metric": calculated["quantity_metric"], "unit_metric": calculated["unit_metric"],
-            "quantity_status": "assumed", "line_number": line_number, "note": None,
+            "quantity_status": calculated.get("quantity_status", "assumed"), "line_number": line_number,
+            "note": calculated.get("note"),
         })
 
-    cuisine_key = str(ai_recipe["cuisine"]).strip().casefold()
-    if cuisine_key not in cuisine_map or not isinstance(ai_recipe["meal"], str) or ai_recipe["meal"] != meal:
-        raise HTTPException(status_code=502, detail="The recipe provider returned a cuisine or meal that was not requested. Try again.")
+    if not isinstance(ai_recipe["cuisine"], str) or not isinstance(ai_recipe["meal"], str):
+        raise HTTPException(status_code=502, detail="The recipe provider returned invalid cuisine or meal fields. Try again.")
+    cuisine_key = str(payload.get("cuisine") or "").strip().casefold()
+    canonical_cuisine = cuisine_map.get(cuisine_key)
+    if canonical_cuisine is None:
+        raise HTTPException(status_code=502, detail="The requested cuisine is no longer available in the catalog. Try again.")
     if not isinstance(ai_recipe["title"], str) or not ai_recipe["title"].strip() or not isinstance(ai_recipe["summary"], str) or not ai_recipe["summary"].strip():
         raise HTTPException(status_code=502, detail="The recipe provider omitted its title or summary. Try again.")
     if type(ai_recipe["time"]) is not int or not 1 <= ai_recipe["time"] <= 600:
@@ -1473,28 +1513,13 @@ def create_generated_recipe(user_id, authorization, payload, allowed_ingredients
             "ingredient_ids": step_ingredients, "minutes": None,
         })
 
-    if locked_ingredients is not None:
-        if len(normalized_ingredients) != len(locked_ingredients):
-            raise HTTPException(status_code=502, detail="The substitution changed more than the selected ingredient. Try again.")
-        replacements = 0
-        for index, original in enumerate(locked_ingredients):
-            current = normalized_ingredients[index]
-            if original["ingredient_id"] == replacement_ingredient_id:
-                if current["ingredient_id"] == replacement_ingredient_id or current["ingredient_id"] not in replacement_ids:
-                    raise HTTPException(status_code=502, detail="The substitution did not use an eligible alternative. Try again.")
-                replacements += 1
-            elif current["ingredient_id"] != original["ingredient_id"] or not math.isclose(float(current["quantity_metric"]), float(original["quantity_metric"]), abs_tol=0.0001) or current["unit_metric"] != original["unit_metric"]:
-                raise HTTPException(status_code=502, detail="The substitution changed another ingredient. Try again.")
-        if replacements != 1:
-            raise HTTPException(status_code=502, detail="The substitution result was invalid. Try again.")
-
     recipe_uuid = uuid.uuid4()
     recipe_id = str(recipe_uuid)
     nutrition["recipe_id"] = recipe_id
     recipe_data = {
         "id": recipe_id,
         "title": ai_recipe["title"].strip(),
-        "cuisine": cuisine_map[cuisine_key],
+        "cuisine": canonical_cuisine,
         "meal": meal,
         "meal_type": meal,
         "servings": float(servings),
@@ -1511,10 +1536,11 @@ def create_generated_recipe(user_id, authorization, payload, allowed_ingredients
         "processing_level": None,
         "environmental_impact": None,
         "satiety_index": None,
-        "source": "WellnessAI recipe based on catalog records",
-        "img": None,
+        "source": "AI-generated recipe grounded in catalog ingredients",
+        "img": image_url,
         "preparation": normalized_steps,
         "source_recipe_ids": list(dict.fromkeys(source_recipe_ids)),
+        "review_recipe_id": payload.get("review_recipe_id") or (source_recipe_ids[0] if source_recipe_ids else None),
         "ai_metadata": metadata,
     }
     with get_conn() as conn:
@@ -1533,9 +1559,9 @@ def generate_recipe(data: RecipeGenerationInput, authorization: str | None = Hea
     if any(value not in RECIPE_DIET_TAGS for value in requested_tags):
         raise HTTPException(status_code=422, detail="Choose dietary preferences from the supported list.")
     variation = get_recipe_details(data.variation_of, authorization=authorization) if data.variation_of else None
-    variation_meal = (variation["recipe"].get("meal_type") if variation else None)
-    if variation_meal and variation_meal not in {"breakfast", "snack"}:
-        variation_meal = "dinner"
+    variation_meal = variation["recipe"].get("meal_type") if variation else None
+    if variation_meal not in {"breakfast", "lunch", "dinner", "snack"}:
+        variation_meal = "breakfast" if variation_meal == "breakfast" else "snack" if variation_meal in {"snack", "dessert"} else "dinner"
     if variation and variation_meal != data.meal:
         raise HTTPException(status_code=422, detail="A recipe variation must keep the original meal type.")
 
@@ -1548,6 +1574,7 @@ def generate_recipe(data: RecipeGenerationInput, authorization: str | None = Hea
         if not isinstance(saved_cuisines, list):
             saved_cuisines = []
         saved_diets = [value.strip().casefold().replace("_", "-") for value in saved_diets if isinstance(value, str)]
+        required_diet_tags = list(dict.fromkeys([*requested_tags, *(value for value in saved_diets if value in RECIPE_DIET_TAGS)]))
         saved_cuisines = [value.strip() for value in saved_cuisines if isinstance(value, str) and value.strip()]
         diet_filter = list(dict.fromkeys([*requested_tags, *(value for value in saved_diets if value in RECIPE_DIET_TAGS)]))
         soft_preferences = [*saved_diets, *saved_cuisines]
@@ -1613,6 +1640,19 @@ def generate_recipe(data: RecipeGenerationInput, authorization: str | None = Hea
         except EmbeddingError as error:
             raise HTTPException(status_code=503, detail=str(error)) from None
         allowed_ids = {row["id"] for row in ingredient_ranking} | set(selected_available)
+        request_words = re.findall(r"[a-z0-9]+", data.request.casefold())
+        request_words = [word[:-3] + "y" if word.endswith("ies") else word[:-1] if len(word) > 3 and word.endswith("s") else word for word in request_words]
+        request_text = f" {' '.join(request_words)} "
+        required_ingredient_ids = set()
+        for ingredient_id, ingredient in ingredient_records.items():
+            for name in [ingredient["name"], *(ingredient.get("aliases") or [])]:
+                name_words = re.findall(r"[a-z0-9]+", name.casefold())
+                name_words = [word[:-3] + "y" if word.endswith("ies") else word[:-1] if len(word) > 3 and word.endswith("s") else word for word in name_words]
+                normalized_name = " ".join(name_words)
+                if normalized_name and f" {normalized_name} " in request_text:
+                    allowed_ids.add(ingredient_id)
+                    required_ingredient_ids.add(ingredient_id)
+                    break
         for recipe in source_recipes:
             allowed_ids.update(line["id"] for line in recipe["ingredients"] if line["id"] in ingredient_records)
         allowed_ids.update(variation_ids)
@@ -1629,17 +1669,20 @@ def generate_recipe(data: RecipeGenerationInput, authorization: str | None = Hea
         "meal": data.meal,
         "cuisine": canonical_cuisine,
         "servings": data.servings,
-        "dietary_tags": requested_tags,
+        "dietary_tags": required_diet_tags,
         "preferences": {key: value for key, value in preferences.items() if key in {"dietary_preferences", "cuisine_preferences"}},
         "restrictions": "The server has filtered catalog recipes and ingredients against saved allergies and disliked foods",
         "variation_recipe": ({**variation["recipe"], "ingredients": variation["ingredients"], "steps": variation["steps"]} if variation else None),
+        "review_recipe_id": (variation["recipe"].get("review_recipe_id") or data.variation_of) if variation else (retrieved_ids[0] if retrieved_ids else None),
         "available_ingredients": [allowed_ingredients[value] for value in selected_available],
+        "required_ingredient_ids": sorted(required_ingredient_ids),
         "retrieved_recipes": source_recipes,
         "eligible_ingredients": list(allowed_ingredients.values()),
     })
     return create_generated_recipe(
         user["id"], authorization, prompt_payload, allowed_ingredients, cuisine_map,
         data.meal, data.servings, source_recipe_ids,
+        image_url=(variation["recipe"].get("img") or variation["recipe"].get("image_url")) if variation else None,
     )
 
 
@@ -1649,7 +1692,9 @@ def substitute_recipe_ingredient(recipe_id: str, data: RecipeSubstitutionInput, 
     user = get_authenticated_user(authorization)
     base = get_recipe_details(recipe_id, servings=data.servings, authorization=authorization)
     recipe = base["recipe"]
-    recipe_meal = recipe.get("meal_type") if recipe.get("meal_type") in {"breakfast", "snack"} else "dinner"
+    recipe_meal = recipe.get("meal_type")
+    if recipe_meal not in {"breakfast", "lunch", "dinner", "snack"}:
+        recipe_meal = "breakfast" if recipe_meal == "breakfast" else "snack" if recipe_meal in {"snack", "dessert"} else "dinner"
     original_ingredients = [dict(line) for line in base["ingredients"]]
     matching = [line for line in original_ingredients if line["ingredient_id"] == data.ingredient_id]
     if len(matching) != 1:
@@ -1713,6 +1758,7 @@ def substitute_recipe_ingredient(recipe_id: str, data: RecipeSubstitutionInput, 
         "preferences": {key: value for key, value in preferences.items() if key in {"dietary_preferences", "cuisine_preferences"}},
         "restrictions": "The server has filtered catalog ingredients against saved allergies and disliked foods",
         "recipe_to_substitute": {**recipe, "ingredients": original_ingredients, "steps": base["steps"]},
+        "review_recipe_id": recipe.get("review_recipe_id") or recipe.get("id"),
         "replacement_ingredient": matching[0],
         "available_ingredients": [allowed_ingredients[value] for value in available_ids],
         "eligible_replacements": selected_alternatives,
@@ -1725,17 +1771,18 @@ def substitute_recipe_ingredient(recipe_id: str, data: RecipeSubstitutionInput, 
         locked_ingredients=original_ingredients,
         replacement_ingredient_id=data.ingredient_id,
         replacement_ids=replacement_ids,
+        image_url=recipe.get("img") or recipe.get("image_url"),
     )
 
 
-# Calculate public ratings from approved community reviews only
+# Calculate public ratings from submitted community reviews
 def community_recipe_stats(conn, recipe_ids):
     ids = list(dict.fromkeys(recipe_ids))
     if not ids:
         return {}
     rows = conn.execute(
         "SELECT recipe_id, AVG(rating)::float8 AS average_rating, COUNT(*)::int AS review_count "
-        "FROM community_recipe_reviews WHERE status = 'approved' AND recipe_id = ANY(%s) GROUP BY recipe_id",
+        "FROM community_recipe_reviews WHERE recipe_id = ANY(%s) GROUP BY recipe_id",
         (ids,),
     ).fetchall()
     return {
@@ -1754,21 +1801,80 @@ def community_recipe_data(conn, user, recipe_id):
     })
     reviews = conn.execute(
         "SELECT rating, review_text, created_at FROM community_recipe_reviews "
-        "WHERE recipe_id = %s AND status = 'approved' ORDER BY created_at DESC LIMIT 20",
+        "WHERE recipe_id = %s ORDER BY created_at DESC LIMIT 20",
         (recipe_id,),
     ).fetchall()
     my_review = conn.execute(
-        "SELECT rating, review_text, status FROM community_recipe_reviews WHERE recipe_id = %s AND user_id = %s",
+        "SELECT rating, review_text FROM community_recipe_reviews WHERE recipe_id = %s AND user_id = %s",
         (recipe_id, user["id"]),
+    ).fetchone()
+    recipe = conn.execute("SELECT title FROM recipes WHERE id = %s", (recipe_id,)).fetchone()
+    ai_review = conn.execute(
+        "SELECT rating, perspective, ai_metadata, created_at FROM ai_recipe_perspectives "
+        "WHERE recipe_id = %s AND rating IS NOT NULL ORDER BY created_at DESC, id DESC LIMIT 1",
+        (recipe_id,),
     ).fetchone()
     return {
         **stats,
+        "source_recipe_id": recipe_id,
+        "source_recipe_title": recipe["title"] if recipe else None,
         "reviews": [
             {"rating": row["rating"], "review_text": row["review_text"], "created_at": row["created_at"].isoformat()}
             for row in reviews
         ],
+        "ai_review": {
+            "rating": ai_review["rating"], "review_text": ai_review["perspective"],
+            "created_at": ai_review["created_at"].isoformat(), "ai_metadata": dict(ai_review["ai_metadata"]),
+        } if ai_review else None,
         "my_review": dict(my_review) if my_review else None,
     }
+
+
+# Generate one labeled AI review without changing member ratings
+@app.post("/api/recipes/{recipe_id}/ai-review")
+def generate_recipe_ai_review(recipe_id: str, authorization: str | None = Header(default=None)):
+    user = get_authenticated_user(authorization)
+    with get_conn() as conn:
+        exists = conn.execute("SELECT 1 FROM recipes WHERE id = %s", (recipe_id,)).fetchone()
+        if not exists:
+            raise HTTPException(status_code=404, detail="AI reviews are available for shared catalog recipes.")
+    source = get_recipe_details(recipe_id, authorization=authorization)
+
+    def validate_review(value):
+        if not isinstance(value, dict) or set(value) != {"rating", "review"}:
+            raise ValueError("The provider returned an invalid AI review.")
+        rating = value["rating"]
+        review = value["review"]
+        if type(rating) is not int or not 1 <= rating <= 5 or not isinstance(review, str) or not 25 <= len(review.strip()) <= 220:
+            raise ValueError("The provider returned an invalid AI review.")
+        if re.search(r"\b(i|we|my|our)\s+(cooked|made|tried|tasted|served)\b", review, re.IGNORECASE):
+            raise ValueError("The provider claimed personal cooking experience.")
+        return value
+
+    from app.ai import generate_ai_response
+
+    review, metadata, error = generate_ai_response(
+        jsonable_encoder({"recipe": source["recipe"], "ingredients": source["ingredients"], "nutrition_per_serving": source["nutrition"]["per_serving"] if source["nutrition"] else None}),
+        system_prompt=(
+            "Write one concise, natural AI-generated recipe review and assign it a 1-to-5-star rating based only on the supplied recipe. "
+            "Keep the review to one or two short sentences under 180 characters. Do not claim personal cooking or tasting experience. "
+            "Return the requested JSON fields only."
+        ),
+        response_schema=RECIPE_AI_REVIEW_SCHEMA,
+        response_name="recipe_ai_review",
+        response_validator=validate_review,
+        generation_settings={"temperature": 0.35, "top_p": 0.85, "max_tokens": 180},
+    )
+    if review is None:
+        raise HTTPException(status_code=503, detail=error or "AI review is temporarily unavailable.")
+
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO ai_recipe_perspectives (recipe_id, focus, perspective, rating, ai_metadata) VALUES (%s, 'Review', %s, %s, %s)",
+            (recipe_id, review["review"].strip(), review["rating"], Jsonb(metadata)),
+        )
+        community = community_recipe_data(conn, user, recipe_id)
+    return {"community": community}
 
 
 # Apply health and numeric filters before ranking recipes by their stored vectors
@@ -1858,6 +1964,10 @@ def search_recipes(
                 "AND ri.allergen_status = 'known' AND ri.allergen_tags && %s::text[])"
             )
             params.append(active_allergens)
+            conditions.append(
+                "NOT EXISTS (SELECT 1 FROM recipe_ingredients ri WHERE ri.recipe_id = r.id "
+                "AND ri.allergen_status IS DISTINCT FROM 'known')"
+            )
         if disliked_ingredients:
             conditions.append(
                 "NOT EXISTS (SELECT 1 FROM recipe_ingredients ri JOIN ingredients i ON i.id = ri.ingredient_id "
@@ -1903,6 +2013,7 @@ def search_recipes(
             params,
         ).fetchall()
         eligible_ids = [row["id"] for row in eligible]
+        embedding_error = None
         if query and eligible_ids:
             soft_preferences = [
                 value for value in [*(profile.get("dietary_preferences") or []), *(profile.get("cuisine_preferences") or [])]
@@ -1911,24 +2022,26 @@ def search_recipes(
             try:
                 ranked = rank_eligible_recipes(conn, query, eligible_ids, soft_preferences=soft_preferences, limit=12)
             except EmbeddingError as error:
-                raise HTTPException(status_code=503, detail=str(error)) from None
-            ordered_ids = [row["id"] for row in ranked]
-            similarity_by_id = {row["id"]: float(row["similarity"]) for row in ranked}
-            community_by_id = {
-                row["id"]: {
-                    "average_rating": row["average_rating"],
-                    "review_count": row["review_count"],
-                    "is_verified": row["is_verified"],
+                embedding_error = str(error)
+                ordered_ids = []
+                similarity_by_id = {}
+                community_by_id = {}
+            else:
+                ordered_ids = [row["id"] for row in ranked]
+                similarity_by_id = {row["id"]: float(row["similarity"]) for row in ranked}
+                community_by_id = {
+                    row["id"]: {
+                        "average_rating": row["average_rating"],
+                        "review_count": row["review_count"],
+                        "is_verified": row["is_verified"],
+                    }
+                    for row in ranked
                 }
-                for row in ranked
-            }
         else:
             ordered_ids = eligible_ids[:12]
             similarity_by_id = {}
             community_by_id = community_recipe_stats(conn, ordered_ids)
 
-        if not ordered_ids:
-            return {"recipes": [], "total_eligible": len(eligible_ids)}
         rows = conn.execute(
             "SELECT id, title, cuisine, meal_type, summary, total_minutes, difficulty, dietary_tags, image_url, calculated_nutrition_per_serving, "
             "EXISTS (SELECT 1 FROM recipe_ingredients ri WHERE ri.recipe_id = recipes.id AND ri.allergen_status IS DISTINCT FROM 'known') AS allergen_data_unknown "
@@ -1954,7 +2067,113 @@ def search_recipes(
                     "average_rating": None, "review_count": 0, "is_verified": False,
                 }),
             })
-    return {"recipes": results, "total_eligible": len(eligible_ids)}
+        generated_rows = conn.execute(
+            "SELECT id::text AS id, recipe_data, nutrition_data FROM user_generated_recipes "
+            "WHERE user_id = %s ORDER BY created_at DESC",
+            (user["id"],),
+        ).fetchall()
+        generated_results = []
+        seen_generated_titles = set()
+        for generated_row in generated_rows:
+            recipe = dict(generated_row["recipe_data"])
+            lines = recipe.get("ingredients") or []
+            line_ids = [line.get("ingredient_id", line.get("id")) for line in lines]
+            line_ids = [ingredient_id for ingredient_id in line_ids if ingredient_id]
+            line_names = [str(line.get("name") or line.get("label") or "") for line in lines]
+            search_text = " ".join((
+                str(recipe.get("title") or ""), str(recipe.get("cuisine") or ""),
+                str(recipe.get("meal") or recipe.get("meal_type") or ""), str(recipe.get("summary") or ""),
+                *line_names,
+            )).casefold()
+            query_terms = [term for term in re.findall(r"\w+", query.casefold()) if term not in {"a", "an", "and", "for", "of", "the", "to", "with"}]
+            terms_match = bool(query_terms) and all(term in search_text for term in query_terms)
+            if query and query.casefold() not in search_text and not terms_match:
+                continue
+            normalized_query = re.sub(r"\s+", " ", query).strip().casefold()
+            normalized_title = re.sub(r"\s+", " ", str(recipe.get("title") or "")).strip().casefold()
+            exact_title_match = bool(normalized_query) and normalized_title == normalized_query
+            generated_meal = str(recipe.get("meal_type") or recipe.get("meal") or "").casefold()
+            generated_tags = {str(value).casefold().replace("_", "-") for value in (recipe.get("dietary_tags") or [])}
+            if not exact_title_match and any(value not in generated_tags for value in saved_dietary_preferences if value in RECIPE_DIET_TAGS):
+                continue
+            if not exact_title_match and dietary_filter and not generated_tags.intersection(dietary_filter):
+                continue
+            if include_ingredient_id and include_ingredient_id not in line_ids:
+                continue
+            if set(excluded_ingredients).intersection(line_ids):
+                continue
+            ingredient_rows = conn.execute(
+                "SELECT id, name, aliases, allergen_status, allergen_tags FROM ingredients WHERE id = ANY(%s)",
+                (line_ids,),
+            ).fetchall() if line_ids else []
+            ingredient_data = {row["id"]: dict(row) for row in ingredient_rows}
+            if any(name in disliked_ingredients for row in ingredient_data.values() for name in [row["name"], *(row["aliases"] or [])]):
+                continue
+            if active_allergens and any(
+                ingredient_data.get(ingredient_id, {}).get("allergen_status") != "known"
+                or set(ingredient_data.get(ingredient_id, {}).get("allergen_tags") or []).intersection(active_allergens)
+                for ingredient_id in line_ids
+            ):
+                continue
+            nutrition_data = generated_row["nutrition_data"] or {}
+            per_serving = nutrition_data.get("per_serving") or {}
+            filter_values = (
+                ("calories", calories_min, calories_max), ("protein", protein_min, protein_max),
+                ("carbs", carbs_min, carbs_max), ("fats", fats_min, fats_max),
+            )
+            if any(
+                minimum is not None and (per_serving.get(field) is None or float(per_serving[field]) < minimum)
+                or maximum is not None and (per_serving.get(field) is None or float(per_serving[field]) > maximum)
+                for field, minimum, maximum in filter_values
+            ):
+                continue
+            total_minutes = recipe.get("total_minutes", recipe.get("time"))
+            if max_minutes is not None and (total_minutes is None or int(total_minutes) > max_minutes):
+                continue
+            nutrient = (nutrition_data.get("micronutrients_per_serving") or {}).get(micronutrient) if micronutrient else None
+            nutrient_amount = nutrient.get("amount") if isinstance(nutrient, dict) else None
+            if micronutrient and (nutrient_amount is None or float(nutrient_amount) <= 0):
+                continue
+            if micronutrient_min is not None and float(nutrient_amount) < micronutrient_min:
+                continue
+            title_key = re.sub(r"\s+", " ", str(recipe.get("title") or "")).strip().casefold()
+            if title_key in seen_generated_titles:
+                continue
+            seen_generated_titles.add(title_key)
+            generated_results.append({
+                "id": generated_row["id"], "title": recipe.get("title"), "cuisine": recipe.get("cuisine"),
+                "meal_type": generated_meal, "summary": recipe.get("summary"), "total_minutes": total_minutes,
+                "difficulty": recipe.get("difficulty", recipe.get("difficulty_level")),
+                "dietary_tags": recipe.get("dietary_tags") or [], "image_url": recipe.get("img") or recipe.get("image_url"),
+                "allergen_data_unknown": any(ingredient_data.get(ingredient_id, {}).get("allergen_status") != "known" for ingredient_id in line_ids),
+                "per_serving": per_serving, "similarity": None,
+                "community": {"average_rating": None, "review_count": 0, "is_verified": False},
+            })
+        has_exact_generated_title = False
+        if query:
+            normalized_query = re.sub(r"\s+", " ", query).strip().casefold()
+            exact_title_results = [
+                item for item in generated_results
+                if re.sub(r"\s+", " ", str(item["title"] or "")).strip().casefold() == normalized_query
+            ]
+            if exact_title_results:
+                has_exact_generated_title = True
+                generated_results = exact_title_results
+                results = []
+            generated_results.sort(key=lambda item: item["title"].casefold() != query.casefold())
+        if embedding_error and not generated_results:
+            raise HTTPException(status_code=503, detail=embedding_error) from None
+        unique_results = []
+        seen_titles = set()
+        for item in [*generated_results, *results]:
+            title_key = re.sub(r"\s+", " ", str(item.get("title") or "")).strip().casefold()
+            if title_key in seen_titles:
+                continue
+            seen_titles.add(title_key)
+            unique_results.append(item)
+        total_eligible = len(unique_results)
+        results = unique_results[:12]
+    return {"recipes": results, "total_eligible": total_eligible}
 
 
 # Load an owned generated recipe or catalog recipe and calculate nutrition in Python
@@ -1976,6 +2195,16 @@ def get_recipe_details(recipe_id: str, servings: int | None = None, authorizatio
             recipe = dict(generated["recipe_data"])
             for field in ("glycemic_index", "antioxidant_profile", "nutrient_density_score", "processing_level", "environmental_impact", "satiety_index"):
                 recipe.setdefault(field, None)
+            review_source_id = recipe.get("review_recipe_id")
+            source_ids = recipe.get("source_recipe_ids") or []
+            if review_source_id:
+                source_ids = [review_source_id, *(source_id for source_id in source_ids if source_id != review_source_id)]
+            for source_id in source_ids:
+                source_recipe = conn.execute("SELECT id FROM recipes WHERE id = %s", (source_id,)).fetchone()
+                if source_recipe:
+                    recipe["review_recipe_id"] = source_id
+                    community_data = community_recipe_data(conn, user, source_id)
+                    break
             base_servings = float(recipe["servings"])
             requested_servings = base_servings if servings is None else float(servings)
             source_ingredients = recipe.get("ingredients") or []
@@ -2030,6 +2259,8 @@ def get_recipe_details(recipe_id: str, servings: int | None = None, authorizatio
             if catalog_recipe is None:
                 raise HTTPException(status_code=404, detail="Recipe was not found.")
             community_data = community_recipe_data(conn, user, recipe_id)
+            catalog_recipe = dict(catalog_recipe)
+            catalog_recipe["review_recipe_id"] = recipe_id
             target_servings = catalog_recipe["servings"] if servings is None else servings
             ingredient_rows = conn.execute(
                 "SELECT line_number, ingredient_id, name, quantity_metric, unit_metric, quantity_status, note "
@@ -2111,6 +2342,7 @@ def get_recipe_details(recipe_id: str, servings: int | None = None, authorizatio
             "ingredients": canonical_ingredients,
             "preparation": canonical_preparation,
             "allergen_data_unknown": any(line["allergen_status"] != "known" for line in canonical_ingredients),
+            "review_recipe_id": recipe.get("review_recipe_id", recipe.get("id")),
         })
 
     macro_percentages = None
@@ -2137,7 +2369,7 @@ def get_recipe_details(recipe_id: str, servings: int | None = None, authorizatio
     }
 
 
-# Save one catalog review per account and send it for moderation
+# Save or update one catalog review per account
 @app.post("/api/recipes/{recipe_id}/reviews")
 def submit_community_recipe_review(recipe_id: str, data: CommunityReviewInput, authorization: str | None = Header(default=None)):
     user = get_authenticated_user(authorization)
@@ -2147,55 +2379,11 @@ def submit_community_recipe_review(recipe_id: str, data: CommunityReviewInput, a
             raise HTTPException(status_code=404, detail="Recipe was not found in the shared catalog.")
         conn.execute(
             "INSERT INTO community_recipe_reviews (recipe_id, user_id, rating, review_text) VALUES (%s, %s, %s, %s) "
-            "ON CONFLICT (recipe_id, user_id) DO UPDATE SET rating = EXCLUDED.rating, review_text = EXCLUDED.review_text, "
-            "status = 'pending', moderated_by = NULL, moderated_at = NULL, updated_at = now()",
+            "ON CONFLICT (recipe_id, user_id) DO UPDATE SET rating = EXCLUDED.rating, review_text = EXCLUDED.review_text, updated_at = now()",
             (recipe_id, user["id"], data.rating, data.review_text.strip()),
         )
         community = community_recipe_data(conn, user, recipe_id)
     return {"community": community}
-
-
-# Show pending reviews from other community members
-@app.get("/api/community/recipes/moderation")
-def get_community_recipe_moderation_queue(authorization: str | None = Header(default=None)):
-    user = get_authenticated_user(authorization)
-    with get_conn() as conn:
-        rows = conn.execute(
-            "SELECT cr.id, cr.recipe_id, r.title, cr.rating, cr.review_text, cr.created_at, "
-            "r.calculated_nutrition_per_serving->'per_serving' AS nutrition "
-            "FROM community_recipe_reviews cr JOIN recipes r ON r.id = cr.recipe_id "
-            "WHERE cr.status = 'pending' AND cr.user_id <> %s ORDER BY cr.created_at LIMIT 50",
-            (user["id"],),
-        ).fetchall()
-    return {
-        "reviews": [
-            {
-                "id": str(row["id"]), "recipe_id": row["recipe_id"], "title": row["title"],
-                "rating": row["rating"], "review_text": row["review_text"],
-                "created_at": row["created_at"].isoformat(), "nutrition": row["nutrition"],
-            }
-            for row in rows
-        ],
-    }
-
-
-# Let community members approve or reject someone else's pending review
-@app.post("/api/community/recipes/reviews/{review_id}/moderation")
-def moderate_community_recipe_review(review_id: uuid.UUID, data: CommunityModerationInput, authorization: str | None = Header(default=None)):
-    user = get_authenticated_user(authorization)
-    with get_conn() as conn:
-        review = conn.execute(
-            "SELECT recipe_id FROM community_recipe_reviews WHERE id = %s AND status = 'pending' AND user_id <> %s FOR UPDATE",
-            (review_id, user["id"]),
-        ).fetchone()
-        if not review:
-            raise HTTPException(status_code=404, detail="Pending review from another community member was not found.")
-        conn.execute(
-            "UPDATE community_recipe_reviews SET status = %s, moderated_by = %s, moderated_at = now(), updated_at = now() WHERE id = %s",
-            ("approved" if data.action == "approve" else "rejected", user["id"], review_id),
-        )
-        community = community_recipe_data(conn, user, review["recipe_id"])
-    return {"recipe_id": review["recipe_id"], "status": data.action, "community": community}
 
 
 # Keep recommended meal time placeholders in the backend response shared by onboarding and profile
@@ -2402,6 +2590,7 @@ def meal_plan_recipe_portion(slot, recipe, targets, day_weight):
     scaled = {key: round(float(value) * servings, 2) for key, value in nutrition.items()}
     return {
         "recipe_id": recipe["id"],
+        "slot_key": slot["slot_key"],
         "title": recipe["title"],
         "image_url": recipe.get("image_url") or recipe.get("img"),
         "meal_type": slot["meal_type"],
@@ -2483,8 +2672,63 @@ def meal_plan_food_rules(conn, user_id):
 
 
 # Calculate a selected catalog recipe from its stored ingredient profiles
-def meal_plan_catalog_recipe(conn, recipe_id, meal_type, food_rules):
+def meal_plan_catalog_recipe(conn, recipe_id, meal_type, food_rules, user_id):
     dietary_tags, active_allergens, disliked_ingredients = food_rules
+    generated = conn.execute(
+        "SELECT id, recipe_data FROM user_generated_recipes WHERE id::text = %s AND user_id = %s",
+        (recipe_id, user_id),
+    ).fetchone()
+    if generated:
+        recipe = dict(generated["recipe_data"])
+        tags = {str(value).casefold().replace("_", "-") for value in (recipe.get("dietary_tags") or [])}
+        if any(tag in RECIPE_DIET_TAGS and tag not in tags for tag in dietary_tags):
+            raise HTTPException(status_code=422, detail="That recipe does not match your saved dietary preferences.")
+        ingredients = recipe.get("ingredients") or []
+        ingredient_ids = [line.get("ingredient_id", line.get("id")) for line in ingredients]
+        ingredient_rows = conn.execute(
+            "SELECT id, name, aliases, allergen_status, allergen_tags FROM ingredients WHERE id = ANY(%s)",
+            (ingredient_ids,),
+        ).fetchall() if ingredient_ids else []
+        ingredient_data = {row["id"]: dict(row) for row in ingredient_rows}
+        if len(ingredient_data) != len(set(ingredient_ids)):
+            raise HTTPException(status_code=422, detail="That recipe has an ingredient missing from the catalog.")
+        if any(name in disliked_ingredients for row in ingredient_data.values() for name in [row["name"], *(row["aliases"] or [])]):
+            raise HTTPException(status_code=422, detail="That recipe includes an ingredient you avoid.")
+        if active_allergens and any(
+            ingredient_data[ingredient_id]["allergen_status"] != "known"
+            or set(ingredient_data[ingredient_id]["allergen_tags"] or []).intersection(active_allergens)
+            for ingredient_id in ingredient_ids
+        ):
+            raise HTTPException(status_code=422, detail="That recipe does not pass your saved allergy restrictions.")
+        from app.nutrition import NutritionDataIncomplete, calculate_ingredient_nutrition
+
+        ingredient_lines = [{
+            "line_number": line.get("line_number", index),
+            "ingredient_id": line.get("ingredient_id", line.get("id")),
+            "name": line.get("name"),
+            "quantity_metric": line.get("quantity_metric", line.get("quantity")),
+            "unit_metric": line.get("unit_metric", line.get("unit")),
+            "quantity_status": line.get("quantity_status", "assumed"),
+            "note": line.get("note"),
+        } for index, line in enumerate(ingredients, start=1)]
+        try:
+            calculated = calculate_ingredient_nutrition(conn, ingredient_lines, recipe["servings"])
+        except (NutritionDataIncomplete, KeyError, TypeError, ValueError):
+            raise HTTPException(status_code=422, detail="That recipe does not have complete catalog nutrition.") from None
+        source_recipe_ids = recipe.get("source_recipe_ids") or []
+        source_row = conn.execute("SELECT id FROM recipes WHERE id = ANY(%s) ORDER BY array_position(%s, id) LIMIT 1", (source_recipe_ids, source_recipe_ids)).fetchone() if source_recipe_ids else None
+        if not source_row:
+            raise HTTPException(status_code=422, detail="That recipe is missing its source recipe record.")
+        per_serving = dict(calculated["per_serving"])
+        per_serving.update({key: value["amount"] for key, value in calculated["micronutrients_per_serving"].items()})
+        return {
+            "id": str(generated["id"]), "generated_recipe_id": str(generated["id"]),
+            "source_recipe_id": source_row["id"], "title": recipe["title"],
+            "cuisine": recipe.get("cuisine"), "meal_type": recipe.get("meal_type", recipe.get("meal")),
+            "servings": recipe["servings"], "ingredients": ingredients,
+            "source_attribution": recipe.get("source"), "image_url": recipe.get("img"),
+            "nutrition_per_serving": per_serving, "nutrition_units": calculated["nutrient_units"],
+        }
     eligible_ids = eligible_recipe_ids(conn, active_allergens, disliked_ingredients, [tag for tag in dietary_tags if tag in RECIPE_DIET_TAGS], meal=meal_type)
     if recipe_id not in eligible_ids:
         raise HTTPException(status_code=422, detail="Choose a catalog recipe that matches this meal slot and your saved food restrictions.")
@@ -2507,11 +2751,14 @@ def meal_plan_catalog_recipe(conn, recipe_id, meal_type, food_rules):
 
 
 # Build a meal entry from Python-calculated recipe nutrition and its saved slot
-def meal_plan_edit_meal(recipe, meal_type, slot, planned_at, servings, reason):
+def meal_plan_edit_meal(recipe, meal_type, slot, planned_at, servings, reason, slot_key=None):
     scaled_nutrition = {key: round(float(value) * servings, 2) for key, value in recipe["nutrition_per_serving"].items()}
     return {
         "id": str(uuid.uuid4()),
         "recipe_id": recipe["id"],
+        "generated_recipe_id": recipe.get("generated_recipe_id"),
+        "source_recipe_id": recipe.get("source_recipe_id"),
+        "slot_key": slot_key,
         "title": recipe["title"],
         "meal_type": meal_type,
         "slot": slot,
@@ -2608,11 +2855,25 @@ def owned_meal_plan(conn, user_id, plan_id):
     refresh_meal_plan_catalog_nutrition(conn, plan)
     add_meal_plan_images(conn, plan)
     sort_meal_plan_meals(plan)
+    normalize_meal_plan_slot_keys(plan)
+    consumed_rows = conn.execute(
+        "SELECT plan_slot_key FROM nutrition_logs WHERE user_id = %s AND meal_plan_id = %s AND plan_slot_key IS NOT NULL",
+        (user_id, row["id"]),
+    ).fetchall()
+    consumed_slots = {item["plan_slot_key"] for item in consumed_rows}
+    for day in plan.get("days", []):
+        for meal in day.get("meals", []):
+            meal["consumed"] = meal["slot_key"] in consumed_slots
     return plan, row["duration"], row["start_date"]
 
 
 # Save every edit or restore as a new snapshot so earlier plans remain available
-def save_meal_plan_snapshot(conn, user_id, plan, duration, start_date):
+def save_meal_plan_snapshot(conn, user_id, plan, duration, start_date, authorization=None):
+    previous_plan_id = uuid.UUID(str(plan["id"])) if plan.get("id") else None
+    normalize_meal_plan_slot_keys(plan)
+    for day in plan.get("days", []):
+        for meal in day.get("meals", []):
+            meal.pop("consumed", None)
     plan_id = uuid.uuid4()
     created_at = datetime.now(timezone.utc)
     plan.update({"id": str(plan_id), "duration": duration, "start_date": start_date.isoformat(), "created_at": created_at.isoformat()})
@@ -2625,6 +2886,42 @@ def save_meal_plan_snapshot(conn, user_id, plan, duration, start_date):
          Jsonb(plan["weekly_trends"]) if plan.get("weekly_trends") is not None else None,
          Jsonb(plan["sustainability_metrics"]) if plan.get("sustainability_metrics") is not None else None, created_at),
     )
+    if previous_plan_id:
+        new_recipes = {
+            meal["slot_key"]: str(meal.get("generated_recipe_id") or meal.get("recipe_id"))
+            for day in plan.get("days", []) for meal in day.get("meals", [])
+        }
+        old_logs = conn.execute(
+            "SELECT id, plan_slot_key, recipe_id, generated_recipe_id, logged_at FROM nutrition_logs WHERE user_id = %s AND meal_plan_id = %s",
+            (user_id, previous_plan_id),
+        ).fetchall()
+        removed_log_times = []
+        for row in old_logs:
+            logged_recipe_id = str(row["generated_recipe_id"] or row["recipe_id"])
+            if new_recipes.get(row["plan_slot_key"]) == logged_recipe_id:
+                conn.execute("UPDATE nutrition_logs SET meal_plan_id = %s WHERE id = %s", (plan_id, row["id"]))
+            else:
+                conn.execute("DELETE FROM nutrition_logs WHERE id = %s", (row["id"],))
+                removed_log_times.append(row["logged_at"])
+        if removed_log_times:
+            profile = decrypt_row(conn.execute("SELECT * FROM health_profiles WHERE user_id = %s", (user_id,)).fetchone(), PROFILE_ENCRYPTED_FIELDS, PROFILE_NUMBER_FIELDS, PROFILE_JSON_FIELDS) or {}
+            _, zone = nutrition_timezone(profile)
+            for local_date in {logged_at.astimezone(zone).date() for logged_at in removed_log_times}:
+                local_start = datetime.combine(local_date, datetime.min.time(), tzinfo=zone).astimezone(timezone.utc)
+                local_end = datetime.combine(local_date + timedelta(days=1), datetime.min.time(), tzinfo=zone).astimezone(timezone.utc)
+                conn.execute(
+                    "UPDATE nutrition_logs SET metric_snapshot = NULL WHERE user_id = %s AND logged_at >= %s AND logged_at < %s",
+                    (user_id, local_start, local_end),
+                )
+            recalculate_wellness_score(conn, user_id, authorization=authorization)
+    consumed_rows = conn.execute(
+        "SELECT plan_slot_key FROM nutrition_logs WHERE user_id = %s AND meal_plan_id = %s AND plan_slot_key IS NOT NULL",
+        (user_id, plan_id),
+    ).fetchall()
+    consumed_slots = {item["plan_slot_key"] for item in consumed_rows}
+    for day in plan.get("days", []):
+        for meal in day.get("meals", []):
+            meal["consumed"] = meal["slot_key"] in consumed_slots
     return jsonable_encoder(plan)
 
 
@@ -2736,6 +3033,28 @@ def meal_plan_shopping_list_response(list_data, list_id):
     return jsonable_encoder(response)
 
 
+# Give older saved plans stable keys for each meal slot
+def normalize_meal_plan_slot_keys(plan):
+    for day in plan.get("days", []):
+        counts = {}
+        for meal in day.get("meals", []):
+            meal_type = meal.get("meal_type") or "meal"
+            counts[meal_type] = counts.get(meal_type, 0) + 1
+            if not meal.get("slot_key"):
+                suffix = f"{meal_type}_{counts[meal_type]}" if meal_type == "snack" else meal_type if counts[meal_type] == 1 else f"{meal_type}_{counts[meal_type]}"
+                meal["slot_key"] = f"{day['date']}:{suffix}"
+    return plan
+
+
+# Find one saved meal slot by its stable key
+def find_meal_plan_slot(plan, slot_key):
+    for day in plan.get("days", []):
+        for meal in day.get("meals", []):
+            if meal.get("slot_key") == slot_key:
+                return day, meal
+    raise HTTPException(status_code=404, detail="That meal slot was not found in this plan.")
+
+
 # Read the latest saved plan and the profile values used by the planner
 @app.get("/api/meal-plans/current")
 def get_current_meal_plan(authorization: str | None = Header(default=None)):
@@ -2761,6 +3080,15 @@ def get_current_meal_plan(authorization: str | None = Header(default=None)):
             refresh_meal_plan_catalog_nutrition(conn, plan)
             add_meal_plan_images(conn, plan)
             sort_meal_plan_meals(plan)
+            normalize_meal_plan_slot_keys(plan)
+            consumed_rows = conn.execute(
+                "SELECT plan_slot_key FROM nutrition_logs WHERE user_id = %s AND meal_plan_id = %s AND plan_slot_key IS NOT NULL",
+                (user["id"], row["id"]),
+            ).fetchall()
+            consumed_slots = {item["plan_slot_key"] for item in consumed_rows}
+            for day in plan.get("days", []):
+                for meal in day.get("meals", []):
+                    meal["consumed"] = meal["slot_key"] in consumed_slots
             food_rules = meal_plan_food_rules(conn, user["id"])
             dietary_tags, active_allergens, disliked_ingredients = food_rules
             eligible_by_type = {}
@@ -2808,7 +3136,8 @@ def get_current_meal_plan(authorization: str | None = Header(default=None)):
         "bmi": targets["bmi"] if targets else None,
         "ready": targets is not None,
     }
-    return {"settings": jsonable_encoder(settings), "plan": jsonable_encoder(plan)}
+    _, local_timezone = nutrition_timezone(profile)
+    return {"settings": jsonable_encoder(settings), "plan": jsonable_encoder(plan), "today": datetime.now(local_timezone).date().isoformat()}
 
 
 # Create or load a database-backed list for one saved plan source
@@ -2931,7 +3260,7 @@ def restore_meal_plan(plan_id: uuid.UUID, authorization: str | None = Header(def
     user = get_authenticated_user(authorization)
     with get_conn() as conn:
         plan, duration, start_date = owned_meal_plan(conn, user["id"], plan_id)
-        restored = save_meal_plan_snapshot(conn, user["id"], plan, duration, start_date)
+        restored = save_meal_plan_snapshot(conn, user["id"], plan, duration, start_date, authorization)
     return {"plan": restored}
 
 
@@ -3269,13 +3598,13 @@ def choose_meal_plan_alternative(plan_id: uuid.UUID, data: MealPlanAlternativeIn
         if not any(item.get("recipe_id") == data.recipe_id for item in alternatives):
             raise HTTPException(status_code=422, detail="Choose one of the alternatives shown for this meal.")
         food_rules = meal_plan_food_rules(conn, user["id"])
-        recipe = meal_plan_catalog_recipe(conn, data.recipe_id, meal["meal_type"], food_rules)
+        recipe = meal_plan_catalog_recipe(conn, data.recipe_id, meal["meal_type"], food_rules, user["id"])
         old_calories = float((meal.get("nutrition") or {}).get("calories") or 0)
         calories_per_serving = float(recipe["nutrition_per_serving"].get("calories") or 0)
         servings = meal.get("servings", 1)
         if old_calories > 0 and calories_per_serving > 0:
             servings = max(0.01, min(2.0, old_calories / calories_per_serving))
-        replacement = meal_plan_edit_meal(recipe, meal["meal_type"], meal["slot"], meal["planned_at"], round(float(servings), 2), "Selected from the meal alternatives")
+        replacement = meal_plan_edit_meal(recipe, meal["meal_type"], meal["slot"], meal["planned_at"], round(float(servings), 2), "Selected from the meal alternatives", meal.get("slot_key"))
         if meal.get("id"):
             replacement["id"] = meal["id"]
         else:
@@ -3285,7 +3614,7 @@ def choose_meal_plan_alternative(plan_id: uuid.UUID, data: MealPlanAlternativeIn
         replacement["alternatives"] = [previous, *[deepcopy(item) for item in alternatives if item.get("recipe_id") != data.recipe_id]]
         day["meals"][data.meal_index] = replacement
         refresh_meal_plan_nutrition(plan)
-        saved_plan = save_meal_plan_snapshot(conn, user["id"], plan, duration, start_date)
+        saved_plan = save_meal_plan_snapshot(conn, user["id"], plan, duration, start_date, authorization)
     return {"plan": saved_plan}
 
 
@@ -3334,11 +3663,11 @@ def swap_meal_plan_positions(plan_id: uuid.UUID, data: MealPlanSwapInput, author
             ]
             meal["matches_current_preferences"] = meal.get("recipe_id") in eligible_for_slot
         refresh_meal_plan_nutrition(plan)
-        saved_plan = save_meal_plan_snapshot(conn, user["id"], plan, duration, start_date)
+        saved_plan = save_meal_plan_snapshot(conn, user["id"], plan, duration, start_date, authorization)
     return {"plan": saved_plan}
 
 
-# Add a chosen catalog recipe to one day using its Python-calculated nutrition
+# Add a saved recipe to one day using its Python-calculated nutrition
 @app.post("/api/meal-plans/{plan_id}/meals")
 def add_meal_to_plan(plan_id: uuid.UUID, data: MealPlanAddInput, authorization: str | None = Header(default=None)):
     user = get_authenticated_user(authorization)
@@ -3353,14 +3682,15 @@ def add_meal_to_plan(plan_id: uuid.UUID, data: MealPlanAddInput, authorization: 
         if day is None:
             raise HTTPException(status_code=422, detail="Choose a date inside this meal plan.")
         food_rules = meal_plan_food_rules(conn, user["id"])
-        recipe = meal_plan_catalog_recipe(conn, data.recipe_id, data.meal_type, food_rules)
+        recipe = meal_plan_catalog_recipe(conn, data.recipe_id, data.meal_type, food_rules, user["id"])
         local_time = datetime.combine(added_date, added_time, tzinfo=ZoneInfo(plan["timezone"]))
-        meal = meal_plan_edit_meal(recipe, data.meal_type, f"{data.meal_type.title()} · Added", local_time.isoformat(), round(float(data.servings), 2), "Manually added from the recipe catalog")
+        reason = "Manually added from your saved recipes" if recipe.get("generated_recipe_id") else "Manually added from the recipe catalog"
+        meal = meal_plan_edit_meal(recipe, data.meal_type, f"{data.meal_type.title()} · Added", local_time.isoformat(), round(float(data.servings), 2), reason, f"{data.date}:manual:{uuid.uuid4()}")
         meal["manual"] = True
         day["meals"].append(meal)
         day["meals"].sort(key=lambda item: datetime.fromisoformat(item["planned_at"]))
         refresh_meal_plan_nutrition(plan)
-        saved_plan = save_meal_plan_snapshot(conn, user["id"], plan, duration, start_date)
+        saved_plan = save_meal_plan_snapshot(conn, user["id"], plan, duration, start_date, authorization)
     return {"plan": saved_plan}
 
 
@@ -3373,7 +3703,7 @@ def remove_meal_from_plan(plan_id: uuid.UUID, data: MealPlanPositionInput, autho
         day, _ = meal_plan_position(plan, data.date, data.meal_index)
         day["meals"].pop(data.meal_index)
         refresh_meal_plan_nutrition(plan)
-        saved_plan = save_meal_plan_snapshot(conn, user["id"], plan, duration, start_date)
+        saved_plan = save_meal_plan_snapshot(conn, user["id"], plan, duration, start_date, authorization)
     return {"plan": saved_plan}
 
 
@@ -3521,7 +3851,7 @@ def regenerate_meal_plan_meal(plan_id: uuid.UUID, data: MealPlanPositionInput, a
         "steps": [ai_metadata] if ai_metadata else [],
     })
     with get_conn() as conn:
-        saved_plan = save_meal_plan_snapshot(conn, user["id"], plan, duration, start_date)
+        saved_plan = save_meal_plan_snapshot(conn, user["id"], plan, duration, start_date, authorization)
     return {"plan": saved_plan}
 
 
@@ -3940,7 +4270,7 @@ def history(authorization: str | None = Header(default=None)):
             (user["id"],),
         ).fetchall()
         nutrition_logs = conn.execute(
-            "SELECT nl.meal_type, nl.servings, nl.logged_at, nl.created_at, nl.nutrition_data, nl.metric_snapshot, r.title FROM nutrition_logs nl JOIN recipes r ON r.id = nl.recipe_id WHERE nl.user_id = %s ORDER BY nl.logged_at, nl.created_at",
+            "SELECT nl.meal_type, nl.servings, nl.logged_at, nl.created_at, nl.nutrition_data, nl.metric_snapshot, COALESCE(ug.recipe_data->>'title', r.title) AS title FROM nutrition_logs nl LEFT JOIN recipes r ON r.id = nl.recipe_id LEFT JOIN user_generated_recipes ug ON ug.id = nl.generated_recipe_id AND ug.user_id = nl.user_id WHERE nl.user_id = %s ORDER BY nl.logged_at, nl.created_at",
             (user["id"],),
         ).fetchall()
         habits = conn.execute(
@@ -4247,7 +4577,10 @@ def recalculate_wellness_score(conn, user_id, persist=True, as_of=None, authoriz
     activity_rows = conn.execute("SELECT * FROM activity_logs WHERE user_id = %s", (user_id,)).fetchall()
     activities = [decrypt_row(row, ("activity_type", "intensity", "duration_minutes", "note", "metric_snapshot"), ("duration_minutes",), ("metric_snapshot",)) for row in activity_rows]
     cutoff = as_of or datetime.now(timezone.utc)
-    week_start = cutoff - timedelta(days=cutoff.weekday(), hours=cutoff.hour, minutes=cutoff.minute, seconds=cutoff.second, microseconds=cutoff.microsecond)
+    _, nutrition_zone = nutrition_timezone(profile)
+    local_cutoff = cutoff.astimezone(nutrition_zone)
+    local_week_start = local_cutoff.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=local_cutoff.weekday())
+    week_start = local_week_start.astimezone(timezone.utc)
     activities = [row for row in activities if week_start <= row["performed_at"] <= cutoff]
     activity_sessions = len(activities)
     activity_minutes = sum(float(row["duration_minutes"]) for row in activities)
@@ -4277,37 +4610,19 @@ def recalculate_wellness_score(conn, user_id, persist=True, as_of=None, authoriz
         nutrition_start = datetime.combine(local_start, datetime.min.time(), tzinfo=nutrition_zone).astimezone(timezone.utc)
         nutrition_end = datetime.combine(local_today + timedelta(days=1), datetime.min.time(), tzinfo=nutrition_zone).astimezone(timezone.utc)
         nutrition_rows = conn.execute(
-            "SELECT logged_at, nutrition_data FROM nutrition_logs WHERE user_id = %s AND logged_at >= %s AND logged_at < %s AND logged_at <= %s ORDER BY logged_at",
+            "SELECT nl.id, COALESCE(nl.generated_recipe_id::text, nl.recipe_id) AS recipe_id, nl.meal_type, nl.servings, nl.logged_at, nl.nutrition_data, COALESCE(ug.recipe_data->>'title', r.title) AS title "
+            "FROM nutrition_logs nl LEFT JOIN recipes r ON r.id = nl.recipe_id LEFT JOIN user_generated_recipes ug ON ug.id = nl.generated_recipe_id AND ug.user_id = nl.user_id "
+            "WHERE nl.user_id = %s AND nl.logged_at >= %s AND nl.logged_at < %s AND nl.logged_at <= %s ORDER BY nl.logged_at",
             (user_id, nutrition_start, nutrition_end, cutoff),
         ).fetchall()
-        nutrition_daily_totals = {}
-        for nutrition_row in nutrition_rows:
-            logged_at = nutrition_row["logged_at"]
-            if logged_at.tzinfo is None:
-                logged_at = logged_at.replace(tzinfo=timezone.utc)
-            day_key = logged_at.astimezone(nutrition_zone).date().isoformat()
-            day_totals = nutrition_daily_totals.setdefault(day_key, {"calories": 0.0, "protein": 0.0, "carbs": 0.0, "fats": 0.0})
-            totals = (nutrition_row["nutrition_data"] or {}).get("totals") or {}
-            for key in day_totals:
-                day_totals[key] += float(totals.get(key) or 0)
-        nutrition_targets_data = nutrition_targets(profile, all_goals, authorization)
-        target_values = {"calories": nutrition_targets_data["calories"], **nutrition_targets_data["macros"]}
-        has_all_targets = all(target_values[key] is not None and float(target_values[key]) > 0 for key in target_values)
-        nutrition_details = {"logged_days": len(nutrition_daily_totals), "averages": None, "targets": target_values}
-        if nutrition_daily_totals:
-            averages = {
-                key: sum(day[key] for day in nutrition_daily_totals.values()) / len(nutrition_daily_totals)
-                for key in target_values
-            }
-            nutrition_details["averages"] = {key: round(value, 1) for key, value in averages.items()}
-            if has_all_targets:
-                target_scores = [
-                    max(0, 100 - abs(averages[key] - float(target_values[key])) / float(target_values[key]) * 100)
-                    for key in target_values
-                ]
-                average_score = sum(target_scores) / len(target_scores)
-                exactly_on_target = all(averages[key] == float(target_values[key]) for key in target_values)
-                nutrition_score = 100 if exactly_on_target else min(99, round(average_score))
+        nutrition_tracking = nutrition_tracking_data(nutrition_rows, profile, all_goals, authorization, as_of=cutoff)
+        nutrition_period = nutrition_tracking["periods"]["weekly"]["current"]
+        nutrition_details = {
+            "logged_days": nutrition_period["logged_days"],
+            "averages": nutrition_period["averages"],
+            "targets": nutrition_tracking["targets"],
+        }
+        nutrition_score = (nutrition_period.get("goal_progress") or {}).get("percent") or 0
     current_wellness_score = float((previous or {}).get("wellness_score") or 0)
     score = current_wellness_score
     score_weights = WELLNESS_SCORE_WEIGHTS
@@ -4549,9 +4864,10 @@ def nutrition_tracking_data(log_rows, profile, goals, authorization, as_of=None)
 
     periods = {"weekly": period_summary(7, today), "monthly": period_summary(30, today)}
     calorie_percent = today_totals["calories"] / targets["calories"] * 100 if targets["calories"] else None
+    calorie_status = None if calorie_percent is None else "below" if calorie_percent < 90 else "above" if calorie_percent > 110 else "on-target"
     return {
         "today": today.isoformat(), "timezone": timezone_name, "targets": targets,
-        "totals": today_totals, "calorie_percent": calorie_percent, "macro_percentages": macro_percentages,
+        "totals": today_totals, "calorie_percent": calorie_percent, "calorie_status": calorie_status, "macro_percentages": macro_percentages,
         "macros": macro_rows, "micronutrients": micronutrient_rows,
         "meals": sorted(meals_today, key=lambda item: item["logged_at"]),
         "daily": daily, "periods": periods,
@@ -4577,47 +4893,183 @@ def get_nutrition_recipe_options(q: str = "", authorization: str | None = Header
     return {"recipes": [dict(row) for row in rows]}
 
 
-# Calculate and save the selected recipe's actual nutrition at the requested servings
-@app.post("/api/nutrition-logs")
-def create_nutrition_log(data: NutritionLogInput, authorization: str | None = Header(default=None)):
+# Calculate nutrient values from catalog ingredients for the selected servings
+def calculate_nutrition_log(conn, recipe_id, servings):
     from app.nutrition import NutritionDataIncomplete, calculate_ingredient_nutrition
 
+    recipe = conn.execute("SELECT id, servings FROM recipes WHERE id = %s", (recipe_id,)).fetchone()
+    if recipe is None:
+        raise HTTPException(status_code=404, detail="The selected recipe is no longer in the catalog.")
+    ingredient_lines = conn.execute(
+        "SELECT line_number, ingredient_id, name, quantity_metric, unit_metric, quantity_status, note "
+        "FROM recipe_ingredients WHERE recipe_id = %s AND included_in_nutrition ORDER BY line_number",
+        (recipe_id,),
+    ).fetchall()
+    try:
+        calculated = calculate_ingredient_nutrition(conn, ingredient_lines, recipe["servings"], servings)
+    except NutritionDataIncomplete:
+        raise HTTPException(status_code=422, detail="This recipe is missing complete catalog nutrition. Choose another recipe.") from None
+    return {
+        "totals": calculated["totals"], "nutrient_units": calculated["nutrient_units"],
+        "estimated_ingredients": calculated["estimated_ingredients"],
+        "assumed_quantity_lines": calculated["assumed_quantity_lines"],
+        "nutrition_method": calculated["nutrition_method"],
+    }
+
+
+# Load one owned meal slot and check it belongs to the user's local day
+def owned_today_meal_plan_slot(conn, user_id, plan_id, slot_key):
+    row = conn.execute(
+        "SELECT id, plan_data FROM meal_plans WHERE id = %s AND user_id = %s FOR UPDATE",
+        (plan_id, user_id),
+    ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="That saved meal plan was not found.")
+    profile = decrypt_row(
+        conn.execute("SELECT * FROM health_profiles WHERE user_id = %s", (user_id,)).fetchone(),
+        PROFILE_ENCRYPTED_FIELDS, PROFILE_NUMBER_FIELDS, PROFILE_JSON_FIELDS,
+    ) or {}
+    _, zone = nutrition_timezone(profile)
+    plan = deepcopy(dict(row["plan_data"]))
+    sort_meal_plan_meals(plan)
+    normalize_meal_plan_slot_keys(plan)
+    day, meal = find_meal_plan_slot(plan, slot_key)
+    if day.get("date") != datetime.now(zone).date().isoformat():
+        raise HTTPException(status_code=422, detail="Only meals planned for today can be marked as consumed.")
+    return day, meal, profile, zone
+
+
+# Save a consumed meal with the same database calculation and history used by meal logging
+def save_nutrition_log(data, authorization, plan_id=None, slot_key=None):
     user = get_authenticated_user(authorization)
     ensure_history_baseline(authorization, user["id"])
+    generated_recipe_id = None
+    generated_recipe = None
     with get_conn() as conn:
-        profile = decrypt_row(conn.execute("SELECT * FROM health_profiles WHERE user_id = %s", (user["id"],)).fetchone(), PROFILE_ENCRYPTED_FIELDS, PROFILE_NUMBER_FIELDS, PROFILE_JSON_FIELDS) or {}
-        _, zone = nutrition_timezone(profile)
+        if plan_id is not None:
+            _, meal, profile, zone = owned_today_meal_plan_slot(conn, user["id"], plan_id, slot_key)
+            current_recipe_id = str(meal.get("generated_recipe_id") or meal.get("recipe_id"))
+            previous_plans = conn.execute(
+                "SELECT plan_data FROM meal_plans WHERE user_id = %s AND created_at < "
+                "(SELECT created_at FROM meal_plans WHERE id = %s AND user_id = %s)",
+                (user["id"], plan_id, user["id"]),
+            ).fetchall()
+            previous_recipe_ids = set()
+            previous_meal_types = set()
+            for previous_row in previous_plans:
+                previous_plan = deepcopy(dict(previous_row["plan_data"]))
+                normalize_meal_plan_slot_keys(previous_plan)
+                for previous_day in previous_plan.get("days", []):
+                    for previous_meal in previous_day.get("meals", []):
+                        if previous_meal.get("slot_key") == slot_key:
+                            previous_meal_types.add(previous_meal.get("meal_type"))
+                            for field in ("generated_recipe_id", "recipe_id", "source_recipe_id"):
+                                previous_recipe_id = previous_meal.get(field)
+                                if previous_recipe_id and str(previous_recipe_id) != current_recipe_id:
+                                    previous_recipe_ids.add(str(previous_recipe_id))
+            removed_log_rows = conn.execute(
+                "DELETE FROM nutrition_logs WHERE user_id = %s AND plan_slot_key = %s "
+                "AND meal_plan_id IS NOT NULL AND meal_plan_id <> %s RETURNING logged_at",
+                (user["id"], slot_key, plan_id),
+            ).fetchall()
+            slot_date = datetime.fromisoformat(meal["planned_at"]).astimezone(zone).date()
+            slot_start = datetime.combine(slot_date, datetime.min.time(), tzinfo=zone).astimezone(timezone.utc)
+            slot_end = datetime.combine(slot_date + timedelta(days=1), datetime.min.time(), tzinfo=zone).astimezone(timezone.utc)
+            if previous_recipe_ids and previous_meal_types:
+                removed_log_rows.extend(conn.execute(
+                    "DELETE FROM nutrition_logs WHERE user_id = %s AND meal_plan_id IS NULL "
+                    "AND plan_slot_key IS NULL AND meal_type = ANY(%s) "
+                    "AND COALESCE(generated_recipe_id::text, recipe_id) = ANY(%s) "
+                    "AND logged_at >= %s AND logged_at < %s RETURNING logged_at",
+                    (user["id"], list(previous_meal_types), list(previous_recipe_ids), slot_start, slot_end),
+                ).fetchall())
+            if removed_log_rows:
+                for local_date in {row["logged_at"].astimezone(zone).date() for row in removed_log_rows}:
+                    day_start = datetime.combine(local_date, datetime.min.time(), tzinfo=zone).astimezone(timezone.utc)
+                    day_end = datetime.combine(local_date + timedelta(days=1), datetime.min.time(), tzinfo=zone).astimezone(timezone.utc)
+                    conn.execute(
+                        "UPDATE nutrition_logs SET metric_snapshot = NULL WHERE user_id = %s AND logged_at >= %s AND logged_at < %s",
+                        (user["id"], day_start, day_end),
+                    )
+            existing = conn.execute(
+                "SELECT id, logged_at FROM nutrition_logs WHERE user_id = %s AND meal_plan_id = %s AND plan_slot_key = %s",
+                (user["id"], plan_id, slot_key),
+            ).fetchone()
+            if existing:
+                if removed_log_rows:
+                    recalculate_wellness_score(conn, user["id"], authorization=authorization)
+                return {"saved": True, "id": str(existing["id"]), "logged_at": existing["logged_at"].isoformat(), "created": False}
+            if meal.get("generated_recipe_id"):
+                generated_recipe_id = uuid.UUID(str(meal["generated_recipe_id"]))
+                generated_row = conn.execute(
+                    "SELECT recipe_data FROM user_generated_recipes WHERE id = %s AND user_id = %s",
+                    (generated_recipe_id, user["id"]),
+                ).fetchone()
+                if not generated_row:
+                    raise HTTPException(status_code=404, detail="That saved recipe was not found.")
+                generated_recipe = dict(generated_row["recipe_data"])
+                data = NutritionLogInput(
+                    recipe_id=meal["source_recipe_id"], meal_type=meal["meal_type"],
+                    servings=float(meal.get("servings") or 1), logged_at=datetime.now(timezone.utc),
+                )
+            else:
+                data = NutritionLogInput(
+                    recipe_id=meal["recipe_id"], meal_type=meal["meal_type"],
+                    servings=float(meal.get("servings") or 1), logged_at=datetime.now(timezone.utc),
+                )
+        else:
+            profile = decrypt_row(conn.execute("SELECT * FROM health_profiles WHERE user_id = %s", (user["id"],)).fetchone(), PROFILE_ENCRYPTED_FIELDS, PROFILE_NUMBER_FIELDS, PROFILE_JSON_FIELDS) or {}
+            _, zone = nutrition_timezone(profile)
         event_time = data.logged_at or datetime.now(timezone.utc)
         if event_time.tzinfo is None:
             event_time = event_time.replace(tzinfo=zone)
         event_time = event_time.astimezone(timezone.utc)
         if event_time > datetime.now(timezone.utc):
             raise HTTPException(status_code=422, detail="Choose a date and time that has already occurred.")
-        recipe = conn.execute("SELECT id, servings FROM recipes WHERE id = %s", (data.recipe_id,)).fetchone()
-        if recipe is None:
-            raise HTTPException(status_code=404, detail="The selected recipe is no longer in the catalog.")
-        ingredient_lines = conn.execute(
-            "SELECT line_number, ingredient_id, name, quantity_metric, unit_metric, quantity_status, note "
-            "FROM recipe_ingredients WHERE recipe_id = %s AND included_in_nutrition ORDER BY line_number",
-            (data.recipe_id,),
-        ).fetchall()
-        try:
-            calculated = calculate_ingredient_nutrition(conn, ingredient_lines, recipe["servings"], data.servings)
-        except NutritionDataIncomplete:
-            raise HTTPException(status_code=422, detail="This recipe is missing complete catalog nutrition. Choose another recipe.") from None
-        nutrition_data = {
-            "totals": calculated["totals"], "nutrient_units": calculated["nutrient_units"],
-            "estimated_ingredients": calculated["estimated_ingredients"],
-            "assumed_quantity_lines": calculated["assumed_quantity_lines"],
-            "nutrition_method": calculated["nutrition_method"],
-        }
-    before_snapshot = read_dashboard_history_snapshot(authorization, event_time)
-    with get_conn() as conn:
-        row = conn.execute(
-            "INSERT INTO nutrition_logs (user_id, recipe_id, meal_type, servings, logged_at, nutrition_data) "
-            "VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
-            (user["id"], data.recipe_id, data.meal_type, data.servings, event_time, Jsonb(nutrition_data)),
-        ).fetchone()
+        if generated_recipe:
+            from app.nutrition import NutritionDataIncomplete, calculate_ingredient_nutrition
+
+            ingredient_lines = [{
+                "line_number": line.get("line_number", index),
+                "ingredient_id": line.get("ingredient_id", line.get("id")),
+                "name": line.get("name"),
+                "quantity_metric": line.get("quantity_metric", line.get("quantity")),
+                "unit_metric": line.get("unit_metric", line.get("unit")),
+                "quantity_status": line.get("quantity_status", "assumed"),
+                "note": line.get("note"),
+            } for index, line in enumerate(generated_recipe.get("ingredients") or [], start=1)]
+            try:
+                calculated = calculate_ingredient_nutrition(conn, ingredient_lines, generated_recipe["servings"], data.servings)
+            except (NutritionDataIncomplete, KeyError, TypeError, ValueError):
+                raise HTTPException(status_code=422, detail="This recipe is missing complete catalog nutrition.") from None
+            nutrition_data = {
+                "totals": calculated["totals"], "nutrient_units": calculated["nutrient_units"],
+                "estimated_ingredients": calculated["estimated_ingredients"],
+                "assumed_quantity_lines": calculated["assumed_quantity_lines"],
+                "nutrition_method": calculated["nutrition_method"],
+            }
+        else:
+            nutrition_data = calculate_nutrition_log(conn, data.recipe_id, data.servings)
+        before_snapshot = read_dashboard_history_snapshot(authorization, event_time)
+        if plan_id is None:
+            row = conn.execute(
+                "INSERT INTO nutrition_logs (user_id, recipe_id, meal_type, servings, logged_at, nutrition_data) "
+                "VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
+                (user["id"], data.recipe_id, data.meal_type, data.servings, event_time, Jsonb(nutrition_data)),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "INSERT INTO nutrition_logs (user_id, recipe_id, meal_type, servings, logged_at, nutrition_data, meal_plan_id, plan_slot_key, generated_recipe_id) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) "
+                "ON CONFLICT (meal_plan_id, plan_slot_key) WHERE meal_plan_id IS NOT NULL AND plan_slot_key IS NOT NULL DO NOTHING RETURNING id",
+                (user["id"], data.recipe_id, data.meal_type, data.servings, event_time, Jsonb(nutrition_data), plan_id, slot_key, generated_recipe_id),
+            ).fetchone()
+            if row is None:
+                existing = conn.execute(
+                    "SELECT id, logged_at FROM nutrition_logs WHERE user_id = %s AND meal_plan_id = %s AND plan_slot_key = %s",
+                    (user["id"], plan_id, slot_key),
+                ).fetchone()
+                return {"saved": True, "id": str(existing["id"]), "logged_at": existing["logged_at"].isoformat(), "created": False}
         recalculate_wellness_score(conn, user["id"], authorization=authorization)
     after_snapshot = read_dashboard_history_snapshot(authorization, event_time)
     changes = history_snapshot_changes(
@@ -4629,7 +5081,42 @@ def create_nutrition_log(data: NutritionLogInput, authorization: str | None = He
     changes["includeZeroGoalChanges"] = True
     with get_conn() as conn:
         conn.execute("UPDATE nutrition_logs SET metric_snapshot = %s WHERE id = %s", (encrypted_json(changes), row["id"]))
-    return {"saved": True, "id": str(row["id"]), "logged_at": event_time.isoformat()}
+    return {"saved": True, "id": str(row["id"]), "logged_at": event_time.isoformat(), "created": True}
+
+
+# Calculate and save the selected recipe's actual nutrition at the requested servings
+@app.post("/api/nutrition-logs")
+def create_nutrition_log(data: NutritionLogInput, authorization: str | None = Header(default=None)):
+    return save_nutrition_log(data, authorization)
+
+
+# Add or remove one current-day meal from the user's nutrition history
+@app.patch("/api/meal-plans/{plan_id}/consumption")
+def update_meal_plan_consumption(plan_id: uuid.UUID, data: MealPlanConsumptionInput, authorization: str | None = Header(default=None)):
+    user = get_authenticated_user(authorization)
+    if data.consumed:
+        result = save_nutrition_log(None, authorization, plan_id, data.slot_key)
+        return {**result, "consumed": True, "slot_key": data.slot_key}
+    with get_conn() as conn:
+        owned_today_meal_plan_slot(conn, user["id"], plan_id, data.slot_key)
+        row = conn.execute(
+            "SELECT id, logged_at FROM nutrition_logs WHERE user_id = %s AND meal_plan_id = %s AND plan_slot_key = %s",
+            (user["id"], plan_id, data.slot_key),
+        ).fetchone()
+        if not row:
+            return {"consumed": False, "removed": False, "slot_key": data.slot_key}
+        conn.execute("DELETE FROM nutrition_logs WHERE id = %s", (row["id"],))
+        recalculate_wellness_score(conn, user["id"], authorization=authorization)
+        profile = decrypt_row(conn.execute("SELECT * FROM health_profiles WHERE user_id = %s", (user["id"],)).fetchone(), PROFILE_ENCRYPTED_FIELDS, PROFILE_NUMBER_FIELDS, PROFILE_JSON_FIELDS) or {}
+        _, zone = nutrition_timezone(profile)
+        today = datetime.now(zone).date()
+        local_start = datetime.combine(today, datetime.min.time(), tzinfo=zone).astimezone(timezone.utc)
+        local_end = datetime.combine(today + timedelta(days=1), datetime.min.time(), tzinfo=zone).astimezone(timezone.utc)
+        conn.execute(
+            "UPDATE nutrition_logs SET metric_snapshot = NULL WHERE user_id = %s AND logged_at >= %s AND logged_at < %s",
+            (user["id"], local_start, local_end),
+        )
+    return {"consumed": False, "removed": True, "slot_key": data.slot_key}
 
 
 # Return only dashboard data belonging to the authenticated user
@@ -4637,15 +5124,19 @@ def create_nutrition_log(data: NutritionLogInput, authorization: str | None = He
 def dashboard(authorization: str | None = Header(default=None), as_of: datetime | None = None):
     user = get_authenticated_user(authorization)
     user_id = user["id"]
+    cutoff = as_of or datetime.now(timezone.utc)
     with get_conn() as conn:
-        calculated_metric = recalculate_wellness_score(conn, user_id, persist=False, as_of=as_of, authorization=authorization)
+        calculated_metric = recalculate_wellness_score(conn, user_id, persist=False, as_of=cutoff, authorization=authorization)
         metrics = [decrypt_row(row, METRIC_ENCRYPTED_FIELDS, ("weight_kg", "height_cm", "activity_sessions", "session_minutes", "bmi", "wellness_score"), ("score_components", "goal_progress_snapshot", "change_snapshot")) for row in conn.execute("SELECT * FROM health_metrics WHERE user_id = %s ORDER BY recorded_at DESC", (user_id,)).fetchall()]
         if as_of:
             metrics = [row for row in metrics if row["recorded_at"] <= as_of]
         profile = decrypt_row(conn.execute("SELECT * FROM health_profiles WHERE user_id = %s", (user_id,)).fetchone(), PROFILE_ENCRYPTED_FIELDS, PROFILE_NUMBER_FIELDS, PROFILE_JSON_FIELDS) or {}
         all_activities = [decrypt_row(row, ("activity_type", "intensity", "duration_minutes", "note", "metric_snapshot"), ("duration_minutes",), ("metric_snapshot",)) for row in conn.execute("SELECT * FROM activity_logs WHERE user_id = %s ORDER BY performed_at DESC", (user_id,)).fetchall()]
-        cutoff = as_of or datetime.now(timezone.utc)
-        current_week = cutoff - timedelta(days=cutoff.weekday(), hours=cutoff.hour, minutes=cutoff.minute, seconds=cutoff.second, microseconds=cutoff.microsecond)
+        _, user_zone = nutrition_timezone(profile)
+        local_cutoff = cutoff.astimezone(user_zone)
+        local_week_start = local_cutoff.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=local_cutoff.weekday())
+        current_week = local_week_start.astimezone(timezone.utc)
+        baseline_row = conn.execute("SELECT wellness_score FROM health_metrics WHERE user_id = %s AND recorded_at < %s ORDER BY recorded_at DESC LIMIT 1", (user_id, current_week)).fetchone()
         activities = [row for row in all_activities if current_week <= row["performed_at"] <= cutoff]
         all_habits = [decrypt_row(row, ("habit_type", "value", "unit", "note", "metric_snapshot"), ("value",), ("metric_snapshot",)) for row in conn.execute("SELECT * FROM habit_logs WHERE user_id = %s ORDER BY logged_at DESC", (user_id,)).fetchall()]
         all_habits = [row for row in all_habits if row["logged_at"] <= cutoff]
@@ -4658,7 +5149,7 @@ def dashboard(authorization: str | None = Header(default=None), as_of: datetime 
         local_today = cutoff.astimezone(nutrition_zone).date()
         local_history_start = datetime.combine(local_today - timedelta(days=29), datetime.min.time(), tzinfo=nutrition_zone).astimezone(timezone.utc)
         local_next_day = datetime.combine(local_today + timedelta(days=1), datetime.min.time(), tzinfo=nutrition_zone).astimezone(timezone.utc)
-        nutrition_rows = conn.execute("SELECT nl.id, nl.recipe_id, nl.meal_type, nl.servings, nl.logged_at, nl.nutrition_data, r.title FROM nutrition_logs nl JOIN recipes r ON r.id = nl.recipe_id WHERE nl.user_id = %s AND nl.logged_at >= %s AND nl.logged_at < %s AND nl.logged_at <= %s ORDER BY nl.logged_at", (user_id, local_history_start, local_next_day, cutoff)).fetchall()
+        nutrition_rows = conn.execute("SELECT nl.id, COALESCE(nl.generated_recipe_id::text, nl.recipe_id) AS recipe_id, nl.meal_type, nl.servings, nl.logged_at, nl.nutrition_data, COALESCE(ug.recipe_data->>'title', r.title) AS title FROM nutrition_logs nl LEFT JOIN recipes r ON r.id = nl.recipe_id LEFT JOIN user_generated_recipes ug ON ug.id = nl.generated_recipe_id AND ug.user_id = nl.user_id WHERE nl.user_id = %s AND nl.logged_at >= %s AND nl.logged_at < %s AND nl.logged_at <= %s ORDER BY nl.logged_at", (user_id, local_history_start, local_next_day, cutoff)).fetchall()
         recent_metrics = metrics[:8]
         hydration_days = len({row["logged_at"].date() for row in all_habits if row["habit_type"] == "water_glasses" and float(row["value"]) >= 8})
         sleep_days = len({row["logged_at"].date() for row in all_habits if row["habit_type"] == "sleep_hours" and float(row["value"]) >= 8})
@@ -4697,6 +5188,12 @@ def dashboard(authorization: str | None = Header(default=None), as_of: datetime 
             ai_metadata = None
             nutrition_analysis = None
         weekly_totals = {"sessions": len(activities), "minutes": sum(float(row["duration_minutes"]) for row in activities)}
+        activity_groups = {}
+        for activity in activities:
+            group = activity_groups.setdefault(activity["activity_type"], {"activity_type": activity["activity_type"], "count": 0, "minutes": 0})
+            group["count"] += 1
+            group["minutes"] += float(activity["duration_minutes"])
+        activity_summary = {**weekly_totals, "by_type": sorted(activity_groups.values(), key=lambda item: item["minutes"], reverse=True)}
         account = decrypt_user(conn.execute("SELECT unit_preference, display_name, email FROM users WHERE id = %s", (user_id,)).fetchone())
     nutrition_data = nutrition_tracking_data(nutrition_rows, profile, goals, authorization, as_of=cutoff)
     latest = dict(metrics[0]) if metrics else calculated_metric
@@ -4789,21 +5286,28 @@ def dashboard(authorization: str | None = Header(default=None), as_of: datetime 
                 conn.execute("INSERT INTO user_achievements (user_id, achievement_id) VALUES (%s, %s) ON CONFLICT (user_id, achievement_id) DO NOTHING", (user_id, achievement["id"]))
         achievements = conn.execute("SELECT a.id, a.code, a.title, a.description, a.icon, a.topic, ua.achieved_at, (ua.id IS NOT NULL) AS reached FROM achievements a LEFT JOIN user_achievements ua ON ua.achievement_id = a.id AND ua.user_id = %s ORDER BY a.created_at", (user_id,)).fetchall()
     habit_targets = {name: float(next((goal["target_value"] for goal in goals_by_metric.get(name, []) if goal["topic"] == "habits"), target)) for name, target in habit_target_map.items()}
-    return {"user": account, "profile": profile, "unit_preference": account["unit_preference"] if account else "metric", "latest_metric": latest, "previous_metric": previous, "recent_metrics": [dict(row) for row in reversed(recent_metrics)], "activity_logs": [dict(row) for row in activities], "habit_averages": {row["habit_type"]: float(row["average"]) for row in habits}, "habit_targets": habit_targets, "goals": [dict(row) for row in goals], "goal_progress": goal_progress, "goal_milestone_statuses": goal_milestone_statuses, "achievements": [dict(row) for row in achievements], "insights": [dict(row) for row in insights], "recommendations": [dict(row) for row in recommendations], "ai_metadata": ai_metadata, "nutrition": nutrition_data, "nutrition_analysis": nutrition_analysis}
+    habit_averages = {row["habit_type"]: float(row["average"]) for row in habits}
+    habit_progress = {name: min(100, habit_averages[name] / target * 100) if target else 0 for name, target in habit_targets.items() if name in habit_averages}
+    baseline = decrypt_value(baseline_row["wellness_score"]) if baseline_row else None
+    current_score = float((calculated_metric or {}).get("wellness_score") or 0)
+    score_difference = int(round(current_score - (float(baseline) if baseline is not None else current_score)))
+    return {"user": account, "profile": profile, "unit_preference": account["unit_preference"] if account else "metric", "latest_metric": latest, "previous_metric": previous, "score_difference": score_difference, "score_weights": WELLNESS_SCORE_WEIGHTS, "recent_metrics": [dict(row) for row in reversed(recent_metrics)], "activity_logs": [dict(row) for row in activities], "activity_summary": activity_summary, "habit_averages": habit_averages, "habit_targets": habit_targets, "habit_progress": habit_progress, "goals": [dict(row) for row in goals], "goal_progress": goal_progress, "goal_milestone_statuses": goal_milestone_statuses, "achievements": [dict(row) for row in achievements], "insights": [dict(row) for row in insights], "recommendations": [dict(row) for row in recommendations], "ai_metadata": ai_metadata, "nutrition": nutrition_data, "nutrition_analysis": nutrition_analysis}
 
 
 # Return the authenticated user's real progress history and current targets
 @app.get("/api/progress")
 def progress(authorization: str | None = Header(default=None)):
     user = get_authenticated_user(authorization)
+    cutoff = datetime.now(timezone.utc)
     with get_conn() as conn:
         profile = conn.execute("SELECT * FROM health_profiles WHERE user_id = %s", (user["id"],)).fetchone()
         profile_history = conn.execute("SELECT profile_snapshot, COALESCE(snapshot_at, recorded_at) AS recorded_at FROM health_profile_history WHERE user_id = %s ORDER BY COALESCE(snapshot_at, recorded_at)", (user["id"],)).fetchall()
         metrics = conn.execute("SELECT * FROM health_metrics WHERE user_id = %s ORDER BY recorded_at", (user["id"],)).fetchall()
+        current_metric = recalculate_wellness_score(conn, user["id"], persist=False, as_of=cutoff, authorization=authorization)
         activities = conn.execute("SELECT * FROM activity_logs WHERE user_id = %s ORDER BY performed_at", (user["id"],)).fetchall()
         habits = conn.execute("SELECT * FROM habit_logs WHERE user_id = %s ORDER BY logged_at", (user["id"],)).fetchall()
         goals = conn.execute("SELECT * FROM goals WHERE user_id = %s ORDER BY created_at", (user["id"],)).fetchall()
-        nutrition_rows = conn.execute("SELECT nl.id, nl.recipe_id, nl.meal_type, nl.servings, nl.logged_at, nl.nutrition_data, r.title FROM nutrition_logs nl JOIN recipes r ON r.id = nl.recipe_id WHERE nl.user_id = %s ORDER BY nl.logged_at", (user["id"],)).fetchall()
+        nutrition_rows = conn.execute("SELECT nl.id, COALESCE(nl.generated_recipe_id::text, nl.recipe_id) AS recipe_id, nl.meal_type, nl.servings, nl.logged_at, nl.nutrition_data, COALESCE(ug.recipe_data->>'title', r.title) AS title FROM nutrition_logs nl LEFT JOIN recipes r ON r.id = nl.recipe_id LEFT JOIN user_generated_recipes ug ON ug.id = nl.generated_recipe_id AND ug.user_id = nl.user_id WHERE nl.user_id = %s ORDER BY nl.logged_at", (user["id"],)).fetchall()
         privacy = conn.execute("SELECT allow_ai_processing FROM privacy_settings WHERE user_id = %s", (user["id"],)).fetchone()
         if privacy and privacy["allow_ai_processing"]:
             from app.ai import load_latest_ai_metadata, load_latest_ai_nutrition_analysis, load_latest_ai_results
@@ -4827,11 +5331,16 @@ def progress(authorization: str | None = Header(default=None)):
         components = {key: float(components.get(key) or 0) for key in WELLNESS_SCORE_WEIGHTS}
         metric["score_components"] = components
         metric["wellness_score"] = round(sum(components[key] * weight for key, weight in WELLNESS_SCORE_WEIGHTS.items()))
+    if metrics and current_metric:
+        _, nutrition_zone = nutrition_timezone(profile)
+        latest_recorded = metrics[-1]["recorded_at"]
+        if latest_recorded.astimezone(nutrition_zone).date() == datetime.now(nutrition_zone).date():
+            metrics[-1] = {**metrics[-1], **current_metric, "recorded_at": latest_recorded}
     activities = [decrypt_row(row, ("activity_type", "intensity", "duration_minutes", "note", "metric_snapshot"), ("duration_minutes",), ("metric_snapshot",)) for row in activities]
     habits = [decrypt_row(row, ("habit_type", "value", "unit", "note", "metric_snapshot"), ("value",), ("metric_snapshot",)) for row in habits]
     goals = [decrypt_row(row, GOAL_ENCRYPTED_FIELDS, ("start_value", "target_value")) for row in goals]
-    nutrition_data = nutrition_tracking_data(nutrition_rows, profile, goals, authorization)
-    return {"unit_preference": account["unit_preference"] if account else "metric", "profile": profile, "profile_history": [dict(row) for row in profile_history], "metrics": [dict(row) for row in metrics], "activities": [dict(row) for row in activities], "habits": [dict(row) for row in habits], "goals": [dict(row) for row in goals], "insights": [dict(row) for row in insights], "recommendations": [dict(row) for row in recommendations], "ai_metadata": ai_metadata, "nutrition": nutrition_data, "nutrition_analysis": nutrition_analysis}
+    nutrition_data = nutrition_tracking_data(nutrition_rows, profile, goals, authorization, as_of=cutoff)
+    return {"unit_preference": account["unit_preference"] if account else "metric", "score_weights": WELLNESS_SCORE_WEIGHTS, "profile": profile, "profile_history": [dict(row) for row in profile_history], "metrics": [dict(row) for row in metrics], "activities": [dict(row) for row in activities], "habits": [dict(row) for row in habits], "goals": [dict(row) for row in goals], "insights": [dict(row) for row in insights], "recommendations": [dict(row) for row in recommendations], "ai_metadata": ai_metadata, "nutrition": nutrition_data, "nutrition_analysis": nutrition_analysis}
 
 
 # Store a normalized weight and write the recalculated wellness score

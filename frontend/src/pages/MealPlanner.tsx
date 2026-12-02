@@ -30,6 +30,7 @@ type ProfileEditSection = 'preferences' | 'targets' | 'schedule'
 
 type PlannedMeal = {
   id?: string
+  slot_key: string
   recipe_id: string
   title: string
   image_url?: string | null
@@ -43,6 +44,7 @@ type PlannedMeal = {
   allergen_data_unknown?: boolean
   generation_notice?: string | null
   manual?: boolean
+  consumed?: boolean
   ai_metadata?: AiAttributionData | AiAttributionData[] | null
 }
 
@@ -70,7 +72,7 @@ type MealPlan = {
   ai_metadata?: AiAttributionData | AiAttributionData[] | null
 }
 
-type PlannerResponse = { settings: MealPlanSettings; plan: MealPlan | null }
+type PlannerResponse = { settings: MealPlanSettings; plan: MealPlan | null; today?: string }
 type PlanVersion = { id: string; duration: 'daily' | 'weekly'; start_date: string; created_at: string; meals_per_day: number; snacks_per_day: number }
 type IngredientOption = { id: string; label: string; value: string }
 type RecipeOption = { id: string; title: string; cuisine: string | null; meal_type: string; summary: string | null; total_minutes: number | null; dietary_tags: string[]; image_url: string | null; per_serving: Record<string, number> | null; allergen_data_unknown?: boolean }
@@ -159,6 +161,7 @@ export default function MealPlanner({ dataVersion, onDataChanged }: MealPlannerP
   const [ingredientMatches, setIngredientMatches] = useState<{ value: string; label: string }[]>([])
   const [preferenceSearchStatus, setPreferenceSearchStatus] = useState<Record<'cuisine' | 'ingredient', 'idle' | 'loading' | 'error'>>({ cuisine: 'idle', ingredient: 'idle' })
   const [settings, setSettings] = useState<MealPlanSettings | null>(null)
+  const [today, setToday] = useState('')
   const [duration, setDuration] = useState<'daily' | 'weekly'>('weekly')
   const [startDate, setStartDate] = useState('')
   const [mealsPerDay, setMealsPerDay] = useState('')
@@ -227,6 +230,7 @@ export default function MealPlanner({ dataVersion, onDataChanged }: MealPlannerP
       .then((result) => {
         if (!active) return
         setSettings(result.settings)
+        setToday(result.today || dateInTimezone(result.settings.timezone))
         setPlan(result.plan)
         setDuration(result.plan?.duration || 'weekly')
         setStartDate(result.plan?.start_date || dateInTimezone(result.settings.timezone))
@@ -347,6 +351,37 @@ export default function MealPlanner({ dataVersion, onDataChanged }: MealPlannerP
     } catch (error) {
       setActionError(error instanceof Error ? error.message : 'Could not update this meal plan. Please try again.')
       return false
+    } finally {
+      setSavingAction('')
+    }
+  }
+
+  async function setMealConsumed(dayDate: string, slotKey: string, consumed: boolean) {
+    if (!plan) return
+    const previousValue = plan.days.find((day) => day.date === dayDate)?.meals.find((meal) => meal.slot_key === slotKey)?.consumed || false
+    setActionError('')
+    setActionNotice('')
+    setSavingAction(`consumption:${slotKey}`)
+    setPlan((current) => current ? {
+      ...current,
+      days: current.days.map((day) => day.date === dayDate
+        ? { ...day, meals: day.meals.map((meal) => meal.slot_key === slotKey ? { ...meal, consumed } : meal) }
+        : day),
+    } : current)
+    try {
+      await api(`/api/meal-plans/${encodeURIComponent(plan.id)}/consumption`, {
+        method: 'PATCH',
+        body: JSON.stringify({ slot_key: slotKey, consumed }),
+      })
+      onDataChanged?.()
+    } catch (error) {
+      setPlan((current) => current ? {
+        ...current,
+        days: current.days.map((day) => day.date === dayDate
+          ? { ...day, meals: day.meals.map((meal) => meal.slot_key === slotKey ? { ...meal, consumed: previousValue } : meal) }
+          : day),
+      } : current)
+      setActionError(error instanceof Error ? error.message : 'Could not update this meal.')
     } finally {
       setSavingAction('')
     }
@@ -803,12 +838,13 @@ export default function MealPlanner({ dataVersion, onDataChanged }: MealPlannerP
                   const mealKey = `${day.date}|${mealIndex}`
                   const dropClass = dropTarget === mealKey ? ' is-drop-target' : ''
                   const dragClass = draggedMeal === mealKey ? ' is-dragging' : ''
-                  return <article className={`planner-meal-card${dropClass}${dragClass}`} key={meal.id || `${day.date}:${meal.meal_type}:${meal.slot}:${meal.planned_at}`}
+                  const isCurrentDay = day.date === (today || dateInTimezone(plan.timezone))
+                  return <article className={`planner-meal-card${dropClass}${dragClass}${meal.consumed ? ' is-consumed' : ''}`} key={meal.id || meal.slot_key || `${day.date}:${meal.meal_type}:${meal.slot}:${meal.planned_at}`}
                     onDragOver={(event) => { if (draggedMeal && draggedMeal !== mealKey) { event.preventDefault(); event.dataTransfer.dropEffect = 'move'; if (dropTarget !== mealKey) setDropTarget(mealKey) } }}
                     onDrop={(event) => { event.preventDefault(); const [sourceDate, sourceIndex] = event.dataTransfer.getData('text/plain').split('|'); const sourcePosition = Number(sourceIndex); if (sourceDate && Number.isInteger(sourcePosition) && draggedMeal !== mealKey) void moveMeal(sourceDate, sourcePosition, day.date, mealIndex); setDraggedMeal(''); setDropTarget('') }}>
                   <details className="planner-swap-disclosure planner-reorder-control"><summary className="planner-reorder-handle" draggable={!generating && savingAction === ''} onDragStart={(event) => { event.dataTransfer.setData('text/plain', mealKey); event.dataTransfer.effectAllowed = 'move'; const card = event.currentTarget.closest('.planner-meal-card'); if (card) { const bounds = card.getBoundingClientRect(); event.dataTransfer.setDragImage(card, event.clientX - bounds.left, event.clientY - bounds.top) } setDraggedMeal(mealKey) }} onDragEnd={() => { setDraggedMeal(''); setDropTarget('') }} aria-label={`Move or swap ${meal.slot}; drag to reorder or open to choose a position`} title="Drag to reorder or select to choose a position">≡</summary><form onSubmit={(event) => void swapMeals(event, day.date, mealIndex)}><div className="field"><label htmlFor={`meal-plan-swap-${day.date}-${mealIndex}`}>Choose a day and meal</label><select id={`meal-plan-swap-${day.date}-${mealIndex}`} value={swapTargets[`${day.date}:${mealIndex}`] || ''} onChange={(event) => setSwapTargets((current) => ({ ...current, [`${day.date}:${mealIndex}`]: event.target.value }))} disabled={savingAction !== '' || generating}><option value="">Choose a day and slot</option>{plan.days.flatMap((targetDay) => targetDay.meals.map((targetMeal, targetIndex) => ({ targetDay, targetMeal, targetIndex }))).filter(({ targetDay, targetIndex }) => targetDay.date !== day.date || targetIndex !== mealIndex).map(({ targetDay, targetIndex, targetMeal }) => <option key={`${targetDay.date}|${targetIndex}`} value={`${targetDay.date}|${targetIndex}`}>{targetDay.date} · {targetMeal.slot}</option>)}</select></div><button className="btn btn-ghost btn-sm" type="submit" disabled={savingAction !== '' || generating || !swapTargets[`${day.date}:${mealIndex}`]}>{savingAction.endsWith('/swaps') ? 'Saving…' : 'Move meal'}</button><span className="planner-swap-hint">The target meal moves into this position.</span></form></details>
                   <RecipeImage className="planner-meal-photo" src={meal.image_url} alt={meal.title} />
-                  <div className="planner-meal-main"><div className="planner-meal-meta"><time dateTime={meal.planned_at}>{formatTime(meal.planned_at, plan.timezone)}</time><span>{meal.slot}</span></div><h3>{meal.title}</h3>{meal.allergen_data_unknown && <small className="planner-allergen-warning" role="note">Allergen data incomplete · check ingredients</small>}{meal.reason && <p>{meal.reason}</p>}{meal.generation_notice && <p className="planner-refinement-note" role="status">{meal.generation_notice}</p>}<small>{meal.servings.toFixed(2)} servings</small><AiAttribution metadata={meal.ai_metadata} />
+                  <div className="planner-meal-main"><div className="planner-meal-meta"><time dateTime={meal.planned_at}>{formatTime(meal.planned_at, plan.timezone)}</time><span>{meal.slot}</span>{isCurrentDay && <label className="planner-consumed-control"><input type="checkbox" checked={Boolean(meal.consumed)} onChange={(event) => void setMealConsumed(day.date, meal.slot_key, event.target.checked)} disabled={savingAction !== '' || generating} /><span>Consumed</span></label>}</div><h3>{meal.title}</h3>{meal.allergen_data_unknown && <small className="planner-allergen-warning" role="note">Allergen data incomplete · check ingredients</small>}{meal.reason && <p>{meal.reason}</p>}{meal.generation_notice && <p className="planner-refinement-note" role="status">{meal.generation_notice}</p>}<small>{meal.servings.toFixed(2)} servings</small><AiAttribution metadata={meal.ai_metadata} />
                     <div className="planner-meal-nutrition">{[
                       { key: 'calories', label: 'Calories', unit: 'kcal' }, { key: 'protein', label: 'Protein', unit: 'g' }, { key: 'carbs', label: 'Carbs', unit: 'g' }, { key: 'fats', label: 'Fat', unit: 'g' },
                     ].map((item) => <div key={item.key}><span className={item.key === 'protein' ? 'macro-protein' : item.key === 'carbs' ? 'macro-carbs' : item.key === 'fats' ? 'macro-fat' : ''}>{item.label}</span><strong>{formatNutrient(meal.nutrition[item.key], item.unit)}</strong></div>)}</div>
@@ -856,7 +892,7 @@ export default function MealPlanner({ dataVersion, onDataChanged }: MealPlannerP
         <div className="meal-plan-actions"><button className="btn btn-ghost" type="button" onClick={() => setPreferencesOpen(false)} disabled={preferencesSaving}>Discard</button><button className="btn btn-primary" type="submit" disabled={preferencesSaving || !profileBase}>{preferencesSaving ? 'Saving…' : 'Save changes'}</button></div>
       </form></section></div>}
 
-      {addDate && <div className="modal-backdrop meal-plan-modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setAddDate('') }}><section className="modal planner-add-meal-modal" role="dialog" aria-modal="true" aria-labelledby="meal-plan-add-title"><header className="modal-header"><div><h2 className="modal-title" id="meal-plan-add-title">Add a meal</h2><p className="card-sub">Search and filter the same catalog used by Recipes.</p></div><button className="icon-btn" type="button" aria-label="Close" onClick={() => setAddDate('')}>×</button></header>
+      {addDate && <div className="modal-backdrop meal-plan-modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setAddDate('') }}><section className="modal planner-add-meal-modal" role="dialog" aria-modal="true" aria-labelledby="meal-plan-add-title"><header className="modal-header"><div><h2 className="modal-title" id="meal-plan-add-title">Add a meal</h2><p className="card-sub">Search and filter catalog recipes or recipes you created.</p></div><button className="icon-btn" type="button" aria-label="Close" onClick={() => setAddDate('')}>×</button></header>
         <form className="modal-body planner-add-meal-form" onSubmit={addMeal}>
           <section className="recipes-search-panel" aria-label="Search and filter catalog recipes">
             <div className="recipes-search-form"><label htmlFor="meal-plan-add-search">Search by recipe, ingredient, or cuisine</label><div><input id="meal-plan-add-search" type="search" value={addRecipeSearch} onChange={(event) => setAddRecipeSearch(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); void searchRecipeOptions() } }} placeholder="Try ‘lentils’, ‘breakfast’, or ‘Moroccan’" /><button className="btn btn-primary" type="button" onClick={() => void searchRecipeOptions()} disabled={loading || recipeOptionsLoading || savingAction !== '' || generating}>{recipeOptionsLoading ? 'Searching…' : 'Search'}</button></div></div>
@@ -877,10 +913,20 @@ export default function MealPlanner({ dataVersion, onDataChanged }: MealPlannerP
               </div></details>
             </div></div></details>
           </section>
-          <section className="planner-add-recipe-results" aria-live="polite"><div className="recipes-section-heading"><div><h3>Choose a recipe</h3><p>Only eligible catalog recipes for this meal type are shown.</p></div>{!recipeOptionsLoading && <span className="recipes-count" role="status">{recipeOptions.length} found</span>}</div>{recipeOptionsError && <div className="meal-plan-message meal-plan-error" role="alert">{recipeOptionsError}</div>}
-            {recipeOptionsLoading && <div className="recipes-empty" role="status">Finding recipes from your catalog…</div>}
+          <section className="planner-add-recipe-results" aria-live="polite"><div className="recipes-section-heading"><div><h3>Choose a recipe</h3><p>Search catalog recipes and recipes you created.</p></div>{!recipeOptionsLoading && <span className="recipes-count" role="status">{recipeOptions.length} found</span>}</div>{recipeOptionsError && <div className="meal-plan-message meal-plan-error" role="alert">{recipeOptionsError}</div>}
+            {recipeOptionsLoading && <div className="recipes-empty" role="status">Finding recipes…</div>}
             {!recipeOptionsLoading && recipeOptions.length === 0 && <div className="recipes-empty">No recipes match those terms. Try removing a filter or searching for another ingredient.</div>}
-            {!recipeOptionsLoading && recipeOptions.length > 0 && <div className="recipe-result-list">{recipeOptions.map((recipe) => <button className={`recipe-result planner-add-recipe-option${selectedRecipeId === recipe.id ? ' is-selected' : ''}`} type="button" key={recipe.id} aria-pressed={selectedRecipeId === recipe.id} onClick={() => setSelectedRecipeId(recipe.id)}><RecipeImage className="planner-add-result-photo" src={recipe.image_url} alt={recipe.title} /><span className="planner-add-recipe-copy"><strong>{recipe.title}</strong><span>{[recipe.cuisine, recipe.meal_type, recipe.total_minutes == null ? null : `${recipe.total_minutes} min`].filter(Boolean).join(' · ')}</span>{recipe.allergen_data_unknown && <span className="planner-allergen-warning">Allergen data incomplete · check ingredients</span>}{recipe.summary && <span>{recipe.summary}</span>}{recipe.per_serving && <span className="recipe-result-nutrition"><strong>{Math.round(recipe.per_serving.calories || 0)} kcal</strong> · Protein {Number(recipe.per_serving.protein || 0).toFixed(1)} g · Carbs {Number(recipe.per_serving.carbs || 0).toFixed(1)} g · Fat {Number(recipe.per_serving.fats || 0).toFixed(1)} g</span>}{recipe.dietary_tags?.length > 0 && <span className="recipe-result-tags">{recipe.dietary_tags.slice(0, 4).map((tag) => <span key={tag}>{tag.replace(/-/g, ' ')}</span>)}</span>}</span><span className="planner-add-recipe-choice">{selectedRecipeId === recipe.id ? 'Selected' : 'Choose'}</span></button>)}</div>}
+            {!recipeOptionsLoading && recipeOptions.length > 0 && <div className="recipe-result-list">{recipeOptions.map((recipe) => <button className={`recipe-result planner-add-recipe-option${selectedRecipeId === recipe.id ? ' is-selected' : ''}`} type="button" key={recipe.id} aria-pressed={selectedRecipeId === recipe.id} onClick={() => setSelectedRecipeId(recipe.id)}>
+              <RecipeImage className="planner-add-result-photo" src={recipe.image_url} alt={recipe.title} />
+              <span className="planner-add-recipe-copy">
+                <strong>{recipe.title}</strong>
+                <span className="planner-add-recipe-meta">{[recipe.cuisine, recipe.meal_type, recipe.total_minutes == null ? null : `${recipe.total_minutes} min`].filter(Boolean).join(' · ')}</span>
+                <span className="planner-add-recipe-description">{recipe.allergen_data_unknown && <span className="planner-allergen-warning">Allergen data incomplete · check ingredients</span>}{recipe.summary && <span className="planner-add-recipe-summary">{recipe.summary}</span>}</span>
+                {recipe.per_serving && <span className="recipe-result-nutrition"><strong>{Math.round(recipe.per_serving.calories || 0)} kcal</strong> · Protein {Number(recipe.per_serving.protein || 0).toFixed(1)} g · Carbs {Number(recipe.per_serving.carbs || 0).toFixed(1)} g · Fat {Number(recipe.per_serving.fats || 0).toFixed(1)} g</span>}
+                {recipe.dietary_tags?.length > 0 && <span className="recipe-result-tags">{recipe.dietary_tags.slice(0, 4).map((tag) => <span key={tag}>{tag.replace(/-/g, ' ')}</span>)}</span>}
+              </span>
+              <span className="planner-add-recipe-choice">{selectedRecipeId === recipe.id ? 'Selected' : 'Choose'}</span>
+            </button>)}</div>}
           </section>
           <div className="meal-plan-form-grid"><div className="field"><label htmlFor="meal-plan-add-type">Meal or snack</label><select id="meal-plan-add-type" value={addType} onChange={changeAddType} disabled={savingAction !== ''}><option value="breakfast">Breakfast</option><option value="lunch">Lunch</option><option value="dinner">Dinner</option><option value="snack">Snack</option></select></div><div className="field"><label htmlFor="meal-plan-add-time">Time</label><input id="meal-plan-add-time" type="time" value={addTime} onChange={(event) => setAddTime(event.target.value)} required /></div><div className="field"><label htmlFor="meal-plan-add-servings">Servings</label><input id="meal-plan-add-servings" type="number" min="0.01" max="10" step="0.01" value={addServings} onChange={(event) => setAddServings(event.target.value)} required /></div></div>
           <div className="meal-plan-message">Adding to <time dateTime={addDate}>{addDate}</time> · Nutrition comes from the recipe ingredients.</div><div className="meal-plan-actions"><button className="btn btn-ghost" type="button" onClick={() => setAddDate('')}>Cancel</button><button className="btn btn-primary" type="submit" disabled={savingAction !== '' || generating || recipeOptionsLoading || !selectedRecipeId || !addTime || !addServings}>{savingAction.endsWith('/meals') ? 'Adding…' : 'Add to plan'}</button></div>

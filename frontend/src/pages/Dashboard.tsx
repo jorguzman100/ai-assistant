@@ -16,17 +16,8 @@ function dateValue(value: string) {
   return new Date(value).toISOString().slice(0, 10)
 }
 
-function timeValue(value: string, timezone?: string) {
-  try { return new Intl.DateTimeFormat('en-GB', { timeZone: timezone || 'UTC', hour: '2-digit', minute: '2-digit' }).format(new Date(value)) }
-  catch { return value.slice(11, 16) }
-}
-
 function displayWeight(value: number, unit: UnitPreference) {
   return unit === 'imperial' ? (Number(value) * 2.20462).toFixed(1) : Number(value).toFixed(1)
-}
-
-function percentOfTarget(value: number, target: number | null | undefined) {
-  return target == null || target <= 0 ? null : Math.round((Number(value || 0) / target) * 100)
 }
 
 function goalPartLabel(metric: string) {
@@ -97,16 +88,15 @@ function Dashboard({ user, dataVersion, onDataChanged, onNavigate }: DashboardPr
   const metric = data.latest_metric || {
     weight_kg: data.profile?.weight_kg || 0,
     height_cm: data.profile?.height_cm || 0,
-    bmi: data.profile?.height_cm && data.profile?.weight_kg ? Number((data.profile.weight_kg / ((data.profile.height_cm / 100) ** 2)).toFixed(1)) : 0,
+    bmi: 0,
     wellness_score: 0,
     score_components: { bmi: 0, activity: 0, progress: 0, habits: 0, nutrition: 0 },
     activity_sessions: 0,
   }
-  const previous = data.previous_metric || metric
   const score = metric?.wellness_score || 0
   const savedComponents = metric?.score_components || {}
   const components = { bmi: savedComponents.bmi ?? 0, activity: savedComponents.activity ?? 0, progress: savedComponents.progress ?? 0, habits: savedComponents.habits ?? 0, nutrition: savedComponents.nutrition ?? 0 }
-  const scoreWeights = { bmi: 0.2, activity: 0.2, progress: 0.2, habits: 0.2, nutrition: 0.2 }
+  const scoreWeights = data.score_weights || {}
   const wellnessComponents = [
     { key: 'bmi', label: 'BMI', weight: scoreWeights.bmi, color: '#3b82f6' },
     { key: 'activity', label: 'Activity', weight: scoreWeights.activity, color: '#10b981' },
@@ -115,25 +105,21 @@ function Dashboard({ user, dataVersion, onDataChanged, onNavigate }: DashboardPr
     { key: 'nutrition', label: 'Nutrition', weight: scoreWeights.nutrition, color: '#ec4899' },
   ]
   const bmi = Number(metric?.bmi || 0)
-  const bmiMeta = bmi < 18.5 ? ['Underweight', 'badge-info'] : bmi < 25 ? ['Normal', 'badge-success'] : bmi < 30 ? ['Overweight', 'badge-warning'] : ['Obese', 'badge-danger']
+  const bmiMeta = ({ underweight: ['Underweight', 'badge-info'], normal: ['Normal', 'badge-success'], overweight: ['Overweight', 'badge-warning'], obese: ['Obese', 'badge-danger'] } as Record<string, string[]>)[metric?.bmi_class] || ['Not available', 'badge-muted']
   const bmiPct = Math.max(0, Math.min(100, ((bmi - 15) / 25) * 100))
-  const thisWeek = data.activity_logs || []
-  const activityRows = Object.entries(thisWeek.reduce((grouped, activity) => {
-    const current = grouped[activity.activity_type] || { count: 0, minutes: 0 }
-    grouped[activity.activity_type] = { count: current.count + 1, minutes: current.minutes + activity.duration_minutes }
-    return grouped
-  }, {})).sort((a, b) => b[1].minutes - a[1].minutes)
-  const totalMinutes = thisWeek.reduce((sum, activity) => sum + activity.duration_minutes, 0)
+  const activitySummary = data.activity_summary || { sessions: 0, minutes: 0, by_type: [] }
+  const activityRows = activitySummary.by_type || []
+  const totalMinutes = activitySummary.minutes || 0
   const habitSpecs = [
-    ['sleep_hours', '😴', 'Sleep', 'h', data.habit_targets?.sleep_hours ?? 8, 'lifestyle'],
-    ['water_glasses', '💧', 'Water', 'glasses', data.habit_targets?.water_glasses ?? 8, 'lifestyle'],
-    ['outdoor_minutes', '🌳', 'Outdoors / Walking', 'min', data.habit_targets?.outdoor_minutes ?? 30, 'lifestyle'],
-    ['meditation_minutes', '🧘', 'Meditation', 'min', data.habit_targets?.meditation_minutes ?? 15, 'lifestyle'],
+    ['sleep_hours', '😴', 'Sleep', 'h', data.habit_targets?.sleep_hours, 'lifestyle'],
+    ['water_glasses', '💧', 'Water', 'glasses', data.habit_targets?.water_glasses, 'lifestyle'],
+    ['outdoor_minutes', '🌳', 'Outdoors / Walking', 'min', data.habit_targets?.outdoor_minutes, 'lifestyle'],
+    ['meditation_minutes', '🧘', 'Meditation', 'min', data.habit_targets?.meditation_minutes, 'lifestyle'],
   ]
   const goals = data.goal_progress || []
   const achievements = data.achievements || []
   const unlocked = achievements.filter((achievement) => achievement.reached).length
-  const scoreDifference = score - (previous?.wellness_score || score)
+  const scoreDifference = Number(data.score_difference || 0)
   const dateRange = data.activity_logs?.length ? `${dateValue(data.activity_logs[data.activity_logs.length - 1].performed_at)} – ${dateValue(data.activity_logs[0].performed_at)}` : 'This week'
   const aiInsights = data.insights || []
   const aiRecommendations = data.recommendations || []
@@ -194,8 +180,8 @@ function Dashboard({ user, dataVersion, onDataChanged, onNavigate }: DashboardPr
       </div>
       <div className="dashboard-row-3">
         <div className="card bmi-card-compact" data-topic="bmi"><div className="card-header"><div className="card-title"><span className="topic-dot" />BMI · Weight</div><span className={`badge ${bmiMeta[1]}`}>{bmiMeta[0]}</span></div><div className="bmi-card-charts"><div className="bmi-card-info"><div className="stat-value">{bmi.toFixed(1)}</div><div className="bmi-gauge" style={{ background: 'linear-gradient(90deg, var(--info) 0%, var(--info) 14%, var(--success) 14%, var(--success) 40%, var(--warning) 40%, var(--warning) 60%, var(--danger) 60%, var(--danger) 100%)' }}><div className="bmi-marker" style={{ left: `${bmiPct}%` }} /></div><div className="bmi-scale" style={{ position: 'relative', height: 16 }}>{[[15, 0], [18.5, 14], [25, 40], [30, 60], [40, 100]].map(([label, position]) => <span key={label} style={{ position: 'absolute', left: `${position}%`, transform: position === 0 ? 'none' : position === 100 ? 'translateX(-100%)' : 'translateX(-50%)' }}>{label}</span>)}</div><div className="hint">Healthy: 18.5–24.9</div><div className="mt-16"><strong>{displayWeight(metric.weight_kg, unit)} {unit === 'metric' ? 'kg' : 'lbs'}</strong><span className="muted"> · {data.latest_metric ? dateValue(data.latest_metric.recorded_at) : 'No measurement yet'}</span></div></div></div></div>
-        <div className="card" data-topic="activity"><div className="card-header"><div className="card-title"><span className="topic-dot" />This week's activity</div><span className="badge badge-success">{thisWeek.length} · {totalMinutes} min</span></div>{activityRows.length ? activityRows.map(([type, stats]) => <div className="activity-type-row" key={type}><span className="activity-type-icon">{activityIcons[type] || '➕'}</span><span className="activity-type-label">{type[0].toUpperCase() + type.slice(1)}</span><div className="activity-type-stats"><span><span className="activity-type-count">{stats.count}</span> session{stats.count > 1 ? 's' : ''}</span><span><span className="activity-type-count">{stats.minutes}</span> min</span></div></div>) : <div className="empty" style={{ padding: 16 }}><div className="empty-icon">🏃</div>No activity this week</div>}</div>
-        <div className="card" data-topic="lifestyle"><div className="card-header"><div className="card-title"><span className="topic-dot" />Health habits</div></div><div className="habits-grid">{habitSpecs.map(([key, icon, label, unitName, target, topic]) => { const habit = data.habit_averages?.[key]; const percent = habit == null || !target ? 0 : Math.min(100, habit / target * 100); return <div className="habit-stat" data-topic={topic} key={key}><div className="habit-stat-header"><span className="habit-stat-icon">{icon}</span><span className="habit-stat-label">{label}</span></div><div><span className="habit-stat-value">{habit == null ? '—' : habit.toFixed(1)}</span><span className="habit-stat-unit">{habit == null ? 'No logs yet' : `${unitName}/day`}</span></div><div className="habit-stat-target">Target: {target} {unitName}</div><div className="habit-progress-bar"><div className="habit-progress-fill" style={{ width: `${percent}%`, background: 'var(--t-lifestyle)' }} /></div></div> })}</div></div>
+        <div className="card" data-topic="activity"><div className="card-header"><div className="card-title"><span className="topic-dot" />This week's activity</div><span className="badge badge-success">{activitySummary.sessions} · {totalMinutes} min</span></div>{activityRows.length ? activityRows.map((stats) => <div className="activity-type-row" key={stats.activity_type}><span className="activity-type-icon">{activityIcons[stats.activity_type] || '➕'}</span><span className="activity-type-label">{stats.activity_type[0].toUpperCase() + stats.activity_type.slice(1)}</span><div className="activity-type-stats"><span><span className="activity-type-count">{stats.count}</span> session{stats.count > 1 ? 's' : ''}</span><span><span className="activity-type-count">{stats.minutes}</span> min</span></div></div>) : <div className="empty" style={{ padding: 16 }}><div className="empty-icon">🏃</div>No activity this week</div>}</div>
+        <div className="card" data-topic="lifestyle"><div className="card-header"><div className="card-title"><span className="topic-dot" />Health habits</div></div><div className="habits-grid">{habitSpecs.map(([key, icon, label, unitName, target, topic]) => { const habit = data.habit_averages?.[key]; const percent = data.habit_progress?.[key] || 0; return <div className="habit-stat" data-topic={topic} key={key}><div className="habit-stat-header"><span className="habit-stat-icon">{icon}</span><span className="habit-stat-label">{label}</span></div><div><span className="habit-stat-value">{habit == null ? '—' : habit.toFixed(1)}</span><span className="habit-stat-unit">{habit == null ? 'No logs yet' : `${unitName}/day`}</span></div><div className="habit-stat-target">Target: {target ?? '—'} {unitName}</div><div className="habit-progress-bar"><div className="habit-progress-fill" style={{ width: `${percent}%`, background: 'var(--t-lifestyle)' }} /></div></div> })}</div></div>
       </div>
       <div className="card mb-24" data-topic="goals">
         <div className="card-header">
@@ -229,24 +215,17 @@ function Dashboard({ user, dataVersion, onDataChanged, onNavigate }: DashboardPr
         </div>
       </div>
       <section className="card dashboard-nutrition-card mb-24" data-topic="nutrition">
-        <div className="card-header"><div><div className="card-title"><span className="topic-dot" />Today's nutrition</div>{nutrition.meals?.length > 0 && <div className="card-sub">Daily meal progress is part of your Health Dashboard.</div>}</div>{nutrition.meals?.length > 0 && <button className="btn btn-ghost btn-sm" onClick={() => onNavigate?.('progress')}>Nutrition progress →</button>}</div>
+        <div className="card-header"><div className="card-title"><span className="topic-dot" />Today's nutrition</div>{nutrition.meals?.length > 0 && <button className="btn btn-ghost btn-sm" onClick={() => onNavigate?.('progress')}>Nutrition progress →</button>}</div>
         {nutrition.meals?.length ? <>
           <div className="dashboard-nutrition-summary">{dashboardNutritionMetrics.map((item) => {
-            const calorieStatus = Number(item.percent || 0) < 90 ? 'below' : Number(item.percent || 0) > 110 ? 'above' : 'on-target'
+            const calorieStatus = nutrition.calorie_status
             return <div className="dashboard-nutrition-stat" key={item.key}>
             <span>{item.label}</span>
             <strong>{Number(item.amount || 0).toFixed(item.key === 'calories' ? 0 : 1)} / {item.target == null ? '—' : Number(item.target).toFixed(0)} {item.unit}{item.percent == null ? '' : ` · ${Math.round(item.percent)}%`}</strong>
             <div className="nutrition-progress-track"><div className="nutrition-progress-fill" data-status={item.key === 'calories' ? calorieStatus : undefined} style={{ width: `${Math.min(100, Number(item.percent || 0))}%` }} /></div>
             {item.key === 'calories' && item.percent != null && <span className={`badge ${calorieStatus === 'on-target' ? 'badge-success' : calorieStatus === 'below' ? 'badge-warning' : 'badge-danger'}`}>{calorieStatus === 'below' ? 'Below target' : calorieStatus === 'above' ? 'Above target' : 'Near target'}</span>}
           </div>})}</div>
-          <details className="dashboard-meals-details"><summary>Logged meals ({nutrition.meals.length})</summary><div className="dashboard-meal-list">{nutrition.meals.map((meal) => {
-            const proteinPercent = percentOfTarget(meal.nutrition?.protein, nutrition.targets?.protein)
-            const carbsPercent = percentOfTarget(meal.nutrition?.carbs, nutrition.targets?.carbs)
-            const fatsPercent = percentOfTarget(meal.nutrition?.fats, nutrition.targets?.fats)
-            return <div className="dashboard-meal-row" key={meal.id}><div><strong>{meal.title}</strong><span>{meal.meal_type} · {timeValue(meal.logged_at, data.profile?.extra?.timezone)} · {Number(meal.servings).toFixed(1)} serving{Number(meal.servings) === 1 ? '' : 's'}</span><span>{Number(meal.nutrition?.protein || 0).toFixed(1)} g protein{proteinPercent == null ? '' : ` (${proteinPercent}% daily target)`} · {Number(meal.nutrition?.carbs || 0).toFixed(1)} g carbs{carbsPercent == null ? '' : ` (${carbsPercent}% daily target)`} · {Number(meal.nutrition?.fats || 0).toFixed(1)} g fat{fatsPercent == null ? '' : ` (${fatsPercent}% daily target)`}</span></div><strong>{Math.round(meal.nutrition?.calories || 0)} kcal</strong></div>
-          })}</div></details>
         </> : <div className="nutrition-empty"><span>No nutrition data today.</span></div>}
-        {nutrition.meals?.length > 0 && <div className="flex gap-8 center wrap mt-16"><span className="card-sub">Targets use your saved weight goal, BMI, and activity level.</span><button className="btn btn-ghost btn-sm" onClick={() => onNavigate?.('health_profile', 'nutrition-targets')}>Review nutrition preferences</button></div>}
       </section>
       <div className="card mb-24"><div className="card-header"><div className="card-title">🏆 Achievements</div><span className="badge badge-success">{unlocked}/{achievements.length} unlocked</span></div><div className="ach-bar">{achievements.map((achievement) => <span className={`ach-pill ${achievement.reached ? 'reached' : ''}`} data-topic={achievement.topic} data-tip={achievement.description} title={achievement.reached && achievement.achieved_at ? `Unlocked ${new Date(achievement.achieved_at).toISOString().slice(0, 10)}` : achievement.description} aria-label={`${achievement.title}: ${achievement.reached ? 'unlocked' : 'locked'}. ${achievement.description}`} key={achievement.id}>{achievement.reached ? '' : <span className="ap-lock">🔒</span>}<span className="ap-ico">{achievement.icon}</span>{achievement.title}</span>)}</div></div>
       <div className="ai-section">

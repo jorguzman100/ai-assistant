@@ -130,7 +130,7 @@ NUTRITION_PREFERENCE_SCHEMA = {
     "required": ["dietary_preferences", "cuisine_preferences", "meals_per_day", "snacks_per_day", "preferred_meal_times"],
     "additionalProperties": False,
 }
-RECIPE_PROMPT = """Follow the requested recipe task and ground the result in the retrieved catalog recipes. Use only ingredient IDs in the supplied eligible ingredient list. Quantities must be positive and use grams for solids or milliliters for liquids. For a substitution, replace only the requested ingredient and preserve the other ingredient IDs and quantities. Before returning the recipe, call calculate_recipe_nutrition with the complete ingredient list and serving count. Use the returned database calculation without changing ingredient IDs, amounts, servings, or nutrition. In each preparation step, list ingredient IDs from the final calculated ingredient list, not ingredient names. Never include an ingredient outside the eligible list or conflict with the supplied restrictions. Return the final recipe object only."""
+RECIPE_PROMPT = """Follow the requested recipe task and ground the result in the retrieved catalog recipes. Use only ingredient IDs in the supplied eligible ingredient list. Include every item in required_ingredients in the complete recipe. Quantities must be positive and use grams for solids or milliliters for liquids. For a substitution, replace only the requested ingredient and preserve the other ingredient IDs and quantities. Before returning the recipe, call calculate_recipe_nutrition with the complete ingredient list and serving count. Use the returned database calculation without changing ingredient IDs, amounts, servings, or nutrition. In each preparation step, list ingredient IDs from the final calculated ingredient list, not ingredient names. Never include an ingredient outside the eligible list or conflict with the supplied restrictions. Return the final recipe object only."""
 RECIPE_RESPONSE_SCHEMA = {
     "type": "object",
     "properties": {
@@ -1218,6 +1218,10 @@ def safe_provider_failure(error):
         "The meal plan nutrition function could not validate selected recipes.",
         "The provider returned an invalid meal plan function result ID.",
         "The provider returned no meal plan JSON text.",
+        "The provider returned an invalid AI perspective list.",
+        "The provider returned invalid AI perspective fields.",
+        "The provider returned an invalid AI perspective.",
+        "The provider claimed personal cooking experience.",
     }
     message = str(error)
     if message in safe_messages:

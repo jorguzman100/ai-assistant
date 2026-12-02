@@ -96,6 +96,7 @@ function NutritionPeriodComparison({ current, previous, targets }: { current: Ap
 function Progress({ dataVersion, onDataChanged }: ProgressProps) {
   const [data, setData] = useState<ProgressData | null>(null)
   const [goalProgress, setGoalProgress] = useState<GoalProgress[]>([])
+  const [dashboardNutrition, setDashboardNutrition] = useState<ApiObject | null>(null)
   const [goalProgressReady, setGoalProgressReady] = useState(false)
   const [goalError, setGoalError] = useState('')
   const [error, setError] = useState('')
@@ -147,11 +148,12 @@ function Progress({ dataVersion, onDataChanged }: ProgressProps) {
     let active = true
     setData(null)
     setGoalProgress([])
+    setDashboardNutrition(null)
     setGoalProgressReady(false)
     setGoalError('')
     setError('')
     api<ProgressData>('/api/progress').then((result) => { if (active) setData(result) }).catch((requestError) => { if (active) setError(errorMessage(requestError)) })
-    api<{ goal_progress: GoalProgress[] }>('/api/dashboard').then((dashboard) => { if (active) { setGoalProgress(dashboard.goal_progress || []); setGoalProgressReady(true) } }).catch((requestError) => { if (active) { setGoalError(errorMessage(requestError)); setGoalProgressReady(true) } })
+    api<ApiObject>('/api/dashboard').then((dashboard) => { if (active) { setGoalProgress(dashboard.goal_progress || []); setDashboardNutrition(dashboard.nutrition || null); setGoalProgressReady(true) } }).catch((requestError) => { if (active) { setGoalError(errorMessage(requestError)); setGoalProgressReady(true) } })
     return () => { active = false }
   }, [dataVersion])
   useEffect(() => {
@@ -166,7 +168,7 @@ function Progress({ dataVersion, onDataChanged }: ProgressProps) {
 
   const [now] = useState(() => new Date())
   const progressEnd = now
-  const nutrition = data?.nutrition || {}
+  const nutrition = dashboardNutrition || {}
   const nutritionComparison = nutrition.periods?.[compare] || {}
   const comparisonNutritionCurrent = nutritionComparison.current || {}
   const comparisonNutritionPrevious = nutritionComparison.previous || {}
@@ -339,17 +341,18 @@ function Progress({ dataVersion, onDataChanged }: ProgressProps) {
     const charts: ChartInstance[] = []
     const scoreMetrics = filteredMetrics.filter((item) => item.wellness_score != null && item.score_components)
     const weightMetrics = filteredMetrics.filter((item) => item.weight_kg != null)
+    const scoreWeights = data.score_weights || {}
     const labels = scoreMetrics.map((item) => dateLabel(item.recorded_at))
     const wellnessChart = {
       type: 'line',
       data: {
         labels,
         datasets: [
-          { label: 'BMI (20%)', data: scoreMetrics.map((item) => Number(item.score_components.bmi || 0) * 0.2), borderColor: 'transparent', backgroundColor: 'rgba(59,130,246,.35)', fill: true, tension: 0, pointRadius: 0, stack: 'components' },
-          { label: 'Activity (20%)', data: scoreMetrics.map((item) => Number(item.score_components.activity || 0) * 0.2), borderColor: 'transparent', backgroundColor: 'rgba(16,185,129,.35)', fill: true, tension: 0, pointRadius: 0, stack: 'components' },
-          { label: 'Progress (20%)', data: scoreMetrics.map((item) => Number(item.score_components.progress || 0) * 0.2), borderColor: 'transparent', backgroundColor: 'rgba(245,158,11,.35)', fill: true, tension: 0, pointRadius: 0, stack: 'components' },
-          { label: 'Habits (20%)', data: scoreMetrics.map((item) => Number(item.score_components.habits || 0) * 0.2), borderColor: 'transparent', backgroundColor: 'rgba(168,85,247,.35)', fill: true, tension: 0, pointRadius: 0, stack: 'components' },
-          { label: 'Nutrition (20%)', data: scoreMetrics.map((item) => Number(item.score_components.nutrition || 0) * 0.2), borderColor: 'transparent', backgroundColor: 'rgba(236,72,153,.35)', fill: true, tension: 0, pointRadius: 0, stack: 'components' },
+          { label: `BMI (${Math.round(Number(scoreWeights.bmi || 0) * 100)}%)`, data: scoreMetrics.map((item) => Number(item.score_components.bmi || 0) * Number(scoreWeights.bmi || 0)), borderColor: 'transparent', backgroundColor: 'rgba(59,130,246,.35)', fill: true, tension: 0, pointRadius: 0, stack: 'components' },
+          { label: `Activity (${Math.round(Number(scoreWeights.activity || 0) * 100)}%)`, data: scoreMetrics.map((item) => Number(item.score_components.activity || 0) * Number(scoreWeights.activity || 0)), borderColor: 'transparent', backgroundColor: 'rgba(16,185,129,.35)', fill: true, tension: 0, pointRadius: 0, stack: 'components' },
+          { label: `Progress (${Math.round(Number(scoreWeights.progress || 0) * 100)}%)`, data: scoreMetrics.map((item) => Number(item.score_components.progress || 0) * Number(scoreWeights.progress || 0)), borderColor: 'transparent', backgroundColor: 'rgba(245,158,11,.35)', fill: true, tension: 0, pointRadius: 0, stack: 'components' },
+          { label: `Habits (${Math.round(Number(scoreWeights.habits || 0) * 100)}%)`, data: scoreMetrics.map((item) => Number(item.score_components.habits || 0) * Number(scoreWeights.habits || 0)), borderColor: 'transparent', backgroundColor: 'rgba(168,85,247,.35)', fill: true, tension: 0, pointRadius: 0, stack: 'components' },
+          { label: `Nutrition (${Math.round(Number(scoreWeights.nutrition || 0) * 100)}%)`, data: scoreMetrics.map((item) => Number(item.score_components.nutrition || 0) * Number(scoreWeights.nutrition || 0)), borderColor: 'transparent', backgroundColor: 'rgba(236,72,153,.35)', fill: true, tension: 0, pointRadius: 0, stack: 'components' },
           { label: 'Total', data: scoreMetrics.map((item) => item.wellness_score), borderColor: '#f1f5f9', borderWidth: 2.5, tension: 0, pointRadius: 3, pointBackgroundColor: '#f1f5f9', fill: false, stack: 'total' },
           { label: 'Target', data: scoreMetrics.map(() => wellnessGoal ? Number(wellnessGoal.target_value) : 80), borderColor: '#3b82f6', borderDash: [6, 4], pointRadius: 0, borderWidth: 1.5, stack: 'target' },
         ],
@@ -411,10 +414,10 @@ function Progress({ dataVersion, onDataChanged }: ProgressProps) {
       const microChart = {
         type: 'radar',
         data: { labels: micronutrientTargets.map((target: ApiObject) => target.label), datasets: [
-          { label: 'Average intake', data: micronutrientTargets.map((target: ApiObject) => Math.min(100, Number(selectedNutritionPeriod.averages?.micronutrients?.[target.key]?.percent || 0))), borderColor: '#a855f7', backgroundColor: 'rgba(168,85,247,.20)', pointBackgroundColor: '#a855f7', pointBorderColor: '#182235', pointRadius: 4, borderWidth: 2.5 },
+          { label: 'Average intake', data: micronutrientTargets.map((target: ApiObject) => Math.min(100, Number(selectedNutritionPeriod.averages?.micronutrients?.[target.key]?.percent || 0))), borderColor: '#f43f8e', backgroundColor: 'rgba(244,63,142,.24)', pointBackgroundColor: '#f43f8e', pointBorderColor: '#182235', pointRadius: 4, borderWidth: 2.5 },
           { label: '100% reference', data: micronutrientTargets.map(() => 100), borderColor: '#3b82f6', borderDash: [2, 5], backgroundColor: 'transparent', pointRadius: 0, borderWidth: 1.3 },
         ] },
-        options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { r: { min: 0, max: 100, ticks: { display: false, stepSize: 25 }, grid: { color: 'rgba(148,163,184,.2)' }, angleLines: { color: 'rgba(148,163,184,.2)' }, pointLabels: { color: '#94a3b8', font: { size: 10, weight: '600' } } } } },
+        options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { r: { min: 0, max: 100, ticks: { display: false, stepSize: 25 }, grid: { color: 'rgba(244,63,142,.20)' }, angleLines: { color: 'rgba(244,63,142,.20)' }, pointLabels: { color: '#f43f8e', font: { size: 10, weight: '600' } } } } },
       }
       charts.push(new Chart(nutritionMicroCanvas.current, microChart))
     }
@@ -486,7 +489,7 @@ function Progress({ dataVersion, onDataChanged }: ProgressProps) {
         <div className="card-header">
           <div>
             <div className="card-title">📊 Goal comparison and nutrition · this {compare === 'weekly' ? 'week' : 'month'} vs previous</div>
-            <div className="card-sub">{dateLabel(currentStart)}–{dateLabel(progressEnd)} vs {dateLabel(previousStart)}–{dateLabel(currentStart)} · {filteredMetrics.filter((item) => item.weight_kg != null || item.wellness_score != null).length} entries</div>
+            <div className="card-sub">{dateLabel(currentStart)}–{dateLabel(progressEnd)} vs {dateLabel(previousStart)}–{dateLabel(new Date(currentStart.getTime() - 86400000))} · cards compare these periods; charts below use the selected range</div>
           </div>
           <div className="compare-toggle"><button className={compare === 'weekly' ? 'active' : ''} onClick={() => setCompare('weekly')}>Weekly</button><button className={compare === 'monthly' ? 'active' : ''} onClick={() => setCompare('monthly')}>Monthly</button></div>
         </div>
@@ -507,11 +510,11 @@ function Progress({ dataVersion, onDataChanged }: ProgressProps) {
                       </div>)}
                     </div>
                     <div className="compare-bar-label">{entry.label}</div>
-                    {entry.current == null && <span className="hint">No current record</span>}
-                    {entry.current != null && entry.previous == null && <span className="hint">No previous record</span>}
+                    {entry.current == null && <span className="hint">No current-period record</span>}
+                    {entry.current != null && entry.previous == null && <span className="hint">No previous-period record</span>}
                   </div>
                 })}
-              </div> : <div className="empty" style={{ padding: 16 }}>No records yet</div>}
+              </div> : <div className="empty" style={{ padding: 16 }}>No records in these periods</div>}
               {change && <div className="ci-delta"><span className={`ci-capsule ${change.className}`}>{change.value ? '↗' : '●'} {change.value}% · {change.label}</span></div>}
             </div>
           })}
@@ -557,7 +560,7 @@ function Progress({ dataVersion, onDataChanged }: ProgressProps) {
             </section>
             <section className="nutrition-chart-block nutrition-micro-panel">
               <h3 className="nutrition-chart-title">Micronutrients</h3><p className="card-sub">Average intake compared with reference values.</p>
-              {(nutrition.targets?.micronutrients || []).some((target: ApiObject) => target.target != null) ? chartReady ? <><div className="nutrition-chart-legend"><span><i className="nutrition-legend-swatch" style={{ background: '#a855f7' }} />Intake</span><span><i className="nutrition-legend-line" />100% target</span></div><div className="chart-wrap nutrition-radar-wrap"><canvas ref={nutritionMicroCanvas} /></div></> : <div className="empty">{error || 'Loading charts…'}</div> : <div className="nutrition-empty"><span>No micronutrient target data.</span></div>}
+              {(nutrition.targets?.micronutrients || []).some((target: ApiObject) => target.target != null) ? chartReady ? <><div className="nutrition-chart-legend"><span><i className="nutrition-legend-swatch" style={{ background: '#ec4899' }} />Intake</span><span><i className="nutrition-legend-line" />100% target</span></div><div className="chart-wrap nutrition-radar-wrap"><canvas ref={nutritionMicroCanvas} /></div></> : <div className="empty">{error || 'Loading charts…'}</div> : <div className="nutrition-empty"><span>No micronutrient target data.</span></div>}
             </section>
           </div><div className="nutrition-summary-column">
             {nutritionGoalProgress ? <div className="goal-progress-item" data-topic="nutrition">
