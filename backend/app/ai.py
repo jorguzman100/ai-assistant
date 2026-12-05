@@ -1771,3 +1771,452 @@ def save_ai_response(user_id, payload, result, metadata):
                 "INSERT INTO ai_recommendations (id, insight_id, user_id, title, body, priority) VALUES (%s, %s, %s, %s, %s, %s)",
                 (uuid.uuid4(), insight_id, user_id, item["title"], item["body"], item["priority"]),
             )
+
+
+# Let the chat assistant retrieve only the data its signed-in user has shared
+CONVERSATION_TOOL_FUNCTIONS = [
+    {
+        "name": "get_health_metrics",
+        "description": "Retrieve the signed-in user's saved weight, BMI, wellness score, or activity. Use date for one calendar day; use null for the latest metrics and the last seven local days of activity. Returns status, date, metrics, and optional missing fields, or a structured error.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "metric_type": {"type": "string", "enum": ["all", "weight", "bmi", "wellness_score", "activity"]},
+                "date": {"type": ["string", "null"], "description": "Calendar date in YYYY-MM-DD format, or null for current values"},
+            },
+            "required": ["metric_type", "date"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_nutrition_summary",
+        "description": "Retrieve saved nutrition totals for today or the last seven local calendar days. Returns status, period, logged meal/day counts, totals, and optional daily averages, or a structured error. Do not use for meal-plan details.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "period": {"type": "string", "enum": ["today", "week"]},
+            },
+            "required": ["period"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_current_meal_plan",
+        "description": "Retrieve the signed-in user's saved meal plan for a calendar date. Use null to request today's plan. Returns status, date, daily nutrition totals, and meals, or a structured error.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "date": {"type": ["string", "null"], "description": "Calendar date in YYYY-MM-DD format, or null for today"},
+            },
+            "required": ["date"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_platform_features",
+        "description": "Explain the app features available in a selected area. Use all when the user asks generally. Returns status and a feature list grouped by area.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "category": {"type": "string", "enum": ["all", "health", "nutrition", "activity", "account"]},
+            },
+            "required": ["category"],
+            "additionalProperties": False,
+        },
+    },
+]
+CONVERSATION_TOOL_NAMES = {tool["name"] for tool in CONVERSATION_TOOL_FUNCTIONS}
+CONVERSATION_TOOL_ROUNDS = 5
+CONVERSATION_TOOL_CALL_LIMIT = 8
+CONVERSATION_TOPICS = {"bmi_weight", "activity", "progress", "habits", "nutrition"}
+
+
+class ConversationProviderError(ValueError):
+    pass
+
+
+# Read the topic tags the live model returned with its user-facing answer
+def parse_conversation_output(raw_content):
+    try:
+        output = json.loads(raw_content)
+    except (TypeError, json.JSONDecodeError) as error:
+        raise ConversationProviderError("Provider returned invalid response metadata.") from error
+    if not isinstance(output, dict):
+        raise ConversationProviderError("Provider returned invalid response metadata.")
+
+    content = output.get("content")
+    topic = output.get("topic")
+    table_topics = output.get("table_topics")
+    if not isinstance(content, str) or not content.strip():
+        raise ConversationProviderError("Provider returned no conversation response.")
+    if topic is not None and (not isinstance(topic, str) or topic not in CONVERSATION_TOPICS):
+        raise ConversationProviderError("Provider returned an unsupported response topic.")
+    if not isinstance(table_topics, list):
+        raise ConversationProviderError("Provider returned invalid table topic metadata.")
+
+    checked_table_topics = []
+    for item in table_topics:
+        if not isinstance(item, dict) or set(item) != {"table_index", "row_index", "topic_column", "topic"}:
+            raise ConversationProviderError("Provider returned invalid table topic metadata.")
+        indexes = (item["table_index"], item["row_index"], item["topic_column"])
+        if any(not isinstance(value, int) or isinstance(value, bool) or value < 0 for value in indexes):
+            raise ConversationProviderError("Provider returned invalid table topic metadata.")
+        if not isinstance(item["topic"], str) or item["topic"] not in CONVERSATION_TOPICS:
+            raise ConversationProviderError("Provider returned an unsupported table topic.")
+        checked_table_topics.append(item)
+
+    presentation = {"topic": topic, "table_topics": checked_table_topics}
+    return content.strip(), presentation
+
+
+# Add usage from every provider response used for tool calls and the final reply
+def conversation_token_count(usage):
+    if not isinstance(usage, dict):
+        return None
+    total = usage.get("total_tokens")
+    if isinstance(total, int) and not isinstance(total, bool) and total >= 0:
+        return total
+    input_tokens = usage.get("input_tokens", usage.get("prompt_tokens"))
+    output_tokens = usage.get("output_tokens", usage.get("completion_tokens"))
+    if (
+        isinstance(input_tokens, int) and not isinstance(input_tokens, bool)
+        and isinstance(output_tokens, int) and not isinstance(output_tokens, bool)
+        and input_tokens >= 0 and output_tokens >= 0
+    ):
+        return input_tokens + output_tokens
+    return None
+
+
+def conversation_total_tokens(usages):
+    if not usages or any(value is None for value in usages):
+        return None
+    return sum(usages)
+
+
+def read_conversation_provider_json(response):
+    try:
+        return response.json()
+    except (ValueError, json.JSONDecodeError) as error:
+        raise ConversationProviderError("Provider returned an unreadable response.") from error
+
+
+def conversation_text_from_gemini(interaction):
+    content = interaction.get("output_text")
+    if isinstance(content, str) and content.strip():
+        return content
+    for step in reversed(interaction.get("steps") or []):
+        if isinstance(step, dict) and step.get("type") == "model_output":
+            content = "".join(
+                part.get("text", "")
+                for part in step.get("content", [])
+                if isinstance(part, dict) and isinstance(part.get("text"), str)
+            )
+            if content.strip():
+                return content
+    return None
+
+
+def conversation_tool_result(name, raw_arguments, call_id, execute_function):
+    if not isinstance(call_id, str) or not call_id:
+        raise ConversationProviderError("Provider returned a function call without an ID.")
+    try:
+        arguments = json.loads(raw_arguments) if isinstance(raw_arguments, str) else raw_arguments
+    except (TypeError, json.JSONDecodeError):
+        arguments = None
+    if not isinstance(arguments, dict):
+        result = {"status": "error", "error": {"code": "invalid_arguments", "message": "Function arguments must be a JSON object with the required fields."}}
+    elif name not in CONVERSATION_TOOL_NAMES:
+        result = {"status": "error", "error": {"code": "unknown_function", "message": "That data function is not available."}}
+    else:
+        try:
+            result = execute_function(name, arguments)
+            if not isinstance(result, dict):
+                result = {"status": "error", "error": {"code": "invalid_result", "message": "The data function returned an invalid result."}}
+        except Exception as error:
+            print(f"Conversation data function failed ({name}, {error.__class__.__name__}).", flush=True)
+            result = {"status": "error", "error": {"code": "execution_error", "message": "That information could not be retrieved right now."}}
+    return json.dumps(result, ensure_ascii=False)
+
+
+# Read text and tool calls from the existing OpenAI-compatible provider format
+def request_openai_compatible_conversation(name, api_key, url, model, history, system_prompt, execute_function):
+    provider_timeout = 30
+    messages = [{"role": "system", "content": system_prompt}, *history]
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    tools = [
+        {
+            "type": "function",
+            "function": tool,
+        }
+        for tool in CONVERSATION_TOOL_FUNCTIONS
+    ]
+    usages = []
+    actual_model = model
+    tool_call_count = 0
+
+    for _ in range(CONVERSATION_TOOL_ROUNDS):
+        request_body = {
+            "model": model,
+            "messages": messages,
+            "tools": tools,
+            "tool_choice": "auto",
+            "parallel_tool_calls": False,
+            "temperature": 0.3,
+            "top_p": 0.9,
+            "max_tokens": 800,
+        }
+        if name == "OpenRouter":
+            request_body["provider"] = {"require_parameters": True}
+        response = httpx.post(url, headers=headers, json=request_body, timeout=provider_timeout)
+        response.raise_for_status()
+        response_data = read_conversation_provider_json(response)
+        choices = response_data.get("choices") if isinstance(response_data, dict) else None
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            raise ConversationProviderError("Provider returned no conversation response.")
+        message = choices[0].get("message")
+        if not isinstance(message, dict):
+            raise ConversationProviderError("Provider returned no conversation response.")
+        actual_model = response_data.get("model") or actual_model
+        usages.append(conversation_token_count(response_data.get("usage")))
+        calls = message.get("tool_calls") or []
+        if not calls:
+            content = message.get("content")
+            if not isinstance(content, str) or not content.strip():
+                raise ConversationProviderError("Provider returned no conversation response.")
+            return content.strip(), actual_model, conversation_total_tokens(usages)
+
+        messages.append(message)
+        for call in calls:
+            tool_call_count += 1
+            if tool_call_count > CONVERSATION_TOOL_CALL_LIMIT:
+                raise ConversationProviderError("Provider requested too many data functions.")
+            function = call.get("function") if isinstance(call, dict) else None
+            if not isinstance(function, dict):
+                function = {}
+            content = conversation_tool_result(
+                function.get("name"),
+                function.get("arguments"),
+                call.get("id") if isinstance(call, dict) else None,
+                execute_function,
+            )
+            messages.append({
+                "role": "tool",
+                "tool_call_id": call["id"],
+                "content": content,
+            })
+
+    raise ConversationProviderError("Provider requested too many data functions.")
+
+
+# Run Gemini's function calls without storing the chat with the provider
+def request_gemini_conversation(api_key, model, history, system_prompt, execute_function):
+    provider_timeout = 30
+    prompt_text = f"{system_prompt}\n\nConversation history (JSON):\n{json.dumps(history, ensure_ascii=False)}"
+    user_input = {"type": "user_input", "content": [{"type": "text", "text": prompt_text}]}
+    tool_definitions = [
+        {
+            "type": "function",
+            "name": tool["name"],
+            "description": tool["description"],
+            "parameters": gemini_compatible_schema(tool["parameters"]),
+        }
+        for tool in CONVERSATION_TOOL_FUNCTIONS
+    ]
+    interaction_history = [user_input]
+    headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
+    usages = []
+    actual_model = model
+    tool_call_count = 0
+
+    for _ in range(CONVERSATION_TOOL_ROUNDS):
+        request_body = {
+            "model": model,
+            "store": False,
+            "input": interaction_history,
+            "tools": tool_definitions,
+            "generation_config": {
+                "temperature": 0.3,
+                "top_p": 0.9,
+                "max_output_tokens": 800,
+            },
+        }
+        response = httpx.post(
+            "https://generativelanguage.googleapis.com/v1beta/interactions",
+            headers=headers,
+            json=request_body,
+            timeout=provider_timeout,
+        )
+        response.raise_for_status()
+        response_data = read_conversation_provider_json(response)
+        interaction = response_data.get("interaction") or response_data
+        if not isinstance(interaction, dict):
+            raise ConversationProviderError("Provider returned no conversation response.")
+        actual_model = interaction.get("model") or actual_model
+        usages.append(conversation_token_count(interaction.get("usage")))
+        steps = interaction.get("steps") or []
+        calls = [step for step in steps if isinstance(step, dict) and step.get("type") == "function_call"]
+        if not calls:
+            content = conversation_text_from_gemini(interaction)
+            if not content:
+                raise ConversationProviderError("Provider returned no conversation response.")
+            return content.strip(), actual_model, conversation_total_tokens(usages)
+
+        interaction_history.extend(steps)
+        for call in calls:
+            tool_call_count += 1
+            if tool_call_count > CONVERSATION_TOOL_CALL_LIMIT:
+                raise ConversationProviderError("Provider requested too many data functions.")
+            call_id = call.get("id") or call.get("call_id")
+            result_text = conversation_tool_result(
+                call.get("name"),
+                call.get("arguments"),
+                call_id,
+                execute_function,
+            )
+            interaction_history.append({
+                "type": "function_result",
+                "name": call.get("name"),
+                "call_id": call_id,
+                "result": [{"type": "text", "text": result_text}],
+            })
+
+    raise ConversationProviderError("Provider requested too many data functions.")
+
+
+# Use the Responses API for new OpenAI function calls
+def request_openai_responses_conversation(api_key, model, history, system_prompt, execute_function):
+    provider_timeout = 45
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    tools = [
+        {
+            "type": "function",
+            "name": tool["name"],
+            "description": tool["description"],
+            "parameters": tool["parameters"],
+            "strict": True,
+        }
+        for tool in CONVERSATION_TOOL_FUNCTIONS
+    ]
+    input_items = list(history)
+    usages = []
+    actual_model = model
+    tool_call_count = 0
+
+    for _ in range(CONVERSATION_TOOL_ROUNDS):
+        request_body = {
+            "model": model,
+            "instructions": system_prompt,
+            "input": input_items,
+            "tools": tools,
+            "tool_choice": "auto",
+            "parallel_tool_calls": True,
+            "store": False,
+            "temperature": 0.3,
+            "top_p": 0.9,
+            "max_output_tokens": 800,
+        }
+        response = httpx.post(
+            "https://api.openai.com/v1/responses",
+            headers=headers,
+            json=request_body,
+            timeout=provider_timeout,
+        )
+        response.raise_for_status()
+        response_data = read_conversation_provider_json(response)
+        if not isinstance(response_data, dict):
+            raise ConversationProviderError("Provider returned no conversation response.")
+        actual_model = response_data.get("model") or actual_model
+        usages.append(conversation_token_count(response_data.get("usage")))
+        output = response_data.get("output") or []
+        calls = [item for item in output if isinstance(item, dict) and item.get("type") == "function_call"]
+        if not calls:
+            content = response_data.get("output_text")
+            if not isinstance(content, str) or not content.strip():
+                text_parts = []
+                for item in output:
+                    if not isinstance(item, dict) or item.get("type") != "message":
+                        continue
+                    for part in item.get("content") or []:
+                        if isinstance(part, dict) and part.get("type") == "output_text" and isinstance(part.get("text"), str):
+                            text_parts.append(part["text"])
+                content = "".join(text_parts)
+            if not isinstance(content, str) or not content.strip():
+                raise ConversationProviderError("Provider returned no conversation response.")
+            return content.strip(), actual_model, conversation_total_tokens(usages)
+
+        input_items.extend(output)
+        for call in calls:
+            tool_call_count += 1
+            if tool_call_count > CONVERSATION_TOOL_CALL_LIMIT:
+                raise ConversationProviderError("Provider requested too many data functions.")
+            call_id = call.get("call_id")
+            result_text = conversation_tool_result(
+                call.get("name"),
+                call.get("arguments"),
+                call_id,
+                execute_function,
+            )
+            input_items.append({
+                "type": "function_call_output",
+                "call_id": call_id,
+                "output": result_text,
+            })
+
+    raise ConversationProviderError("Provider requested too many data functions.")
+
+
+# Return the assistant reply and usage from the provider that completed the tool flow
+def generate_conversation_response(history, system_prompt, execute_function):
+    providers = [
+        ("Groq", GROQ_API_KEY, "https://api.groq.com/openai/v1/chat/completions", GROQ_MODEL),
+        ("OpenRouter", OPENROUTER_API_KEY, "https://openrouter.ai/api/v1/chat/completions", OPENROUTER_MODEL),
+        ("Gemini", GEMINI_API_KEY, "https://generativelanguage.googleapis.com/v1beta/interactions", GEMINI_MODEL),
+    ]
+    if PAID_AI_FALLBACK_ENABLED.strip().lower() == "true":
+        providers.append(("OpenAI", OPENAI_API_KEY, "https://api.openai.com/v1/responses", OPENAI_MODEL))
+
+    errors = []
+    started_at = time.perf_counter()
+    for name, api_key, url, model in providers:
+        if not api_key:
+            continue
+        try:
+            if name == "Gemini":
+                content, actual_model, tokens_used = request_gemini_conversation(api_key, model, history, system_prompt, execute_function)
+            elif name == "OpenAI":
+                content, actual_model, tokens_used = request_openai_responses_conversation(api_key, model, history, system_prompt, execute_function)
+            else:
+                content, actual_model, tokens_used = request_openai_compatible_conversation(name, api_key, url, model, history, system_prompt, execute_function)
+            content, presentation = parse_conversation_output(content)
+            metadata = {
+                "provider": name,
+                "model": actual_model,
+                "tokens_used": tokens_used,
+                "latency_ms": round((time.perf_counter() - started_at) * 1000),
+            }
+            return content, presentation, metadata, None
+        except ConversationProviderError as error:
+            errors.append(f"{name}: {error}")
+            print(f"[AI][ERROR] {name} conversation request failed: {error}", flush=True)
+        except Exception as error:
+            if isinstance(error, httpx.HTTPStatusError):
+                provider_message = safe_provider_error(error)
+                errors.append(f"{name}: HTTP {error.response.status_code} ({provider_message})")
+                print(f"[AI][ERROR] {name} conversation request failed: HTTP {error.response.status_code} ({provider_message})", flush=True)
+            elif isinstance(error, httpx.TimeoutException):
+                errors.append(f"{name}: Provider request timed out.")
+                print(f"[AI][ERROR] {name} conversation request failed: Provider request timed out.", flush=True)
+            elif isinstance(error, httpx.TransportError):
+                errors.append(f"{name}: Provider connection failed.")
+                print(f"[AI][ERROR] {name} conversation request failed: Provider connection failed.", flush=True)
+            else:
+                provider_message = safe_provider_failure(error)
+                errors.append(f"{name}: {provider_message}")
+                print(f"[AI][ERROR] {name} conversation request failed: {provider_message}", flush=True)
+
+    message = "AI providers are temporarily unavailable."
+    if not any(provider[1] for provider in providers):
+        message = "No AI provider is configured."
+    elif errors:
+        message = f"AI providers are temporarily unavailable ({', '.join(errors)})."
+    return None, None, None, message

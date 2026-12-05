@@ -348,12 +348,12 @@ function Progress({ dataVersion, onDataChanged }: ProgressProps) {
       data: {
         labels,
         datasets: [
-          { label: `BMI (${Math.round(Number(scoreWeights.bmi || 0) * 100)}%)`, data: scoreMetrics.map((item) => Number(item.score_components.bmi || 0) * Number(scoreWeights.bmi || 0)), borderColor: 'transparent', backgroundColor: 'rgba(59,130,246,.35)', fill: true, tension: 0, pointRadius: 0, stack: 'components' },
-          { label: `Activity (${Math.round(Number(scoreWeights.activity || 0) * 100)}%)`, data: scoreMetrics.map((item) => Number(item.score_components.activity || 0) * Number(scoreWeights.activity || 0)), borderColor: 'transparent', backgroundColor: 'rgba(16,185,129,.35)', fill: true, tension: 0, pointRadius: 0, stack: 'components' },
-          { label: `Progress (${Math.round(Number(scoreWeights.progress || 0) * 100)}%)`, data: scoreMetrics.map((item) => Number(item.score_components.progress || 0) * Number(scoreWeights.progress || 0)), borderColor: 'transparent', backgroundColor: 'rgba(245,158,11,.35)', fill: true, tension: 0, pointRadius: 0, stack: 'components' },
-          { label: `Habits (${Math.round(Number(scoreWeights.habits || 0) * 100)}%)`, data: scoreMetrics.map((item) => Number(item.score_components.habits || 0) * Number(scoreWeights.habits || 0)), borderColor: 'transparent', backgroundColor: 'rgba(168,85,247,.35)', fill: true, tension: 0, pointRadius: 0, stack: 'components' },
-          { label: `Nutrition (${Math.round(Number(scoreWeights.nutrition || 0) * 100)}%)`, data: scoreMetrics.map((item) => Number(item.score_components.nutrition || 0) * Number(scoreWeights.nutrition || 0)), borderColor: 'transparent', backgroundColor: 'rgba(236,72,153,.35)', fill: true, tension: 0, pointRadius: 0, stack: 'components' },
-          { label: 'Total', data: scoreMetrics.map((item) => item.wellness_score), borderColor: '#f1f5f9', borderWidth: 2.5, tension: 0, pointRadius: 3, pointBackgroundColor: '#f1f5f9', fill: false, stack: 'total' },
+          { label: `BMI (${Math.round(Number(scoreWeights.bmi || 0) * 100)}%)`, data: scoreMetrics.map((item) => Number(item.score_components.bmi || 0) * Number(scoreWeights.bmi || 0)), borderColor: 'transparent', backgroundColor: 'rgba(59,130,246,.35)', fill: true, tension: 0.3, pointRadius: 0, stack: 'components' },
+          { label: `Activity (${Math.round(Number(scoreWeights.activity || 0) * 100)}%)`, data: scoreMetrics.map((item) => Number(item.score_components.activity || 0) * Number(scoreWeights.activity || 0)), borderColor: 'transparent', backgroundColor: 'rgba(16,185,129,.35)', fill: true, tension: 0.3, pointRadius: 0, stack: 'components' },
+          { label: `Progress (${Math.round(Number(scoreWeights.progress || 0) * 100)}%)`, data: scoreMetrics.map((item) => Number(item.score_components.progress || 0) * Number(scoreWeights.progress || 0)), borderColor: 'transparent', backgroundColor: 'rgba(245,158,11,.35)', fill: true, tension: 0.3, pointRadius: 0, stack: 'components' },
+          { label: `Habits (${Math.round(Number(scoreWeights.habits || 0) * 100)}%)`, data: scoreMetrics.map((item) => Number(item.score_components.habits || 0) * Number(scoreWeights.habits || 0)), borderColor: 'transparent', backgroundColor: 'rgba(168,85,247,.35)', fill: true, tension: 0.3, pointRadius: 0, stack: 'components' },
+          { label: `Nutrition (${Math.round(Number(scoreWeights.nutrition || 0) * 100)}%)`, data: scoreMetrics.map((item) => Number(item.score_components.nutrition || 0) * Number(scoreWeights.nutrition || 0)), borderColor: 'transparent', backgroundColor: 'rgba(236,72,153,.35)', fill: true, tension: 0.3, pointRadius: 0, stack: 'components' },
+          { label: 'Total', data: scoreMetrics.map((item) => item.wellness_score), borderColor: '#f1f5f9', borderWidth: 2.5, tension: 0.3, pointRadius: 0, pointHoverRadius: 3, pointHitRadius: 8, fill: false, stack: 'total' },
           { label: 'Target', data: scoreMetrics.map(() => wellnessGoal ? Number(wellnessGoal.target_value) : 80), borderColor: '#3b82f6', borderDash: [6, 4], pointRadius: 0, borderWidth: 1.5, stack: 'target' },
         ],
       },
@@ -370,8 +370,8 @@ function Progress({ dataVersion, onDataChanged }: ProgressProps) {
       data: {
         labels: weightLabels,
         datasets: [
-          { label: `Weight (${weightUnit(unit)})`, data: weights, borderColor: '#3b82f6', backgroundColor: 'rgba(59,130,246,.15)', fill: true, tension: 0.35, pointRadius: 3, pointBackgroundColor: '#3b82f6', borderWidth: 2.4, yAxisID: 'y' },
-          { label: 'BMI', data: bmis, borderColor: '#f59e0b', backgroundColor: 'rgba(245,158,11,.10)', fill: true, tension: 0.35, pointRadius: 2, pointBackgroundColor: '#f59e0b', borderWidth: 2, yAxisID: 'y1' },
+          { label: `Weight (${weightUnit(unit)})`, data: weights, borderColor: '#3b82f6', backgroundColor: 'rgba(59,130,246,.15)', fill: true, tension: 0.45, pointRadius: 0, pointHoverRadius: 3, pointHitRadius: 8, borderWidth: 2.4, yAxisID: 'y' },
+          { label: 'BMI', data: bmis, borderColor: '#f59e0b', backgroundColor: 'rgba(245,158,11,.10)', fill: true, tension: 0.45, pointRadius: 0, pointHoverRadius: 3, pointHitRadius: 8, borderWidth: 2, yAxisID: 'y1' },
           { label: 'Weight trend', data: trend(weights), borderColor: '#10b981', borderDash: [4, 4], pointRadius: 0, borderWidth: 1.6, yAxisID: 'y' },
           { label: 'BMI trend', data: trend(bmis), borderColor: '#10b981', borderDash: [4, 4], pointRadius: 0, borderWidth: 1.3, yAxisID: 'y1' },
           { label: 'Weight target', data: weightMetrics.map(() => targetWeightRaw == null ? null : weightValue(targetWeightRaw, unit)), borderColor: '#3b82f6', borderDash: [6, 4], pointRadius: 0, borderWidth: 1.6, yAxisID: 'y' },

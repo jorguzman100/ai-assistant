@@ -158,6 +158,10 @@ Table conversation_sessions {
   user_id uuid [not null, ref: > users.id]
   created_at timestamptz [not null, default: `now()`]
   updated_at timestamptz [not null, default: `now()`]
+  last_ai_provider text
+  last_ai_model text
+  last_response_time_ms integer
+  last_total_tokens integer
   indexes {
     (user_id, updated_at)
   }
@@ -168,6 +172,7 @@ Table conversation_messages {
   session_id uuid [not null, ref: > conversation_sessions.id]
   role text [not null, note: 'user | assistant']
   content text [not null, note: 'Encrypted with the application data key']
+  presentation_metadata text [note: 'Encrypted AI topic and table row tags']
   created_at timestamptz [not null, default: `now()`]
   indexes {
     (session_id, created_at, id)

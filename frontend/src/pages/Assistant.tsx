@@ -1,11 +1,161 @@
 // Let the signed-in user chat with WellnessAI and reload saved messages
 import { useEffect, useRef, useState } from 'react'
-import type { FormEvent } from 'react'
+import type { FormEvent, ReactNode } from 'react'
 import { api } from '../lib/api'
 import { errorMessage } from '../types'
-import type { ConversationData, ConversationMessage, ConversationReply } from '../types'
+import type { AssistantTopic, ConversationData, ConversationMessage, ConversationPresentation, ConversationReply } from '../types'
 
 const messageLimit = 4000
+
+// Turn the AI-provided topic into an existing theme class
+function topicAccentClass(topic: AssistantTopic | null | undefined): string {
+  if (topic === 'bmi_weight') return 'assistant-topic-weight'
+  if (topic === 'activity') return 'assistant-topic-activity'
+  if (topic === 'progress') return 'assistant-topic-progress'
+  if (topic === 'habits') return 'assistant-topic-habits'
+  if (topic === 'nutrition') return 'assistant-topic-nutrition'
+  return ''
+}
+
+// Render common Markdown as React elements so assistant text stays safe and readable
+function renderInlineMarkdown(text: string, keyPrefix: string): ReactNode[] {
+  const parts = text.split(/(`[^`]+`|\*\*[^*]+?\*\*|__[^_]+?__|\*[^*\n]+?\*|_[^_\n]+?_)/g)
+  return parts.map((part, index) => {
+    const key = `${keyPrefix}-${index}`
+    if (part.startsWith('**') && part.endsWith('**')) return <strong key={key}>{part.slice(2, -2)}</strong>
+    if (part.startsWith('__') && part.endsWith('__')) return <strong key={key}>{part.slice(2, -2)}</strong>
+    if (part.startsWith('`') && part.endsWith('`')) return <code className="assistant-inline-code" key={key}>{part.slice(1, -1)}</code>
+    if (part.startsWith('*') && part.endsWith('*')) return <em key={key}>{part.slice(1, -1)}</em>
+    if (part.startsWith('_') && part.endsWith('_')) return <em key={key}>{part.slice(1, -1)}</em>
+    return part
+  })
+}
+
+// Split table cells without interpreting the cell text as HTML
+function markdownTableCells(line: string): string[] {
+  const trimmed = line.trim().replace(/^\|/, '').replace(/\|$/, '')
+  return trimmed.split('|').map((cell) => cell.trim())
+}
+
+// Check for the dash row that separates a Markdown table header from its rows
+function isMarkdownTableSeparator(line: string): boolean {
+  const cells = markdownTableCells(line)
+  return line.includes('|') && cells.length > 0 && cells.every((cell) => /^:?-{3,}:?$/.test(cell))
+}
+
+// Find common block starts while collecting ordinary paragraph lines
+function isMarkdownBlockStart(lines: string[], index: number): boolean {
+  const line = lines[index]
+  return /^\s*```/.test(line)
+    || /^\s{0,3}#{1,6}\s+/.test(line)
+    || /^\s*(?:[-*+]\s+|\d+[.)]\s+)/.test(line)
+    || /^\s*(?:\*{3,}|-{3,}|_{3,})\s*$/.test(line)
+    || Boolean(lines[index + 1] && isMarkdownTableSeparator(lines[index + 1]) && line.includes('|'))
+}
+
+// Render assistant paragraphs, lists, tables, headings, and code blocks
+function renderAssistantContent(content: string, presentation: ConversationPresentation | null) {
+  const lines = content.replace(/\r\n?/g, '\n').split('\n')
+  const responseTopicClass = topicAccentClass(presentation?.topic)
+  const blocks: ReactNode[] = []
+  let tableIndex = 0
+  let index = 0
+
+  while (index < lines.length) {
+    const line = lines[index]
+    if (!line.trim()) {
+      index += 1
+      continue
+    }
+
+    if (/^\s*```/.test(line)) {
+      const codeLines: string[] = []
+      index += 1
+      while (index < lines.length && !/^\s*```/.test(lines[index])) {
+        codeLines.push(lines[index])
+        index += 1
+      }
+      if (index < lines.length) index += 1
+      blocks.push(<pre className="assistant-code-block" key={`code-${blocks.length}`}><code>{codeLines.join('\n')}</code></pre>)
+      continue
+    }
+
+    if (index + 1 < lines.length && line.includes('|') && isMarkdownTableSeparator(lines[index + 1])) {
+      const currentTableIndex = tableIndex
+      tableIndex += 1
+      const headers = markdownTableCells(line)
+      const rows: string[][] = []
+      index += 2
+      while (index < lines.length && lines[index].trim() && lines[index].includes('|')) {
+        rows.push(markdownTableCells(lines[index]))
+        index += 1
+      }
+      blocks.push(
+        <div className="assistant-table-wrap" key={`table-${blocks.length}`}>
+          <table>
+            <thead><tr>{headers.map((cell, cellIndex) => <th key={`head-${cellIndex}`}>{renderInlineMarkdown(cell, `table-head-${blocks.length}-${cellIndex}`)}</th>)}</tr></thead>
+            <tbody>{rows.map((row, rowIndex) => <tr key={`row-${rowIndex}`}>
+              {headers.map((_, cellIndex) => {
+                const rowTopic = presentation?.table_topics.find((item) => item.table_index === currentTableIndex && item.row_index === rowIndex && item.topic_column === cellIndex)
+                const topicClass = topicAccentClass(rowTopic?.topic)
+                return <td className={topicClass || undefined} key={`cell-${cellIndex}`}>{renderInlineMarkdown(row[cellIndex] || '', `table-cell-${blocks.length}-${rowIndex}-${cellIndex}`)}</td>
+              })}
+            </tr>)}</tbody>
+          </table>
+        </div>,
+      )
+      continue
+    }
+
+    const heading = line.match(/^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$/)
+    if (heading) {
+      const headingClass = responseTopicClass
+      blocks.push(<h3 className={headingClass || undefined} key={`heading-${blocks.length}`}>{renderInlineMarkdown(heading[1], `heading-${blocks.length}`)}</h3>)
+      index += 1
+      continue
+    }
+
+    if (/^\s*(?:\*{3,}|-{3,}|_{3,})\s*$/.test(line)) {
+      blocks.push(<hr key={`rule-${blocks.length}`} />)
+      index += 1
+      continue
+    }
+
+    const firstListItem = line.match(/^\s*(?:([-*+])|(\d+[.)]))\s+(.+)$/)
+    if (firstListItem) {
+      const ordered = Boolean(firstListItem[2])
+      const items: string[] = []
+      while (index < lines.length) {
+        const item = lines[index].match(/^\s*(?:([-*+])|(\d+[.)]))\s+(.+)$/)
+        if (!item || Boolean(item[2]) !== ordered) break
+        items.push(item[3])
+        index += 1
+      }
+      const listItems = items.map((item, itemIndex) => <li key={`item-${itemIndex}`}>{renderInlineMarkdown(item, `list-${blocks.length}-${itemIndex}`)}</li>)
+      blocks.push(ordered
+        ? <ol key={`list-${blocks.length}`}>{listItems}</ol>
+        : <ul key={`list-${blocks.length}`}>{listItems}</ul>)
+      continue
+    }
+
+    const paragraph: string[] = []
+    while (index < lines.length && lines[index].trim() && (paragraph.length === 0 || !isMarkdownBlockStart(lines, index))) {
+      paragraph.push(lines[index].trim())
+      index += 1
+    }
+    const paragraphText = paragraph.join(' ')
+    const standaloneTitle = paragraphText.match(/^\*\*(.+)\*\*$|^__(.+)__$/)
+    const titleText = standaloneTitle?.[1] || standaloneTitle?.[2]
+    if (titleText) {
+      const titleClass = responseTopicClass
+      blocks.push(<h3 className={titleClass || undefined} key={`heading-${blocks.length}`}>{renderInlineMarkdown(titleText, `heading-${blocks.length}`)}</h3>)
+    } else {
+      blocks.push(<p key={`paragraph-${blocks.length}`}>{renderInlineMarkdown(paragraphText, `paragraph-${blocks.length}`)}</p>)
+    }
+  }
+
+  return <div className="assistant-formatted">{blocks}</div>
+}
 
 export default function Assistant() {
   const [conversation, setConversation] = useState<ConversationData | null>(null)
@@ -56,6 +206,7 @@ export default function Assistant() {
       id: pendingId,
       role: 'user',
       content: draft,
+      presentation_metadata: null,
       created_at: new Date().toISOString(),
     }
     setConversation((current) => current ? { ...current, messages: [...current.messages, pendingMessage] } : current)
@@ -69,6 +220,7 @@ export default function Assistant() {
       )
       setConversation((current) => current ? {
         ...current,
+        metadata: result.metadata,
         messages: [
           ...current.messages.filter((message) => message.id !== pendingId),
           result.user_message,
@@ -92,6 +244,16 @@ export default function Assistant() {
   }
 
   const messages = conversation?.messages || []
+  const metadata = conversation?.metadata
+  const hasAssistantMessage = messages.some((message) => message.role === 'assistant')
+  const responseTime = metadata?.response_time_ms == null
+    ? 'Time unavailable'
+    : metadata.response_time_ms < 1000
+      ? `${metadata.response_time_ms} ms`
+      : `${(metadata.response_time_ms / 1000).toFixed(1)} s`
+  const totalTokens = metadata?.total_tokens == null
+    ? 'Total tokens unavailable'
+    : `Total ${metadata.total_tokens.toLocaleString()} tokens`
 
   return <>
     <header className="topbar">
@@ -101,6 +263,15 @@ export default function Assistant() {
         document.getElementById('sidebar')?.classList.toggle('open', open)
       }}>☰</button>
       <div className="topbar-title">Assistant</div>
+      <div className="assistant-ai-metadata" aria-label="Latest AI response details">
+        {loading
+          ? <span>Loading response details…</span>
+          : loadError
+            ? <span>Response details unavailable</span>
+            : metadata
+            ? <><span>Provider {metadata.provider}</span><span>Model {metadata.model}</span><span>Response {responseTime}</span><span>{totalTokens}</span></>
+          : <span>{hasAssistantMessage ? 'Details unavailable for earlier replies' : 'No AI response yet'}</span>}
+      </div>
     </header>
     {sidebarOpen && <button className="drawer-backdrop" aria-label="Close menu" onClick={() => {
       setSidebarOpen(false)
@@ -118,13 +289,18 @@ export default function Assistant() {
               <strong>Start a conversation</strong>
               <span>Ask WellnessAI a question.</span>
             </div>
-              : messages.map((message) => <article className={'assistant-message assistant-message-' + message.role} key={message.id}>
-                <div className="assistant-message-heading">
-                  <strong>{message.role === 'user' ? 'You' : 'WellnessAI'}</strong>
-                  <time dateTime={message.created_at}>{new Date(message.created_at).toLocaleString()}</time>
-                </div>
-                <div className="assistant-message-content">{message.content}</div>
-              </article>)}
+              : messages.map((message) => {
+                const topicClass = message.role === 'assistant' ? topicAccentClass(message.presentation_metadata?.topic) : ''
+                return <article className={`assistant-message assistant-message-${message.role}${topicClass ? ` ${topicClass}` : ''}`} key={message.id}>
+                  <div className="assistant-message-heading">
+                    <strong>{message.role === 'user' ? 'You' : 'WellnessAI'}</strong>
+                    <time dateTime={message.created_at}>{new Date(message.created_at).toLocaleString()}</time>
+                  </div>
+                  <div className="assistant-message-content">
+                    {message.role === 'assistant' ? renderAssistantContent(message.content, message.presentation_metadata) : message.content}
+                  </div>
+                </article>
+              })}
         {sending && <div className="assistant-thinking" role="status">WellnessAI is thinking…</div>}
         <div ref={messagesEndRef} />
       </section>

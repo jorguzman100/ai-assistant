@@ -17,22 +17,46 @@ export interface AppUser {
 
 export type ConversationRole = 'user' | 'assistant'
 
+export type AssistantTopic = 'bmi_weight' | 'activity' | 'progress' | 'habits' | 'nutrition'
+
+export interface ConversationTableTopic {
+  table_index: number
+  row_index: number
+  topic_column: number
+  topic: AssistantTopic
+}
+
+export interface ConversationPresentation {
+  topic: AssistantTopic | null
+  table_topics: ConversationTableTopic[]
+}
+
 export interface ConversationMessage {
   id: string
   role: ConversationRole
   content: string
+  presentation_metadata: ConversationPresentation | null
   created_at: string
+}
+
+export interface ConversationMetadata {
+  provider: string
+  model: string
+  response_time_ms: number | null
+  total_tokens: number | null
 }
 
 export interface ConversationData {
   conversation_id: string
   messages: ConversationMessage[]
+  metadata: ConversationMetadata | null
 }
 
 export interface ConversationReply {
   conversation_id: string
   user_message: ConversationMessage
   assistant_message: ConversationMessage
+  metadata: ConversationMetadata
 }
 
 export interface SessionData {

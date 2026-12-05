@@ -128,8 +128,17 @@ CREATE TABLE IF NOT EXISTS conversation_sessions (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     created_at timestamptz NOT NULL DEFAULT now(),
-    updated_at timestamptz NOT NULL DEFAULT now()
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    last_ai_provider text,
+    last_ai_model text,
+    last_response_time_ms integer,
+    last_total_tokens integer
 );
+
+ALTER TABLE conversation_sessions ADD COLUMN IF NOT EXISTS last_ai_provider text;
+ALTER TABLE conversation_sessions ADD COLUMN IF NOT EXISTS last_ai_model text;
+ALTER TABLE conversation_sessions ADD COLUMN IF NOT EXISTS last_response_time_ms integer;
+ALTER TABLE conversation_sessions ADD COLUMN IF NOT EXISTS last_total_tokens integer;
 
 CREATE INDEX IF NOT EXISTS conversation_sessions_user_updated_idx
     ON conversation_sessions (user_id, updated_at DESC);
@@ -139,8 +148,11 @@ CREATE TABLE IF NOT EXISTS conversation_messages (
     session_id uuid NOT NULL REFERENCES conversation_sessions(id) ON DELETE CASCADE,
     role text NOT NULL CHECK (role IN ('user', 'assistant')),
     content text NOT NULL,
+    presentation_metadata text,
     created_at timestamptz NOT NULL DEFAULT now()
 );
+
+ALTER TABLE conversation_messages ADD COLUMN IF NOT EXISTS presentation_metadata text;
 
 CREATE INDEX IF NOT EXISTS conversation_messages_session_created_idx
     ON conversation_messages (session_id, created_at, id);
