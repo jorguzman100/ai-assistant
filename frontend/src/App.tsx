@@ -2,6 +2,7 @@
 import { useEffect, useState } from 'react'
 import Auth from './pages/Auth'
 import Onboarding from './pages/Onboarding'
+import Assistant from './pages/Assistant'
 import Dashboard from './pages/Dashboard'
 import HealthProfile from './pages/HealthProfile'
 import History from './pages/History'
@@ -163,13 +164,14 @@ export default function App() {
   if (!sessionReady) return null
   const authPath = window.location.pathname === '/verify' || window.location.pathname === '/reset'
   if (!session || authPath) return <Auth onAuthenticated={(user) => { setSession(user); setPage('onboarding') }} />
-  if (page === 'dashboard' || page === 'progress' || page === 'recipes' || page === 'meal_planner' || page === 'health_profile' || page === 'history' || page === 'settings' || page === 'export') {
+  if (page === 'assistant' || page === 'dashboard' || page === 'progress' || page === 'recipes' || page === 'meal_planner' || page === 'health_profile' || page === 'history' || page === 'settings' || page === 'export') {
     return <div className="app-shell">
       <aside className="sidebar" id="sidebar">
         <div className="brand"><div className="brand-mark">W</div><div className="brand-name">WellnessAI</div></div>
         <nav className="nav">
           <div className="nav-group">Health</div>
           <a className={`nav-item ${page === 'dashboard' ? 'active' : ''}`} onClick={() => navigateTo('dashboard')}><span className="ico">📊</span>Dashboard</a>
+          <a className={page === "assistant" ? "nav-item active" : "nav-item"} onClick={() => navigateTo("assistant")}><span className="ico">💬</span>Assistant</a>
           <a className={`nav-item ${page === 'progress' ? 'active' : ''}`} onClick={() => navigateTo('progress')}><span className="ico">📈</span>Progress</a>
           <a className={`nav-item ${page === 'health_profile' ? 'active' : ''}`} onClick={() => navigateTo('health_profile', '')}><span className="ico">🩺</span>Health Profile</a>
           <a className={`nav-item ${page === 'history' ? 'active' : ''}`} onClick={() => navigateTo('history')}><span className="ico">🕘</span>History</a>
@@ -186,7 +188,7 @@ export default function App() {
         </div>
       </aside>
       <div className="main" style={{ overflow: 'clip' }}>
-        {page === 'dashboard' ? <Dashboard user={session} dataVersion={dataVersion} onDataChanged={markDataChanged} onNavigate={(nextPage, section) => navigateTo(nextPage, section || '')} />
+        {page === 'assistant' ? <Assistant /> : page === 'dashboard' ? <Dashboard user={session} dataVersion={dataVersion} onDataChanged={markDataChanged} onNavigate={(nextPage, section) => navigateTo(nextPage, section || '')} />
           : page === 'recipes' ? <Recipes />
           : page === 'meal_planner' ? <MealPlanner dataVersion={dataVersion} onDataChanged={markDataChanged} onNavigate={(nextPage, section) => navigateTo(nextPage, section || '')} />
           : page === 'progress' ? <Progress dataVersion={dataVersion} onDataChanged={markDataChanged} />

@@ -5,7 +5,7 @@ import type { Dispatch, SetStateAction } from 'react'
 export type ApiObject = Record<string, any>
 
 export type UnitPreference = 'metric' | 'imperial'
-export type PageName = 'onboarding' | 'dashboard' | 'progress' | 'recipes' | 'meal_planner' | 'health_profile' | 'history' | 'settings' | 'export'
+export type PageName = 'onboarding' | 'dashboard' | 'assistant' | 'progress' | 'recipes' | 'meal_planner' | 'health_profile' | 'history' | 'settings' | 'export'
 
 export interface AppUser {
   id: string
@@ -13,6 +13,26 @@ export interface AppUser {
   display_name: string | null
   email_verified: boolean
   totp_enabled: boolean
+}
+
+export type ConversationRole = 'user' | 'assistant'
+
+export interface ConversationMessage {
+  id: string
+  role: ConversationRole
+  content: string
+  created_at: string
+}
+
+export interface ConversationData {
+  conversation_id: string
+  messages: ConversationMessage[]
+}
+
+export interface ConversationReply {
+  conversation_id: string
+  user_message: ConversationMessage
+  assistant_message: ConversationMessage
 }
 
 export interface SessionData {

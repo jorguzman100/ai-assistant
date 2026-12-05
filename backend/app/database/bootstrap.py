@@ -124,6 +124,27 @@ CREATE TABLE IF NOT EXISTS users (
 ALTER TABLE users ADD COLUMN IF NOT EXISTS totp_encryption_version smallint NOT NULL DEFAULT 1;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS demo_seed_version integer;
 
+CREATE TABLE IF NOT EXISTS conversation_sessions (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS conversation_sessions_user_updated_idx
+    ON conversation_sessions (user_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS conversation_messages (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    session_id uuid NOT NULL REFERENCES conversation_sessions(id) ON DELETE CASCADE,
+    role text NOT NULL CHECK (role IN ('user', 'assistant')),
+    content text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS conversation_messages_session_created_idx
+    ON conversation_messages (session_id, created_at, id);
+
 CREATE TABLE IF NOT EXISTS oauth_accounts (
     id uuid PRIMARY KEY,
     user_id uuid NOT NULL REFERENCES users(id),
