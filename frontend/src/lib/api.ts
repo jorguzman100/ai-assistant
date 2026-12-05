@@ -186,6 +186,82 @@ export async function api<T = ApiObject>(path: string, options: ApiRequestOption
   }
 }
 
+// Stream authenticated conversation events while keeping the same refresh and timeout behavior
+export async function apiStream(
+  path: string,
+  options: ApiRequestOptions,
+  onEvent: (event: string, data: ApiObject) => void,
+): Promise<void> {
+  if (endSessionIfInactive()) {
+    throw Object.assign(new Error('Your session expired after 15 minutes of inactivity. Sign in again.'), { status: 401 })
+  }
+  const controller = new AbortController()
+  const timeout = window.setTimeout(() => controller.abort(), options.timeout ?? 300000)
+  const send = () => {
+    const headers = new Headers(options.headers)
+    headers.set('Accept', 'text/event-stream')
+    headers.set('Content-Type', 'application/json')
+    const accessToken = sessionStore().getItem('wellnessai_access')
+    if (accessToken) headers.set('Authorization', `Bearer ${accessToken}`)
+    return fetch(`${baseUrl}${path}`, { ...options, headers, signal: options.signal || controller.signal })
+  }
+
+  try {
+    const initialAccessToken = sessionStore().getItem('wellnessai_access')
+    let response = await send()
+    if (response.status === 401) {
+      const currentAccessToken = sessionStore().getItem('wellnessai_access')
+      if (currentAccessToken && currentAccessToken !== initialAccessToken) {
+        response = await send()
+      } else {
+        const session = await refreshSession()
+        if (session) response = await send()
+      }
+    }
+    if (!response.ok) {
+      await readResponse(response)
+      return
+    }
+    if (!response.body) throw new Error('The assistant progress stream is unavailable. Please try again.')
+
+    const reader = response.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    const dispatch = (block: string) => {
+      let event = 'message'
+      const data: string[] = []
+      for (const line of block.split('\n')) {
+        if (line.startsWith('event:')) event = line.slice(6).trim()
+        if (line.startsWith('data:')) data.push(line.slice(5).trimStart())
+      }
+      if (!data.length) return
+      try {
+        onEvent(event, JSON.parse(data.join('\n')) as ApiObject)
+      } catch {
+        throw new Error('The assistant returned an unreadable progress update.')
+      }
+    }
+
+    while (true) {
+      const { value, done } = await reader.read()
+      buffer += decoder.decode(value, { stream: !done }).replace(/\r\n/g, '\n')
+      let boundary = buffer.indexOf('\n\n')
+      while (boundary >= 0) {
+        dispatch(buffer.slice(0, boundary))
+        buffer = buffer.slice(boundary + 2)
+        boundary = buffer.indexOf('\n\n')
+      }
+      if (done) break
+    }
+    if (buffer.trim()) dispatch(buffer)
+  } catch (error) {
+    if (error instanceof Error && error.name === 'AbortError') throw new Error('The assistant response took too long. Please try again.')
+    throw error
+  } finally {
+    window.clearTimeout(timeout)
+  }
+}
+
 // Download a file through the authenticated API and refresh an expired access token once
 export async function apiBlob(path: string): Promise<Blob> {
   if (endSessionIfInactive()) {

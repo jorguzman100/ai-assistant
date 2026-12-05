@@ -1,11 +1,35 @@
 // Let the signed-in user chat with WellnessAI and reload saved messages
 import { useEffect, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
-import { api } from '../lib/api'
+import { api, apiStream } from '../lib/api'
 import { errorMessage } from '../types'
 import type { AssistantTopic, ConversationData, ConversationMessage, ConversationPresentation, ConversationReply } from '../types'
 
 const messageLimit = 4000
+
+type ProviderProgress = {
+  state: 'trying' | 'switching' | 'complete' | 'failed'
+  provider: string
+  model: string
+  reason?: string
+  next_provider?: string | null
+  next_model?: string | null
+}
+
+type ProviderStep = {
+  provider: string
+  model: string
+  state: 'waiting' | 'working' | 'failed'
+  reason?: string
+}
+
+function providerFailureText(reason?: string) {
+  if (reason === 'rate_limited') return 'hit a rate limit'
+  if (reason === 'timeout') return 'timed out'
+  if (reason === 'connection') return 'could not connect'
+  if (reason === 'invalid_response') return 'returned an invalid response'
+  return 'could not complete the request'
+}
 
 // Turn the AI-provided topic into an existing theme class
 function topicAccentClass(topic: AssistantTopic | null | undefined): string {
@@ -162,6 +186,8 @@ export default function Assistant() {
   const [draft, setDraft] = useState('')
   const [loading, setLoading] = useState(true)
   const [sending, setSending] = useState(false)
+  const [providerProgress, setProviderProgress] = useState<ProviderProgress | null>(null)
+  const [providerSteps, setProviderSteps] = useState<ProviderStep[]>([])
   const [loadError, setLoadError] = useState('')
   const [messageError, setMessageError] = useState('')
   const [sidebarOpen, setSidebarOpen] = useState(false)
@@ -186,7 +212,7 @@ export default function Assistant() {
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
-  }, [conversation?.messages.length, sending])
+  }, [conversation?.messages.length, sending, providerSteps.length])
 
   // Save the user's message and show the real provider response
   async function sendMessage(event: FormEvent<HTMLFormElement>) {
@@ -201,23 +227,58 @@ export default function Assistant() {
     }
     if (!conversation) return
 
+    const content = draft
     const pendingId = 'pending-' + Date.now()
     const pendingMessage: ConversationMessage = {
       id: pendingId,
       role: 'user',
-      content: draft,
+      content,
       presentation_metadata: null,
       created_at: new Date().toISOString(),
     }
     setConversation((current) => current ? { ...current, messages: [...current.messages, pendingMessage] } : current)
+    setDraft('')
     setSending(true)
     setMessageError('')
 
+    const streamResult: { reply: ConversationReply | null; error: string } = { reply: null, error: '' }
+    setProviderProgress(null)
+    setProviderSteps([])
+
     try {
-      const result = await api<ConversationReply>(
+      await apiStream(
         '/api/conversations/' + conversation.conversation_id + '/messages',
-        { method: 'POST', body: JSON.stringify({ content: draft }), timeout: 90000 },
+        { method: 'POST', body: JSON.stringify({ content }), timeout: 600000 },
+        (event, data) => {
+          if (event === 'progress') {
+            const progress = data as ProviderProgress
+            setProviderProgress(progress)
+            setProviderSteps((current) => {
+              if (progress.state === 'trying') {
+                const last = current[current.length - 1]
+                if (last?.provider === progress.provider && last.model === progress.model) {
+                  return current.map((step, index) => index === current.length - 1 ? { ...step, state: 'working' } : step)
+                }
+                return [...current, { provider: progress.provider, model: progress.model, state: 'working' }]
+              }
+              if (progress.state === 'switching' || progress.state === 'failed') {
+                const failedSteps = current.map((step) => step.provider === progress.provider && step.model === progress.model
+                  ? { ...step, state: 'failed' as const, reason: progress.reason }
+                  : step)
+                if (progress.next_provider && progress.next_model) {
+                  return [...failedSteps, { provider: progress.next_provider, model: progress.next_model, state: 'waiting' }]
+                }
+                return failedSteps
+              }
+              return current
+            })
+          }
+          if (event === 'result') streamResult.reply = data as ConversationReply
+          if (event === 'error') streamResult.error = typeof data.detail === 'string' ? data.detail : 'The assistant is temporarily unavailable.'
+        },
       )
+      if (!streamResult.reply) throw new Error(streamResult.error || 'The assistant did not return a response. Please try again.')
+      const result = streamResult.reply
       setConversation((current) => current ? {
         ...current,
         metadata: result.metadata,
@@ -227,7 +288,8 @@ export default function Assistant() {
           result.assistant_message,
         ],
       } : current)
-      setDraft('')
+      setProviderProgress(null)
+      setProviderSteps([])
     } catch (error) {
       setMessageError(errorMessage(error))
       try {
@@ -254,6 +316,18 @@ export default function Assistant() {
   const totalTokens = metadata?.total_tokens == null
     ? 'Total tokens unavailable'
     : `Total ${metadata.total_tokens.toLocaleString()} tokens`
+  const switchingProvider = providerProgress?.state === 'switching' && providerProgress.next_provider && providerProgress.next_model
+  const shownProvider = switchingProvider ? providerProgress.next_provider : providerProgress?.provider
+  const shownModel = switchingProvider ? providerProgress.next_model : providerProgress?.model
+  const providerStatusTitle = !providerProgress
+    ? 'Preparing your request'
+    : providerProgress.state === 'switching'
+      ? `Switching to ${shownProvider}`
+      : providerProgress.state === 'failed'
+        ? 'No provider completed this reply'
+        : providerProgress.state === 'complete'
+          ? 'Finishing your reply'
+          : `Contacting ${shownProvider}`
 
   return <>
     <header className="topbar">
@@ -301,7 +375,38 @@ export default function Assistant() {
                   </div>
                 </article>
               })}
-        {sending && <div className="assistant-thinking" role="status">WellnessAI is thinking…</div>}
+        {sending && <section className="assistant-provider-status" role="status" aria-live="polite">
+          <div className="assistant-provider-status-head">
+            <span className="assistant-provider-orb" aria-hidden="true" />
+            <div className="assistant-provider-status-copy">
+              <strong>{providerStatusTitle}</strong>
+              <span>{providerProgress ? `${shownProvider} · ${shownModel}` : 'Checking your shared data securely'}</span>
+            </div>
+            <span className="assistant-provider-live">{providerProgress?.state === 'failed' ? 'PAUSED' : 'LIVE'}</span>
+          </div>
+          {providerSteps.length > 0 && <div className="assistant-provider-steps" aria-label="Provider attempts">
+            {providerSteps.map((step, index) => <span className={`assistant-provider-step assistant-provider-step-${step.state}`} key={`${step.provider}-${step.model}-${index}`}>
+              <span aria-hidden="true">{step.state === 'failed' ? '×' : step.state === 'working' ? '●' : '◌'}</span>
+              <span className="assistant-provider-step-copy"><strong>{step.provider}</strong><small>{step.model}</small></span>
+            </span>)}
+          </div>}
+          {providerSteps.some((step) => step.state === 'failed') && <p className="assistant-provider-note">
+            {providerSteps.filter((step) => step.state === 'failed').slice(-1).map((step) => `${step.provider} (${step.model}) ${providerFailureText(step.reason)}; ${providerProgress?.provider === step.provider ? 'waiting for another provider' : `now trying ${shownProvider || 'the next provider'}`}.`)}
+          </p>}
+        </section>}
+        {!sending && providerProgress?.state === 'failed' && <section className="assistant-provider-status assistant-provider-status-failed" role="status">
+          <div className="assistant-provider-status-head">
+            <span className="assistant-provider-orb assistant-provider-orb-failed" aria-hidden="true" />
+            <div className="assistant-provider-status-copy">
+              <strong>No AI provider completed this reply</strong>
+              <span>Last attempt: {providerProgress.provider} · {providerProgress.model}</span>
+            </div>
+            <span className="assistant-provider-live assistant-provider-live-failed">FAILED</span>
+          </div>
+          {providerSteps.filter((step) => step.state === 'failed').map((step, index) => <p className="assistant-provider-note" key={`${step.provider}-${index}`}>
+            {step.provider} ({step.model}) {providerFailureText(step.reason)}.
+          </p>)}
+        </section>}
         <div ref={messagesEndRef} />
       </section>
 
