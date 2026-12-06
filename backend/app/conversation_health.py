@@ -59,7 +59,7 @@ def _date_bounds(conn, user_id, period, selected_date):
     if period == "date":
         first_day = selected_date
     elif period == "month":
-        first_day = today.replace(day=1)
+        first_day = today - timedelta(days=29)
     else:
         first_day = today - timedelta(days=6)
     last_day = selected_date + timedelta(days=1) if period == "date" else today + timedelta(days=1)

@@ -24,7 +24,8 @@ type ProviderStep = {
 }
 
 function providerFailureText(reason?: string) {
-  if (reason === 'rate_limited') return 'hit a rate limit'
+  if (reason === 'rate_limited') return 'returned an upstream rate limit (HTTP 429)'
+  if (reason === 'request_rejected') return 'rejected the request (HTTP 400)'
   if (reason === 'timeout') return 'timed out'
   if (reason === 'connection') return 'could not connect'
   if (reason === 'invalid_response') return 'returned an invalid response'
@@ -386,7 +387,7 @@ export default function Assistant() {
           </div>
           {providerSteps.length > 0 && <div className="assistant-provider-steps" aria-label="Provider attempts">
             {providerSteps.map((step, index) => <span className={`assistant-provider-step assistant-provider-step-${step.state}`} key={`${step.provider}-${step.model}-${index}`}>
-              <span aria-hidden="true">{step.state === 'failed' ? '×' : step.state === 'working' ? '●' : '◌'}</span>
+              <span className="assistant-provider-step-mark" aria-hidden="true">{step.state === 'failed' ? '×' : step.state === 'working' ? '●' : '·'}</span>
               <span className="assistant-provider-step-copy"><strong>{step.provider}</strong><small>{step.model}</small></span>
             </span>)}
           </div>}
