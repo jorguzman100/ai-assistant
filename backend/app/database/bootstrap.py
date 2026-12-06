@@ -132,13 +132,19 @@ CREATE TABLE IF NOT EXISTS conversation_sessions (
     last_ai_provider text,
     last_ai_model text,
     last_response_time_ms integer,
-    last_total_tokens integer
+    last_total_tokens integer,
+    context_summary text,
+    context_summary_through_message_id uuid,
+    context_summary_privacy_updated_at timestamptz
 );
 
 ALTER TABLE conversation_sessions ADD COLUMN IF NOT EXISTS last_ai_provider text;
 ALTER TABLE conversation_sessions ADD COLUMN IF NOT EXISTS last_ai_model text;
 ALTER TABLE conversation_sessions ADD COLUMN IF NOT EXISTS last_response_time_ms integer;
 ALTER TABLE conversation_sessions ADD COLUMN IF NOT EXISTS last_total_tokens integer;
+ALTER TABLE conversation_sessions ADD COLUMN IF NOT EXISTS context_summary text;
+ALTER TABLE conversation_sessions ADD COLUMN IF NOT EXISTS context_summary_through_message_id uuid;
+ALTER TABLE conversation_sessions ADD COLUMN IF NOT EXISTS context_summary_privacy_updated_at timestamptz;
 
 CREATE INDEX IF NOT EXISTS conversation_sessions_user_updated_idx
     ON conversation_sessions (user_id, updated_at DESC);

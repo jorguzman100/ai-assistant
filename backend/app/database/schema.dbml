@@ -162,6 +162,9 @@ Table conversation_sessions {
   last_ai_model text
   last_response_time_ms integer
   last_total_tokens integer
+  context_summary text [note: 'Encrypted summary of older conversation messages']
+  context_summary_through_message_id uuid
+  context_summary_privacy_updated_at timestamptz
   indexes {
     (user_id, updated_at)
   }
