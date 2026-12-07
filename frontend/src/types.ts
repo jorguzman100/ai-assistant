@@ -26,9 +26,33 @@ export interface ConversationTableTopic {
   topic: AssistantTopic
 }
 
+export type AssistantChartType = 'line' | 'bar' | 'pie' | 'doughnut' | 'polarArea' | 'radar' | 'scatter' | 'bubble'
+export type AssistantChartPoint = number | null | { x: number; y: number; r?: number; date?: string; wellness_score?: number; bubble_value?: number }
+
+export interface AssistantChartDataset {
+  label: string
+  data: AssistantChartPoint[]
+  backgroundColor: string | string[]
+  borderColor?: string | string[]
+  yAxisID?: string
+  unit?: string
+  bubble_label?: string
+}
+
+export interface ConversationVisualization {
+  type: AssistantChartType
+  title: string
+  timeframe: string
+  summary: string
+  labels: string[]
+  datasets: AssistantChartDataset[]
+  axes: Array<{ id: string; label: string }>
+}
+
 export interface ConversationPresentation {
   topic: AssistantTopic | null
   table_topics: ConversationTableTopic[]
+  visualization?: ConversationVisualization
 }
 
 export interface ConversationMessage {

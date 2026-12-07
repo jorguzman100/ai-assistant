@@ -1803,11 +1803,11 @@ CONVERSATION_TOOL_FUNCTIONS = [
     },
     {
         "name": "get_nutrition_summary",
-        "description": "Retrieve only the requested saved intake nutrients for today or the last seven local days and compare them with saved daily targets in Python. Use only the nutrients the user asks about. Weekly averages are calculated across days with logged meals. Nutrition logs and targets must be shared in Privacy & Settings. Describe a missing target with the matching Health Profile → Daily nutrition targets label, not an internal field name.",
+        "description": "Retrieve only the requested saved intake nutrients for today, the last seven local days, or the last 30 local days and compare them with saved daily targets in Python. Use only the nutrients the user asks about. Weekly averages are calculated across days with logged meals. Nutrition logs and targets must be shared in Privacy & Settings. Describe a missing target with the matching Health Profile → Daily nutrition targets label, not an internal field name.",
         "parameters": {
             "type": "object",
             "properties": {
-                "period": {"type": "string", "enum": ["today", "week"]},
+                "period": {"type": "string", "enum": ["today", "week", "month"]},
                 "nutrients": {"type": "array", "items": {"type": "string", "enum": ["calories", "protein", "carbs", "fats"]}},
             },
             "required": ["period", "nutrients"],

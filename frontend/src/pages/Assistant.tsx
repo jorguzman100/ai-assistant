@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import { api, apiStream } from '../lib/api'
 import { errorMessage } from '../types'
-import type { AssistantTopic, ConversationData, ConversationMessage, ConversationPresentation, ConversationReply } from '../types'
+import type { AssistantChartDataset, AssistantChartPoint, AssistantChartType, AssistantTopic, ConversationData, ConversationMessage, ConversationPresentation, ConversationReply, ConversationVisualization } from '../types'
 
 const messageLimit = 4000
 
@@ -180,6 +180,153 @@ function renderAssistantContent(content: string, presentation: ConversationPrese
   }
 
   return <div className="assistant-formatted">{blocks}</div>
+}
+
+
+type AssistantChartInstance = { destroy: () => void }
+type AssistantChartConstructor = new (canvas: HTMLCanvasElement, config: Record<string, unknown>) => AssistantChartInstance
+
+let assistantChartPromise: Promise<AssistantChartConstructor | null> | null = null
+
+function currentAssistantChartLibrary(): AssistantChartConstructor | null {
+  return (window as Window & { Chart?: AssistantChartConstructor }).Chart || null
+}
+
+// Load the same Chart.js browser build already used by the progress page
+function loadAssistantChartLibrary(): Promise<AssistantChartConstructor | null> {
+  const loaded = currentAssistantChartLibrary()
+  if (loaded) return Promise.resolve(loaded)
+  if (assistantChartPromise) return assistantChartPromise
+
+  assistantChartPromise = new Promise((resolve) => {
+    const existing = document.querySelector<HTMLScriptElement>('script[src*="chart.umd.min.js"]')
+    const script = existing || document.createElement('script')
+    script.addEventListener('load', () => resolve(currentAssistantChartLibrary()), { once: true })
+    script.addEventListener('error', () => resolve(null), { once: true })
+    if (!existing) {
+      script.src = 'https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js'
+      document.head.appendChild(script)
+    }
+  })
+  return assistantChartPromise
+}
+
+function isAssistantChartColor(value: unknown): value is string {
+  return typeof value === 'string' && (/^#[0-9a-f]{3,8}$/i.test(value) || /^rgba?\([0-9.,%\s]+\)$/i.test(value))
+}
+
+function isAssistantChartPoint(value: unknown, type: AssistantChartType): value is AssistantChartPoint {
+  if (value === null || (typeof value === 'number' && Number.isFinite(value))) return true
+  if (!value || typeof value !== 'object' || (type !== 'scatter' && type !== 'bubble')) return false
+  const point = value as Record<string, unknown>
+  return Number.isFinite(point.x) && Number.isFinite(point.y)
+    && (type !== 'bubble' || (typeof point.r === 'number' && Number.isFinite(point.r) && point.r > 0))
+}
+
+// Check saved presentation metadata before passing values to Chart.js
+function isAssistantVisualization(value: unknown): value is ConversationVisualization {
+  if (!value || typeof value !== 'object') return false
+  const chart = value as Record<string, unknown>
+  const chartTypes: AssistantChartType[] = ['line', 'bar', 'pie', 'doughnut', 'polarArea', 'radar', 'scatter', 'bubble']
+  if (!chartTypes.includes(chart.type as AssistantChartType) || typeof chart.title !== 'string' || typeof chart.timeframe !== 'string' || typeof chart.summary !== 'string') return false
+  if (!Array.isArray(chart.labels) || chart.labels.some((label) => typeof label !== 'string')) return false
+  if (!Array.isArray(chart.datasets) || chart.datasets.length === 0 || !Array.isArray(chart.axes)) return false
+  return chart.datasets.every((dataset) => {
+    if (!dataset || typeof dataset !== 'object') return false
+    const item = dataset as Record<string, unknown>
+    const colors = Array.isArray(item.backgroundColor) ? item.backgroundColor : [item.backgroundColor]
+    const borders = item.borderColor == null ? [] : Array.isArray(item.borderColor) ? item.borderColor : [item.borderColor]
+    return typeof item.label === 'string' && Array.isArray(item.data)
+      && item.data.every((point) => isAssistantChartPoint(point, chart.type as AssistantChartType))
+      && colors.length > 0 && colors.every(isAssistantChartColor)
+      && borders.every(isAssistantChartColor)
+  }) && chart.axes.every((axis) => Boolean(axis && typeof axis.id === 'string' && typeof axis.label === 'string'))
+}
+
+function assistantChartTooltipLabel(context: Record<string, any>): string {
+  const dataset = context.dataset as AssistantChartDataset & { bubble_label?: string }
+  const value = context.raw as Record<string, unknown> | number | null
+  if (value && typeof value === 'object') {
+    const xLabel = context.chart.options.scales?.x?.title?.text || 'X'
+    const yLabel = context.chart.options.scales?.y?.title?.text || 'Y'
+    const date = typeof value.date === 'string' ? ` · ${value.date}` : ''
+    const extra = typeof value.wellness_score === 'number'
+      ? ` · Wellness score ${value.wellness_score}%`
+      : typeof value.bubble_value === 'number' ? ` · ${dataset.bubble_label} ${value.bubble_value}` : ''
+    return `${xLabel}: ${value.x}; ${yLabel}: ${value.y}${date}${extra}`
+  }
+  return `${dataset.label}: ${value ?? ''} ${dataset.unit || ''}`.trim()
+}
+
+function AssistantVisualization({ value }: { value: unknown }) {
+  const canvasRef = useRef<HTMLCanvasElement>(null)
+  const [Chart, setChart] = useState<AssistantChartConstructor | null>(null)
+  const [chartError, setChartError] = useState(false)
+  const visualization = isAssistantVisualization(value) ? value : null
+
+  useEffect(() => {
+    let active = true
+    void loadAssistantChartLibrary().then((constructor) => {
+      if (!active) return
+      setChart(() => constructor)
+      setChartError(!constructor)
+    })
+    return () => { active = false }
+  }, [])
+
+  useEffect(() => {
+    const canvas = canvasRef.current
+    if (!Chart || !canvas || !visualization) return
+
+    const styles = getComputedStyle(document.body)
+    const textColor = styles.getPropertyValue('--text').trim() || '#e5e7eb'
+    const gridColor = styles.getPropertyValue('--border').trim() || 'rgba(148,163,184,.25)'
+    const datasets = visualization.datasets.map((dataset) => ({ ...dataset }))
+    const options: Record<string, unknown> = {
+      responsive: true,
+      maintainAspectRatio: false,
+      plugins: {
+        legend: { display: datasets.length > 1 || ['pie', 'doughnut', 'polarArea'].includes(visualization.type), position: 'bottom', labels: { color: textColor } },
+        tooltip: { callbacks: { label: assistantChartTooltipLabel } },
+      },
+    }
+
+    if (visualization.type === 'radar') {
+      options.scales = { r: { min: 0, max: 100, ticks: { color: textColor, backdropColor: 'transparent' }, grid: { color: gridColor }, pointLabels: { color: textColor } } }
+    } else if (visualization.type === 'scatter' || visualization.type === 'bubble') {
+      const xAxis = visualization.axes.find((axis) => axis.id === 'x')
+      const yAxis = visualization.axes.find((axis) => axis.id === 'y')
+      options.scales = {
+        x: { type: 'linear', title: { display: true, text: xAxis?.label || 'Saved value', color: textColor }, ticks: { color: textColor }, grid: { color: gridColor } },
+        y: { title: { display: true, text: yAxis?.label || 'Saved value', color: textColor }, ticks: { color: textColor }, grid: { color: gridColor } },
+      }
+    } else if (visualization.type === 'line' || visualization.type === 'bar') {
+      const axes = visualization.axes.length ? visualization.axes : [{ id: 'y', label: '' }]
+      options.scales = {
+        x: { ticks: { color: textColor }, grid: { color: gridColor } },
+        ...Object.fromEntries(axes.map((axis, index) => [axis.id, {
+          type: 'linear', position: index === 0 ? 'left' : 'right',
+          title: { display: Boolean(axis.label), text: axis.label, color: textColor },
+          ticks: { color: textColor }, grid: { color: gridColor, drawOnChartArea: index === 0 },
+        }])),
+      }
+    }
+
+    const instance = new Chart(canvas, {
+      type: visualization.type,
+      data: { labels: visualization.labels, datasets },
+      options,
+    })
+    return () => instance.destroy()
+  }, [Chart, visualization])
+
+  if (!visualization) return null
+  return <section className="assistant-visualization" aria-label={`${visualization.title}, ${visualization.timeframe}`} data-visualization-type={visualization.type}>
+    <div className="assistant-visualization-heading"><h4>{visualization.title}</h4><span className="assistant-visualization-timeframe">{visualization.timeframe}</span></div>
+    <p>{visualization.summary}</p>
+    {chartError ? <div className="assistant-visualization-error" role="status">The chart could not be loaded.</div>
+      : <div className="chart-wrap tall"><canvas ref={canvasRef} role="img" aria-label={`${visualization.title}. ${visualization.timeframe}. ${visualization.summary}`} /></div>}
+  </section>
 }
 
 export default function Assistant() {
@@ -372,7 +519,10 @@ export default function Assistant() {
                     <time dateTime={message.created_at}>{new Date(message.created_at).toLocaleString()}</time>
                   </div>
                   <div className="assistant-message-content">
-                    {message.role === 'assistant' ? renderAssistantContent(message.content, message.presentation_metadata) : message.content}
+                    {message.role === 'assistant' ? <>
+                      {renderAssistantContent(message.content, message.presentation_metadata)}
+                      {message.presentation_metadata?.visualization && <AssistantVisualization value={message.presentation_metadata.visualization} />}
+                    </> : message.content}
                   </div>
                 </article>
               })}

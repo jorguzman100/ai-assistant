@@ -3337,6 +3337,13 @@ button.ai-rec-header { padding: 0; border: 0; background: transparent; color: in
   overflow-wrap: anywhere;
   white-space: pre-wrap;
 }
+.assistant-visualization { margin-top: 12px; padding-top: 10px; }
+.assistant-visualization-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 5px 10px; margin-bottom: 4px; }
+.assistant-visualization h4 { margin: 0; color: var(--text); font-size: 13px; }
+.assistant-visualization-timeframe { color: var(--text-subtle); font-size: 10px; }
+.assistant-visualization p { margin: 0 0 8px; color: var(--text-muted); font-size: 11px; line-height: 1.45; }
+.assistant-visualization .chart-wrap { height: 260px; }
+.assistant-visualization-error { color: var(--text-muted); font-size: 12px; }
 .assistant-formatted { white-space: normal; }
 .assistant-formatted > :first-child { margin-top: 0; }
 .assistant-formatted > :last-child { margin-bottom: 0; }
