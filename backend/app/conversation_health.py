@@ -438,6 +438,7 @@ PROFILE_FIELD_COLUMNS = {
 }
 PROFILE_SECTIONS = {
     "activity": {"activity_level", "weekly_activity_frequency", "occupation_type", "fitness_assessment"},
+    "fitness": {"fitness_assessment", "goals"},
     "goals": {"goals"},
     "preferences": {"fitness_assessment", "habit_targets", "dietary_preferences", "dietary_restrictions", "health_limitations"},
 }

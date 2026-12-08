@@ -1791,11 +1791,11 @@ CONVERSATION_TOOL_FUNCTIONS = [
     },
     {
         "name": "get_health_profile",
-        "description": "Retrieve the signed-in user's shared activity level, fitness and lifestyle preferences, current fitness goals, or goal history. Choose all for a broad profile question; do not request fields that are not shared.",
+        "description": "Retrieve the signed-in user's shared activity level, fitness assessment and goals, lifestyle preferences, or goal history. Choose fitness for fitness progress, all for a broad profile summary, and never request fields that are not shared.",
         "parameters": {
             "type": "object",
             "properties": {
-                "section": {"type": "string", "enum": ["all", "activity", "goals", "preferences"]},
+                "section": {"type": "string", "enum": ["all", "activity", "fitness", "goals", "preferences"]},
             },
             "required": ["section"],
             "additionalProperties": False,
@@ -1803,7 +1803,7 @@ CONVERSATION_TOOL_FUNCTIONS = [
     },
     {
         "name": "get_nutrition_summary",
-        "description": "Retrieve only the requested saved intake nutrients for today, the last seven local days, or the last 30 local days and compare them with saved daily targets in Python. Use only the nutrients the user asks about. Weekly averages are calculated across days with logged meals. Nutrition logs and targets must be shared in Privacy & Settings. Describe a missing target with the matching Health Profile → Daily nutrition targets label, not an internal field name.",
+        "description": "Retrieve only the requested saved intake nutrients for today, the last seven local days, or the last 30 local days and compare them with saved daily targets in Python. Request only nutrients the user asks about; for a macronutrient share chart request protein, carbs, and fats, not calories. Weekly averages are calculated across days with logged meals. Nutrition logs and targets must be shared in Privacy & Settings. If the requested period has no logs, return that no-data status together with any saved target. Describe a missing target with the matching Health Profile → Daily nutrition targets label, not an internal field name.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -1828,7 +1828,7 @@ CONVERSATION_TOOL_FUNCTIONS = [
     },
     {
         "name": "get_current_meal_plan",
-        "description": "Retrieve only the signed-in user's saved meal plan for today, tomorrow, the current local Monday-to-Sunday week, or a specific date. Use date=null except when period=date. Nutrition logs and targets must be shared in Privacy & Settings. Returns saved meals and dates with missing or incomplete plans.",
+        "description": "Retrieve only the signed-in user's saved meal plan for today, tomorrow, the current local Monday-to-Sunday week, or a specific date. Planned meals include Python-calculated calories, protein, carbs, and fats; use this for nutrition questions about a named planned meal. Use date=null except when period=date. Nutrition logs and targets must be shared in Privacy & Settings. Returns saved meals and dates with missing or incomplete plans.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -1841,7 +1841,7 @@ CONVERSATION_TOOL_FUNCTIONS = [
     },
     {
         "name": "get_meal_recipe",
-        "description": "Retrieve full saved ingredients and preparation steps for a meal from the signed-in user's plan for today, tomorrow, or a specific date. Choose the meal type and use date=null except when period=date. Nutrition logs and targets must be shared in Privacy & Settings.",
+        "description": "Retrieve saved ingredients and preparation steps for a meal from the signed-in user's plan for today, tomorrow, or a specific date. Use this only when the user asks how to prepare a meal or requests its ingredients; use get_current_meal_plan for planned meal nutrition. Choose the meal type and use date=null except when period=date. Nutrition logs and targets must be shared in Privacy & Settings.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -2062,10 +2062,8 @@ def conversation_text_from_compatible_message(message):
     return refusal if isinstance(refusal, str) and refusal.strip() else None
 
 
-# Force each required saved-data function before asking the model for its answer
-def conversation_next_required_tool(required_tools, tool_results):
-    if not required_tools:
-        return None
+# Keep only required functions pending until each returns valid data
+def conversation_pending_required_tools(required_tools, tool_results):
     completed = set()
     for item in tool_results:
         if not isinstance(item, dict):
@@ -2075,7 +2073,12 @@ def conversation_next_required_tool(required_tools, tool_results):
         if isinstance(error, dict) and error.get("code") in {"invalid_arguments", "invalid_value"}:
             continue
         completed.add(item.get("function"))
-    return next((name for name in required_tools if name not in completed), None)
+    return [name for name in required_tools or [] if name not in completed]
+
+
+def conversation_next_required_tool(required_tools, tool_results):
+    pending = conversation_pending_required_tools(required_tools, tool_results)
+    return pending[0] if pending else None
 
 
 def conversation_tool_result(name, raw_arguments, call_id, execute_function):
@@ -2114,7 +2117,7 @@ def request_openai_compatible_conversation(name, api_key, url, model, history, s
 
     for _ in range(CONVERSATION_TOOL_ROUNDS):
         required_tool = conversation_next_required_tool(required_tools, tool_results)
-        available_tools = [tool for tool in CONVERSATION_TOOL_FUNCTIONS if allow_tools and (not required_tools or tool["name"] == required_tool)]
+        available_tools = [tool for tool in CONVERSATION_TOOL_FUNCTIONS if allow_tools and tool["name"] == required_tool]
         request_body = {
             "model": request_model,
             "messages": messages,
@@ -2213,7 +2216,7 @@ def request_gemini_conversation(api_key, model, history, system_prompt, execute_
 
     for _ in range(CONVERSATION_TOOL_ROUNDS):
         required_tool = conversation_next_required_tool(required_tools, tool_results)
-        available_tools = [tool for tool in tool_definitions if allow_tools and (not required_tools or tool["name"] == required_tool)]
+        available_tools = [tool for tool in tool_definitions if allow_tools and tool["name"] == required_tool]
         request_body = {
             "model": model,
             "store": False,
@@ -2309,8 +2312,9 @@ def request_openai_responses_conversation(api_key, model, history, system_prompt
     required_tools = sorted(required_tools or [])
 
     for _ in range(CONVERSATION_TOOL_ROUNDS):
-        required_tool = conversation_next_required_tool(required_tools, tool_results)
-        available_tools = [tool for tool in tools if allow_tools and (not required_tools or tool["name"] == required_tool)]
+        pending_required_tools = conversation_pending_required_tools(required_tools, tool_results)
+        required_tool = pending_required_tools[0] if pending_required_tools else None
+        available_tools = [tool for tool in tools if allow_tools and tool["name"] in pending_required_tools]
         request_body = {
             "model": model,
             "instructions": system_prompt,
@@ -2322,10 +2326,7 @@ def request_openai_responses_conversation(api_key, model, history, system_prompt
         }
         if available_tools:
             request_body["tools"] = available_tools
-            if required_tool:
-                request_body["tool_choice"] = {"type": "function", "name": required_tool}
-            else:
-                request_body["tool_choice"] = "auto"
+            request_body["tool_choice"] = "required" if len(available_tools) > 1 else {"type": "function", "name": required_tool}
             request_body["parallel_tool_calls"] = True
         response = httpx.post(
             "https://api.openai.com/v1/responses",

@@ -340,6 +340,7 @@ export default function Assistant() {
   const [messageError, setMessageError] = useState('')
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const messagesEndRef = useRef<HTMLDivElement>(null)
+  const sendingRef = useRef(false)
 
   // Load the current saved conversation when the assistant page opens
   async function loadConversation() {
@@ -373,8 +374,9 @@ export default function Assistant() {
       setMessageError('Messages can contain up to 4,000 characters.')
       return
     }
-    if (!conversation) return
+    if (!conversation || sendingRef.current) return
 
+    sendingRef.current = true
     const content = draft
     const pendingId = 'pending-' + Date.now()
     const pendingMessage: ConversationMessage = {
@@ -449,6 +451,7 @@ export default function Assistant() {
         } : current)
       }
     } finally {
+      sendingRef.current = false
       setSending(false)
     }
   }
@@ -581,7 +584,7 @@ export default function Assistant() {
           aria-describedby="assistant-message-count"
           aria-invalid={draft.length > messageLimit}
           placeholder="Write a message…"
-          disabled={loading || Boolean(loadError) || !conversation}
+          disabled={sending || loading || Boolean(loadError) || !conversation}
         />
         <div className="assistant-composer-footer">
           <span id="assistant-message-count" className={draft.length > messageLimit ? 'assistant-count assistant-count-error' : 'assistant-count'}>
